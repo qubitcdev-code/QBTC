@@ -2,7 +2,7 @@
 
 Status: Draft for review
 
-Document revision: 0.2
+Document revision: 0.3
 
 Wire protocol version: 1
 
@@ -81,7 +81,7 @@ The derived chain ID is 48 ASCII characters. This binds both application transac
 
 The engine genesis file MUST contain the derived chain ID, the manifest's time and initial height, the same validator set, and the exact consensus parameters represented by the manifest. Its application state carries the manifest. Startup and `InitChain` MUST validate these relationships and any stored network identity.
 
-The consensus profile MUST allow only `ml_dsa_65` validator keys, disable vote extensions, enforce the complete-block byte limit, and retain all blocks for the acceptance tests. Other engine consensus parameters MUST be explicit in the checked-in profile fixture and reviewed before the implementation milestone is accepted. Unknown or unsupported profile fields MUST fail initialization.
+The consensus profile MUST allow only `ml_dsa_65` validator keys, disable vote extensions, set `version.app` to 1, enforce the complete-block byte limit, and retain all blocks for the acceptance tests. Other engine consensus parameters MUST be explicit in the checked-in profile fixture and reviewed before the implementation milestone is accepted. Unknown or unsupported profile fields MUST fail initialization.
 
 Genesis outputs use the following outpoints:
 
@@ -91,6 +91,14 @@ outpoint     = (genesis_tx_id, allocation_index)
 ```
 
 Changing the manifest creates a different network and requires fresh chain data. There is no runtime issuance transaction in this version.
+
+### 5.1 Initialization and height-zero recovery
+
+On an empty application database, `InitChain` MUST validate the request and atomically persist the complete initial UTXO set, genesis supply, zero burned fees, execution height 0, network identity, initial application hash, and an initialization marker. The marker MUST be written in the same database transaction as the initial state. The response MUST follow durable persistence and return the initial application hash, with no validator or consensus-parameter overrides.
+
+At height 0, a repeated `InitChain` for the same validated manifest MUST return the stored initial hash without changing allocations, supply, or any state. A different network identity or inconsistent request MUST fail without modifying the database. An `InitChain` request after a positive execution height MUST fail without resetting the ledger.
+
+After a crash during initialization, database recovery MUST expose either the complete initialized state or an empty uninitialized state. A partially initialized database MUST NOT be used for consensus. `Info` MUST report only the durable application height and hash, and `AppVersion` MUST be 1. Because the engine may repeat `InitChain` when the reported height is 0, the initialization marker MUST be independent of block height.
 
 ## 6. Transaction wire format
 
@@ -188,6 +196,23 @@ At application commit, persist UTXOs, burned fees, execution height, network ide
 
 The adapter MUST follow the pinned engine's recovery handshake, including crashes between the engine's decision, application execution, durable application commit, and engine-state update. Application execution MUST return no validator-set or consensus-parameter updates in this version. This milestone retains block history and uses block replay for catch-up. Snapshot restoration requires a later specification.
 
+### 9.1 ABCI transaction results
+
+`FinalizeBlock` MUST return exactly one non-nil transaction result per input transaction, preserving block order. Since proposal validation requires every transaction to be valid, every result in a conforming block has the following values:
+
+| Result field | Required value |
+| --- | --- |
+| `Code` | 0 |
+| `Data` | Empty byte string |
+| `GasWanted` | 0 |
+| `GasUsed` | 0 |
+| `Log`, `Info`, `Codespace` | Empty strings |
+| `Events` | Empty list |
+
+The first four fields determine the engine's transaction-results commitment. Fees remain governed by the monetary rule and do not change these gas fields. The result list for an empty block is empty. Compute `results_hash_H` using the pinned engine's `state.TxResultsHash` over this ordered list, including its empty-list behavior, without implementing an alternate serialization or Merkle algorithm.
+
+The adapter MUST persist or reproducibly recover the specified result list with the committed state. Re-execution and idempotent recovery MUST produce the same `results_hash_H`. The header at H+1 MUST contain this value in `LastResultsHash`. Result-count mismatches and deviations from the required result fields MUST fail adapter conformance tests, even if the application hash matches.
+
 ## 10. Application state commitment
 
 At execution height H:
@@ -213,9 +238,26 @@ The adapter returns `state_hash_H` as the execution result AppHash for H. Under 
 
 The validator set is fixed at genesis, with total voting power 4. Finality requires strictly more than two thirds of total power, or at least 3 distinct valid signers. Honest validators follow the engine's locking and signing rules. BFT safety assumes less than one third Byzantine voting power. Liveness additionally needs sufficient responsive voting power and eventual network synchrony.
 
-Commit verification MUST use the pinned engine's canonical verification logic and trusted genesis-derived validator set. It MUST verify the chain ID, height, round, full block ID, signer identities, signatures, and voting power without double-counting signatures. The engine header hashes, validator-set ordering, and full block-ID encoding MUST NOT be replaced with QBTC-specific approximations.
+### 11.1 Commit representation and verification
 
-A transaction receipt MUST distinguish local admission, block inclusion, and local durable execution. A portable inclusion check requires the exact transaction bytes, their block inclusion proof, and a verified commit for that block. Verification of the resulting application state additionally requires deterministic replay from trusted state or a verified H+1 header committing to the claimed state digest. This version provides whole-state verification rather than per-UTXO proofs.
+Use the pinned engine's `types.Commit` format with exactly four signature slots in the genesis-derived engine validator-set order. Three block signatures and one absent slot can form a valid commit. A compact list containing only three signature slots is invalid. The absent slot MUST satisfy the engine's `BlockIDFlagAbsent` encoding, including its empty address, timestamp, and signature requirements. A `BlockIDFlagNil` entry represents a signed nil vote and contributes no voting power to the block.
+
+The verifier MUST validate the header and `Commit.ValidateBasic()`, require the genesis-derived chain ID and intended height, and require the engine-computed header hash to equal `commit.BlockID.Hash`. It MUST call `ValidatorSet.VerifyCommit(chain_id, full_block_id, height, commit)` with the trusted fixed validator set and the full block ID bound to the signed commit. If the full block is supplied, its engine-computed full block ID MUST match as well.
+
+Full verification checks every non-absent signature, including signed nil votes, and requires at least three valid block votes. Three valid block votes plus a malformed or invalid fourth non-absent vote MUST be rejected. Duplicate signers, incorrect slot addresses, negative heights or rounds, invalid flags, and mismatched block IDs MUST be rejected. `VerifyCommitLight` and other early-exit or fractional-trust helpers MUST NOT be substituted in the devnet verifier. The engine header hashes, validator-set ordering, and full block-ID encoding MUST NOT be replaced with QBTC-specific approximations.
+
+### 11.2 Transaction and state evidence
+
+A receipt MUST distinguish local admission, block inclusion, local durable execution, and independently verified state. For inclusion at height H, the verifier MUST recompute both transaction identifiers from the exact broadcast bytes, verify inclusion of that exact transaction with the engine's transaction-proof verifier against the authenticated header's `DataHash`, and verify the commit for that header using section 11.1. A transaction-pool acknowledgment or a commit for a different block does not confirm the transaction.
+
+State verification MUST use either authenticated deterministic replay from trusted state through H or all of the following whole-state checks:
+
+1. Verify the H+1 header and commit against the same trusted network and validator set. Require `header_H_plus_1.LastBlockID` to equal the full verified block ID at H.
+2. Obtain the complete state snapshot at execution height H, containing the network identity, height, burned fees, and all UTXO records. It is a verification artifact and MUST NOT be installed through a snapshot-sync interface in this milestone.
+3. Reject duplicate outpoints, malformed records, invalid amounts or conditions, incorrect network or height, and any monetary-invariant failure. Encode and hash the entire snapshot using section 10. The computed hash MUST equal the authenticated H+1 `AppHash`.
+4. Only after authentication, evaluate the claimed UTXO presence, absence, owner, amount, or balance against that snapshot. For transfer acceptance tests, use controlled transactions with known expected postconditions and no subsequent spends of the target outputs before H.
+
+For the replay path, verify block linkage and commits and execute the protocol from the trusted starting state. For either path, the verifier MUST check that H+1 `LastResultsHash` equals the result commitment specified in section 9.1 before treating execution evidence as conforming. A signed digest alone MUST NOT authenticate a separately supplied RPC balance. The first block's execution result is anchored by the second block's header under these same rules.
 
 Validator signing state MUST survive restarts. The same consensus key MUST NOT operate in two live signer processes. A restart test retains signing state. Restoring an older signer-state backup while reusing the key is unsafe.
 
