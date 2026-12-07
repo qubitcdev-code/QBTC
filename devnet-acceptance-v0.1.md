@@ -1,0 +1,109 @@
+# QBTC Devnet Acceptance Plan
+
+Status: Draft for review
+
+Document revision: 0.2
+
+Protocol: [Minimal Devnet Protocol, wire version 1](../protocol/devnet-v0.1.md)
+
+## 1. Acceptance levels
+
+The documentation PR passes when the protocol and tests are internally consistent, proposed defaults are identified, and remaining implementation gates are explicit.
+
+The executable milestone passes only after the fixtures, cryptographic vectors, implementation, and integration evidence below are available. A test marked pending does not count as passing. Fixed-validator acceptance establishes the initial BFT devnet milestone. Public-chain staking and economic security require subsequent milestones.
+
+## 2. Reproducible harness
+
+- Build from a recorded source commit using pinned module versions and checksums.
+- Run four independent validator processes with separate ports, databases, consensus keys, signing-state files, and logs.
+- Bind the local test network and RPC interfaces to loopback. Use temporary directories and disposable test keys.
+- Record operating system, CPU architecture, Go version, engine version, genesis-manifest hash, derived chain ID, effective consensus profile, and timeout settings.
+- Start from clean state, then run scenarios while retaining data and signer state for recovery tests.
+- Disable pruning and snapshot-based synchronization. Exercise replay-based catch-up.
+- Use reproducible test-only key seeds for vectors. Label and isolate them from usable wallet material.
+- Provide equivalent documented commands for build, initialize, start, stop, transfer, query, verify commit, and run acceptance scenarios.
+
+Example command names in future documentation must correspond to implemented commands. This draft does not claim those commands exist.
+
+## 3. Deterministic fixtures and vectors
+
+Before implementation acceptance, check in a complete engine consensus-profile fixture and genesis manifest. A suggested accounting fixture credits Alice with 100 QBTC and gives the four validators distinct consensus keys. Voting power is configured independently of these transfer funds.
+
+The baseline transfer spends Alice's 100-QBTC output into 10 QBTC for Bob and 89 QBTC for Alice. The remaining 1 QBTC is burned. Expected balances are Alice 89, Bob 10, and cumulative burned fees 1 QBTC. A separate zero-fee case must also pass.
+
+Publish exact bytes and expected values for all of the following:
+
+| Vector | Required fields |
+| --- | --- |
+| Genesis | Input JSON, JCS bytes, network ID, derived chain ID, genesis transaction ID, initial UTXOs, initial state hash |
+| Ownership | Packed public key and expected owner ID |
+| Transfer | Body bytes, previous outputs, each spend message and context, deterministic signatures, complete transaction bytes, both IDs |
+| State transition | Starting UTXOs, ordered transactions, resulting UTXOs, burned fees, execution height, resulting state hash |
+| Rejection | Malformed bytes or mutated fields, starting state, expected rejection category, unchanged state |
+
+Vector review MUST independently check field offsets, lengths, endian conversions, arithmetic, and SHA-256 results. At least one interoperability check must verify FIPS 204 signatures with an independent implementation or recognized known-answer vectors. Recomputing every expected value through the same production helper is insufficient independent evidence.
+
+## 4. Functional and safety cases
+
+| ID | Scenario | Pass condition |
+| --- | --- | --- |
+| GEN-01 | Initialize all validators | Identical network identity, validator membership/power, initial UTXOs, supply, and state hash |
+| GEN-02 | Reformat JSON | Whitespace and object-property ordering preserve the canonical manifest identity |
+| GEN-03 | Change semantic genesis data | A changed allocation, validator, time, or consensus parameter produces a different network ID and chain ID |
+| GEN-04 | Reject invalid genesis | Duplicate properties/keys/validator addresses, wrong powers, invalid amounts, unknown fields, and inconsistent engine genesis are rejected |
+| TX-01 | Baseline and zero-fee transfers | Expected UTXOs and burned fees, with the monetary invariant preserved |
+| TX-02 | Multiple owners and inputs | All inputs are independently authorized, correct change is created |
+| TX-03 | Tamper with authorization | Changes to network ID, version, input position/outpoint, output amount/owner, or referenced-output data fail authorization or validity |
+| TX-04 | Wrong key or signature | Wrong owner, wrong context, wrong signature, and signature/public-key length errors are rejected |
+| TX-05 | Conflicting spends | Duplicate inputs, spent inputs, and two block transactions spending the same output are rejected |
+| TX-06 | Encoding and resource limits | Counts, lengths, truncation, trailing bytes, unsupported conditions, per-block bytes, and authorization budget are enforced |
+| TX-07 | Arithmetic boundaries | Zero output, overspend, excessive values, and any intermediate overflow are rejected |
+| TX-08 | Ordered dependencies | Parent followed by child is valid during proposal execution, reversed order is invalid |
+| TX-09 | Repeated submission | Exact rebroadcasts and alternate valid witnesses for the same body have at most one ledger effect |
+| TX-10 | Identifier behavior | Witness mutation preserves QBTC tx_id, changes transport_id, and cannot bypass authorization |
+| APP-01 | Proposal isolation | Rejected, abandoned, repeated, and competing proposals leave durable state unchanged |
+| APP-02 | Shared execution rules | Preparation filters conflicts, validation rejects invalid proposals, and replay agrees with execution |
+| APP-03 | Deterministic state | Different database insertion orders yield identical sorted-state commitments |
+| APP-04 | Height and receipt semantics | Results label execution height correctly, and H+1 commits the AppHash produced for H |
+| FIN-01 | Valid finality proof | Independent verification accepts a commit with at least 3 distinct valid equal-weight signers for the intended block and network |
+| FIN-02 | Invalid finality proof | Two signatures, duplicate signers, unknown validators, bad signatures, wrong chain IDs, and modified height/round/block IDs are rejected |
+| FIN-03 | Transaction evidence | Inclusion verification covers exact broadcast bytes, block membership, and the verified commit; resulting state is checked by replay or a verified next-header commitment |
+
+Each rejected transaction/proposal test compares before-and-after state and burned fees. Matching error text alone is insufficient.
+
+## 5. Fault and recovery scenarios
+
+The following timing bounds are local harness defaults. Each run records actual elapsed time. Timeout failures require diagnosis and preserve logs. Increasing a limit requires a documented reason and another run. These observations are not a proof of general liveness.
+
+| ID | Scenario | Procedure and pass condition |
+| --- | --- | --- |
+| NET-01 | Healthy baseline | Confirm at least 5 successive blocks and fresh transfers before injecting faults |
+| NET-02 | One validator offline | Repeat for each validator. Stop its process, submit a fresh transfer, and obtain a valid new commit within 60 seconds |
+| NET-03 | Quorum loss | Repeat for all 6 pairs. Retain exactly 2 running validators. Wait 10 seconds for previously signed traffic, record each survivor's height, then observe 60 seconds with no higher valid commit. Fresh transfers submitted after shutdown remain unconfirmed |
+| NET-04 | Quorum restoration | Restore one stopped validator with its original data and signer state. Confirm a fresh transfer within 120 seconds |
+| NET-05 | Lagging validator | Restore the fourth validator and allow at most 120 seconds to catch up to an agreed target height. Compare the same-height block and state snapshots on all nodes |
+| REC-01 | Individual restart | Restart each validator with preserved files. Balances, durable height, and signature protection survive |
+| REC-02 | Whole-network restart | Stop and restart all processes with preserved state. Recover history and confirm a new transfer |
+| REC-03 | Crash boundaries | Inject process termination after block decision, after execution but before application commit, after durable commit before reply, and before engine-state update. Replay recovers the same state with no repeated spend or burn |
+| REC-04 | Conflicting replay | A different block presented for an already-durable height is rejected without ledger mutation |
+| REC-05 | Signer persistence | A repeated request for the same signed consensus message remains safe, while a conflicting message at the same protected signing position is refused, including after restart |
+
+Commit inspection must account for blocks signed before the fault but delivered afterward. The harness must distinguish delayed delivery from a new quorum formed after the fault. Bytes accepted by a local transaction pool are never sufficient evidence of finality.
+
+For same-height comparisons, use the recorded execution snapshot for an agreed height or stop the network after capture. Comparing each node's moving latest height can produce misleading mismatches.
+
+## 6. Evidence and completion report
+
+For each case, record the test ID, source commit, fixture identity, expected result, observed result, status, and artifact locations. Record transaction IDs and transport IDs, block heights/hashes, commit proofs, state hashes, UTXO snapshots, burned fees, node exits/restarts, and relevant logs. Exclude secrets except explicitly labeled disposable vector seeds.
+
+The completion report MUST identify all PASS, FAIL, and PENDING cases. A clean rerun MUST reproduce the accounting and deterministic outputs. Any failure or pending mandatory case prevents executable-milestone acceptance.
+
+The implementation also needs continuous integration for deterministic vectors and ledger validation. Process integration tests should run on Linux and be reproduced on the development machine.
+
+Recommended follow-up tests include a 3/1 partition that progresses on the quorum side, a 2/2 partition that stalls after in-flight decisions, convergence after healing, and a 30-minute mixed workload with controlled restarts and periodic monetary-invariant checks. These extend the initial local-process failure milestone and should be tracked separately when their tooling is available.
+
+## 7. Current review gates
+
+The exact engine profile, generated fixtures, hexadecimal vectors, cross-implementation signature checks, runtime tests, and benchmark measurements remain pending. No executable acceptance case has been run for this documentation draft.
+
+Performance measurements should report transaction confirmation latency, signature-verification cost, commit size, node CPU/memory, and catch-up time for the test workload. Mainnet performance targets require a separate deployment and adversarial-testing plan.
