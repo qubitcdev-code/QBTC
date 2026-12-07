@@ -7,6 +7,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"sync"
 	"time"
 
 	bolt "go.etcd.io/bbolt"
@@ -18,10 +19,11 @@ const (
 )
 
 var (
-	errAlreadyDurable = errors.New("ledger state is already durable")
-	errStorage        = errors.New("invalid ledger database")
-	ledgerBucket      = []byte("qbtc-utxo")
-	metadataKey       = []byte("state")
+	ErrCommitUncertain = errors.New("ledger commit durability is uncertain; reopen the ledger")
+	errAlreadyDurable  = errors.New("ledger state is already durable")
+	errStorage         = errors.New("invalid ledger database")
+	ledgerBucket       = []byte("qbtc-utxo")
+	metadataKey        = []byte("state")
 )
 
 // Ledger is a single-node ledger backed by a synchronously committed database.
@@ -29,6 +31,9 @@ var (
 type Ledger struct {
 	db     *bolt.DB
 	origin State
+
+	mu      sync.RWMutex
+	failure error
 }
 
 type metadata struct {
@@ -86,6 +91,12 @@ func Open(path string, genesis Genesis) (*Ledger, error) {
 		db.Close()
 		return nil, err
 	}
+	// A preceding process may have terminated after writing metadata and
+	// before syncing it. Persist the validated view before exposing it again.
+	if err := db.Sync(); err != nil {
+		db.Close()
+		return nil, err
+	}
 	// Ensure the new file's directory entry can survive a system restart.
 	dir, err := os.Open(filepath.Dir(path))
 	if err != nil {
@@ -103,6 +114,8 @@ func Open(path string, genesis Genesis) (*Ledger, error) {
 
 // Close releases the database file and its lock.
 func (l *Ledger) Close() error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
 	return l.db.Close()
 }
 
@@ -116,7 +129,7 @@ func (l *Ledger) InitChain(genesis Genesis) (Hash, error) {
 	if initial != l.origin {
 		return Hash{}, ErrGenesis
 	}
-	err = l.db.Update(func(tx *bolt.Tx) error {
+	err = l.update(func(tx *bolt.Tx) error {
 		store := tx.Bucket(ledgerBucket)
 		current, err := l.readMetadata(store)
 		if err != nil {
@@ -146,7 +159,7 @@ func (l *Ledger) InitChain(genesis Genesis) (Hash, error) {
 // Info reports only durable state. Initialized is false before InitChain.
 func (l *Ledger) Info() (State, error) {
 	var state State
-	err := l.db.View(func(tx *bolt.Tx) error {
+	err := l.view(func(tx *bolt.Tx) error {
 		current, err := l.readMetadata(tx.Bucket(ledgerBucket))
 		state = current.State
 		return err
@@ -164,8 +177,39 @@ func (l *Ledger) Snapshot() (Snapshot, error) {
 	return snapshot, err
 }
 
+// Keep reads behind the write lock until bbolt finishes syncing its meta page.
+func (l *Ledger) view(read func(*bolt.Tx) error) error {
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+	if l.failure != nil {
+		return l.failure
+	}
+	return l.db.View(read)
+}
+
+func (l *Ledger) update(write func(*bolt.Tx) error) error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.failure != nil {
+		return l.failure
+	}
+
+	var callbackErr error
+	err := l.db.Update(func(tx *bolt.Tx) error {
+		callbackErr = write(tx)
+		return callbackErr
+	})
+	if err != nil && callbackErr == nil {
+		// A commit error can leave a newer meta page visible in the mapped file.
+		// Force a fresh open and validation before serving reads or retries.
+		l.failure = fmt.Errorf("%w: %w", ErrCommitUncertain, err)
+		return l.failure
+	}
+	return err
+}
+
 func (l *Ledger) evaluate(evaluate func(*execution) error) error {
-	return l.db.View(func(tx *bolt.Tx) error {
+	return l.view(func(tx *bolt.Tx) error {
 		store := tx.Bucket(ledgerBucket)
 		current, err := l.readMetadata(store)
 		if err != nil {
