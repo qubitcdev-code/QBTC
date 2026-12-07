@@ -18,7 +18,7 @@ Do not commit secrets, credentials, private keys, wallet backups, personal data,
 
 ## Validation
 
-There is currently no node implementation or automated build/test command in this repository. For documentation changes, check links, consistency, and factual claims. Implementation changes must include reproducible build and test instructions as the implementation is introduced.
+Use the [single-node ledger commands in the README](README.md#single-node-ledger) to build and test changes. For documentation changes, check links, consistency, and factual claims. Include reproducible build and test instructions when introducing an implementation entry point.
 
 Changes to transaction validation, cryptography, consensus, or persistence should include tests for the affected behavior and failure cases. Contributors must understand and explain code they submit, including code generated with assistance.
 
