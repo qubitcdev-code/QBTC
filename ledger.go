@@ -106,7 +106,7 @@ func (l *Ledger) ValidateProposal(height uint64, transactions [][]byte) (BlockRe
 // height with the exact same hash and transaction bytes returns its saved result.
 func (l *Ledger) CommitBlock(block Block) (BlockResult, error) {
 	var result BlockResult
-	err := l.db.Update(func(tx *bolt.Tx) error {
+	err := l.update(func(tx *bolt.Tx) error {
 		store := tx.Bucket(ledgerBucket)
 		current, err := l.readMetadata(store)
 		if err != nil {
