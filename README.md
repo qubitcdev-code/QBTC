@@ -29,7 +29,7 @@ The first local milestone uses a fixed validator set. Dynamic staking, validator
 
 ## Single-node ledger
 
-The Go package takes a network ID and ordered allocations from a trusted, already validated genesis manifest. It supports height-zero initialization, committed-state transaction checks, ordered proposal preparation and validation, atomic execution of decided blocks, and replay of the latest durable block. The caller supplies the decided block hash. The ledger stores the state commitment and success count needed to reconstruct the transaction results. Callers supply proposal budgets in raw transaction bytes.
+The Go package takes a network ID and ordered allocations from a trusted, already validated genesis manifest. It supports height-zero initialization, committed-state transaction checks, ordered proposal preparation and validation, atomic execution of decided blocks, and replay of the latest durable block. The caller supplies the decided block hash. The ledger stores the state commitment and success count needed to reconstruct the transaction results. Callers supply proposal budgets in raw transaction bytes. After an uncertain storage commit, close and reopen the ledger to validate and sync the recovered state before serving queries or replaying a block.
 
 Use Go 1.25 or later on macOS or Linux with a local filesystem. Run the following from the repository root.
 
@@ -38,7 +38,13 @@ go test ./...
 go test -race ./...
 go vet ./...
 go mod verify
+python3 scripts/check-transaction-vector.py
+sh scripts/test-storage-faults.sh
 ```
+
+The fault tests use a disposable copy of the pinned bbolt module to exercise interruption after dirty pages and after the metadata page have been written. They also verify that an I/O failure prevents reads and retries on the affected ledger until it is reopened.
+
+The [wire version 1 transfer vector](testdata/transfer-v1.json) contains disposable test seeds, packed keys, signing inputs, the deterministic signature, full transaction bytes, and expected state commitments. The Go test regenerates and applies the vector. The Python script independently checks encoding and hashes. To verify the signature with OpenSSL 3.5 or later, run `python3 scripts/check-transaction-vector.py --openssl openssl`.
 
 The tests cover the 100-QBTC genesis transfer, zero-fee dependent transactions, exact identifiers and state hashes, transaction and proposal rejection, and process-exit recovery. The engine integration will validate the canonical genesis manifest, account for engine-specific proposal overhead, construct the ABCI results, and exercise the [devnet acceptance plan](docs/testing/devnet-acceptance-v0.1.md).
 
