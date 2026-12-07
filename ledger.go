@@ -102,6 +102,33 @@ func (l *Ledger) ValidateProposal(height uint64, transactions [][]byte) (BlockRe
 	return result, err
 }
 
+// PreviewBlock computes a decided block's result without changing durable state.
+// It also validates exact replay of the latest durable block.
+func (l *Ledger) PreviewBlock(block Block) (BlockResult, error) {
+	var result BlockResult
+	err := l.view(func(tx *bolt.Tx) error {
+		store := tx.Bucket(ledgerBucket)
+		current, err := l.readMetadata(store)
+		if err != nil {
+			return err
+		}
+		if _, err := checkDecidedBlock(current, block); err != nil {
+			return err
+		}
+		if block.Height == current.Height {
+			result = current.blockResult()
+			return nil
+		}
+		outputs, err := readOutputs(store)
+		if err != nil {
+			return err
+		}
+		result, err = newExecution(current.State, outputs).execute(block.Height, block.Transactions)
+		return err
+	})
+	return result, err
+}
+
 // CommitBlock durably applies the next decided block. Replaying the latest
 // height with the exact same hash and transaction bytes returns its saved result.
 func (l *Ledger) CommitBlock(block Block) (BlockResult, error) {
@@ -112,22 +139,12 @@ func (l *Ledger) CommitBlock(block Block) (BlockResult, error) {
 		if err != nil {
 			return err
 		}
-		if !current.Initialized {
-			return ErrUninitialized
-		}
-		if block.Height == 0 || block.Height > math.MaxInt64 ||
-			(block.Height != current.Height && block.Height != current.Height+1) {
-			return ErrHeight
-		}
-		if err := checkBlockSize(block.Transactions); err != nil {
+		dataHash, err := checkDecidedBlock(current, block)
+		if err != nil {
 			return err
 		}
-		dataHash := hashBlockTransactions(block.Transactions)
 		if block.Height == current.Height {
-			if block.Hash != current.LastBlockHash || dataHash != current.LastDataHash {
-				return ErrConflictingBlock
-			}
-			result = BlockResult{AppHash: current.AppHash, TransactionCount: current.TransactionCount}
+			result = current.blockResult()
 			return errAlreadyDurable
 		}
 
@@ -152,6 +169,28 @@ func (l *Ledger) CommitBlock(block Block) (BlockResult, error) {
 		return BlockResult{}, err
 	}
 	return result, nil
+}
+
+func checkDecidedBlock(current metadata, block Block) (Hash, error) {
+	if !current.Initialized {
+		return Hash{}, ErrUninitialized
+	}
+	if block.Height == 0 || block.Height > math.MaxInt64 ||
+		(block.Height != current.Height && block.Height != current.Height+1) {
+		return Hash{}, ErrHeight
+	}
+	if err := checkBlockSize(block.Transactions); err != nil {
+		return Hash{}, err
+	}
+	dataHash := hashBlockTransactions(block.Transactions)
+	if block.Height == current.Height && (block.Hash != current.LastBlockHash || dataHash != current.LastDataHash) {
+		return Hash{}, ErrConflictingBlock
+	}
+	return dataHash, nil
+}
+
+func (s State) blockResult() BlockResult {
+	return BlockResult{AppHash: s.AppHash, TransactionCount: s.TransactionCount}
 }
 
 type execution struct {

@@ -27,3 +27,4 @@ jobs:
       - run: python3 scripts/check-transaction-vector.py
       - run: python3 scripts/check-genesis-vector.py
       - run: sh scripts/test-storage-faults.sh
+      - run: go test -tags=devnet_integration -run '^TestFourValidators$' -count=1 -timeout=3m -v ./devnet
