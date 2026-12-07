@@ -6,7 +6,7 @@ QBTC is an early-stage Layer 1 blockchain project exploring Bitcoin-inspired UTX
 
 ## Project status
 
-This repository is being initialized for public research and development. It currently contains project and contribution documentation. A working blockchain implementation, public testnet, production mainnet, and audited security guarantees are future milestones.
+The repository contains the devnet specifications and a standalone Go implementation of the single-node UTXO state machine. The CometBFT adapter, four-validator devnet, and independent finality verification remain development milestones.
 
 ## Proposed architecture
 
@@ -19,12 +19,28 @@ These are design goals subject to specification, implementation, review, and tes
 
 ## Initial development milestone
 
-1. Specify the transaction format, signature domains, UTXO validation rules, and genesis configuration.
-2. Run four independent local validator processes with equal configured voting power.
-3. Confirm a signed transfer and independently verify its commit signatures.
-4. Test one-node failure, loss of quorum, recovery, and agreement on block and application-state hashes.
+1. [Specify the transaction format, signature domains, UTXO rules, and genesis configuration](docs/protocol/devnet-v0.1.md).
+2. Implement and exercise the single-node ledger.
+3. Run four independent local validator processes with equal configured voting power.
+4. Confirm a signed transfer and independently verify its commit signatures.
+5. Test one-node failure, loss of quorum, recovery, and agreement on block and application-state hashes.
 
 The first local milestone uses a fixed validator set. Dynamic staking, validator admission and exit, and slashing require additional protocol work.
+
+## Single-node ledger
+
+The Go package takes a network ID and ordered allocations from a trusted, already validated genesis manifest. It supports height-zero initialization, committed-state transaction checks, ordered proposal preparation and validation, atomic execution of decided blocks, and replay of the latest durable block. The caller supplies the decided block hash. The ledger stores the state commitment and success count needed to reconstruct the transaction results. Callers supply proposal budgets in raw transaction bytes.
+
+Use Go 1.25 or later on macOS or Linux with a local filesystem. Run the following from the repository root.
+
+```sh
+go test ./...
+go test -race ./...
+go vet ./...
+go mod verify
+```
+
+The tests cover the 100-QBTC genesis transfer, zero-fee dependent transactions, exact identifiers and state hashes, transaction and proposal rejection, and process-exit recovery. The engine integration will validate the canonical genesis manifest, account for engine-specific proposal overhead, construct the ABCI results, and exercise the [devnet acceptance plan](docs/testing/devnet-acceptance-v0.1.md).
 
 ## Participate
 
