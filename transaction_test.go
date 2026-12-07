@@ -189,3 +189,38 @@ func TestStateHashNumericIndexOrder(t *testing.T) {
 	assertHex(t, stateHash(state, map[Outpoint]Output{a: first, b: second}), "260041a0d9441e08172c7d4f90348fe4259df5a83afeae83f669724c2fdee556")
 	assertHex(t, stateHash(state, map[Outpoint]Output{b: second, a: first}), "260041a0d9441e08172c7d4f90348fe4259df5a83afeae83f669724c2fdee556")
 }
+
+func TestWitnessBindsInputPosition(t *testing.T) {
+	f := newFixture()
+	unit := f.alice.output(5)
+	f.genesis.Allocations = []Output{unit, unit}
+	l := openInitialized(t, filepath.Join(t.TempDir(), "ledger.db"), f.genesis)
+	body := Body{
+		NetworkID: f.genesis.NetworkID,
+		Inputs:    []Outpoint{f.input, {TxID: f.input.TxID, Index: 1}},
+		Outputs:   []Output{f.bob.output(10)},
+	}
+	raw := signed(t, body, f.genesis.Allocations, []testKey{f.alice, f.alice}, SpendContext, false)
+	if err := l.CheckTransaction(raw); err != nil {
+		t.Fatal(err)
+	}
+	tx, err := DecodeTransaction(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Both referenced outputs have identical bytes. Copying the witness can
+	// change validation only through the signed input position.
+	tx.Witnesses[1] = tx.Witnesses[0]
+	bad, err := EncodeTransaction(tx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	before := snapshot(t, l)
+	if err := l.CheckTransaction(bad); !errors.Is(err, ErrAuthorization) {
+		t.Fatalf("copied witness accepted for a different input position: %v", err)
+	}
+	if _, err := l.CommitBlock(Block{Height: 1, Transactions: [][]byte{bad}}); !errors.Is(err, ErrAuthorization) {
+		t.Fatalf("copied witness block result: %v", err)
+	}
+	assertUnchanged(t, l, before)
+}
