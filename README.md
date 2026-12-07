@@ -46,7 +46,13 @@ The fault tests use a disposable copy of the pinned bbolt module to exercise int
 
 The [wire version 1 transfer vector](testdata/transfer-v1.json) contains disposable test seeds, packed keys, signing inputs, the deterministic signature, full transaction bytes, and expected state commitments. The Go test regenerates and applies the vector. The Python script independently checks encoding and hashes. To verify the signature with OpenSSL 3.5 or later, run `python3 scripts/check-transaction-vector.py --openssl openssl`.
 
-The tests cover the 100-QBTC genesis transfer, zero-fee dependent transactions, exact identifiers and state hashes, transaction and proposal rejection, and process-exit recovery. The engine integration will validate the canonical genesis manifest, account for engine-specific proposal overhead, construct the ABCI results, and exercise the [devnet acceptance plan](docs/testing/devnet-acceptance-v0.1.md).
+The tests cover the 100-QBTC genesis transfer, zero-fee dependent transactions, exact identifiers and state hashes, transaction and proposal rejection, and process-exit recovery. The engine integration will account for engine-specific proposal overhead, construct the ABCI results, and exercise the [devnet acceptance plan](docs/testing/devnet-acceptance-v0.1.md).
+
+## Devnet genesis
+
+The `genesis` package validates the [devnet manifest](genesis/testdata/devnet-v0.1.json) and derives the QBTC network ID from RFC 8785 canonical JSON. It builds a CometBFT v0.40.1 genesis document and validates supplied engine genesis JSON before the engine can fill defaults. Consensus parameters use CometBFT JSON encoding, including decimal strings for 64-bit integers. The version 1 engine genesis uses an empty `app_hash` because `InitChain` returns the first application hash.
+
+Run `go test ./genesis` and `python3 scripts/check-genesis-vector.py` to verify the fixture, canonical bytes, validator addresses, exact genesis outpoints, and initial application hash. The four validator seeds in the Go tests are disposable and distinct from the transfer test seeds. The transaction vector uses its own test network ID. The ABCI adapter and four-validator integration scenarios are the next milestone.
 
 ## Participate
 

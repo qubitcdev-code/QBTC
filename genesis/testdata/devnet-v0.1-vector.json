@@ -1,0 +1,15 @@
+{
+  "network_id": "9407a44f9a468e0088b5a743c27dab7ee8fe354bb3a88be957d914cbbe4b4989",
+  "chain_id": "qbtc-lAekT5pGjgCItadDwn2rfuj-NUuzqIvpV9kUy75LSYk",
+  "genesis_tx_id": "16dbcd9899dc6f71d99d4db05f67ff37c0467c313e4188d76e383cedc5837bc9",
+  "validator_addresses": [
+    "782efd0350a930ae084d6427b8e2b113b4f3ce36",
+    "0ed51437b4f6d623c8ac9481afc0473dbf669cba",
+    "3ef98a02357cc452ff29a12ac6c63a525ede8199",
+    "43e9af0d6059f9f84a910f70458146f52968b2ec"
+  ],
+  "initial_records": [
+    "16dbcd9899dc6f71d99d4db05f67ff37c0467c313e4188d76e383cedc5837bc90000000000e40b54020000000107d3953169859e938d0df6b95ba58486d8789cadb4d0a5bc15a319cb86935347"
+  ],
+  "initial_app_hash": "a6fdfb884b42c6a68052b15abd39d1b5989a6d96193177bb48dbfd6d7f263253"
+}
