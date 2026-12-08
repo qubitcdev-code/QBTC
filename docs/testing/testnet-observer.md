@@ -34,4 +34,6 @@ To verify execution at height H, wait until the observer has the signed block at
 
 The verifier checks the signed headers against the fixed validator set, replays the ordered transactions in an independent temporary ledger, and checks the state and result hashes against the signed successor. It reports the authenticated execution height, block hash, application hash, results hash, and matching transaction hash when requested. The RPC endpoint supplies data. The trusted manifest determines which validator signatures the verifier accepts.
 
+When the endpoint provides a transaction index, `verify --tx-hash HASH` can look up the inclusion height. Replay independently authenticates the indexed result. Use `--owner-id OWNER_ID` to include that owner's unspent outputs at the verified height. See the [test transfer guide](testnet-transfer.md) for a complete example.
+
 Stop with Ctrl-C or SIGTERM and rerun the same startup command to resume. The listener addresses can change across restarts. The stored genesis and P2P key belong to the chosen node home.
