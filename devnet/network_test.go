@@ -48,6 +48,7 @@ type settings struct {
 	Peers          string
 	Crash          *crashSpec `json:",omitempty"`
 	RecoveryHeight int64      `json:",omitempty"`
+	RecoverGenesis bool       `json:",omitempty"`
 }
 
 type localNode struct {
@@ -126,7 +127,7 @@ func TestValidatorProcess(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if setup.RecoveryHeight != 0 {
+	if setup.RecoveryHeight != 0 || setup.RecoverGenesis {
 		recordRecoveredState(t, ctx, app, home, setup.RecoveryHeight)
 	}
 	if err := validator.Start(); err != nil {
