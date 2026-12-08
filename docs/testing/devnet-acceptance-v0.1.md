@@ -23,7 +23,7 @@ The executable milestone passes only after the fixtures, cryptographic vectors, 
 - Use reproducible test-only key seeds for vectors. Label and isolate them from usable wallet material.
 - Provide equivalent documented commands for build, initialize, start, stop, transfer, query, verify commit, and run acceptance scenarios.
 
-Example command names in future documentation must correspond to implemented commands. This draft does not claim those commands exist.
+Use the linked operator guides for the supported node commands. The [public testnet readiness record](public-testnet-readiness.md) identifies the tested candidate and tracks pending external evidence.
 
 ## 3. Deterministic fixtures and vectors
 
