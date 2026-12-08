@@ -17,6 +17,7 @@ import (
 type Verifier struct {
 	chainID    string
 	networkID  utxo.Hash
+	supply     uint64
 	validators *types.ValidatorSet
 }
 
@@ -27,7 +28,12 @@ func NewVerifier(manifest *genesis.Manifest) *Verifier {
 	for i, validator := range trusted.Validators {
 		validators[i] = types.NewValidator(validator.PubKey, validator.Power)
 	}
-	return &Verifier{chainID: trusted.ChainID, networkID: manifest.NetworkID(), validators: types.NewValidatorSet(validators)}
+	var supply uint64
+	for _, allocation := range manifest.LedgerGenesis().Allocations {
+		supply += allocation.Amount
+	}
+	return &Verifier{chainID: trusted.ChainID, networkID: manifest.NetworkID(), supply: supply,
+		validators: types.NewValidatorSet(validators)}
 }
 
 // VerifyCommit checks every non-absent slot, including signed nil votes.

@@ -40,3 +40,26 @@ The verifier checks the signed headers against the fixed validator set, replays 
 When the endpoint provides a transaction index, `verify --tx-hash HASH` can look up the inclusion height. Replay independently authenticates the indexed result. Use `--owner-id OWNER_ID` to include that owner's unspent outputs at the verified height. See the [test transfer guide](testnet-transfer.md) for a complete example.
 
 Stop with Ctrl-C or SIGTERM and rerun the same startup command to resume. The listener addresses can change across restarts. The stored genesis and P2P key belong to the chosen node home.
+
+## Verify a complete state snapshot
+
+The snapshot verifier authenticates a diagnostic state export using block H, its committed successor at H+1, and the ordered execution results. This route checks the full UTXO set without replaying earlier blocks. The replay command above offers a second way to verify the same execution height.
+
+Capture the latest snapshot once, preserving the execution height in the record. This example uses Python and `jq`.
+
+```sh
+rpc=http://127.0.0.1:26657
+curl --fail --silent --show-error "$rpc/abci_query?path=%22%2Fstate%22" |
+  jq -er 'select(.result.response.code == null or .result.response.code == 0) | .result.response.value' |
+  python3 -c 'import base64,sys; sys.stdout.buffer.write(base64.b64decode(sys.stdin.read()))' > snapshot.json
+height=$(jq -er '.execution_height | select(. > 0)' snapshot.json)
+```
+
+After block H+1 is signed, verify the captured snapshot against the trusted manifest. The endpoint must retain block H and its results.
+
+```sh
+./qbtc-node verify-snapshot --manifest testnet-manifest.json --rpc "$rpc" --snapshot snapshot.json
+./qbtc-node verify --manifest testnet-manifest.json --rpc "$rpc" --height "$height"
+```
+
+The two receipts report the same execution height, block hash, AppHash, results hash, and burned fees. After verification, inspect the snapshot's `utxos` list to check a particular outpoint or owner's outputs. The local snapshot input has an 8 MiB size limit in this version.

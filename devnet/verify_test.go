@@ -17,24 +17,7 @@ import (
 )
 
 func TestFullCommitVerification(t *testing.T) {
-	raw, err := os.ReadFile("../genesis/testdata/devnet-v0.1.json")
-	if err != nil {
-		t.Fatal(err)
-	}
-	m, err := genesis.Parse(raw)
-	if err != nil {
-		t.Fatal(err)
-	}
-	verifier := NewVerifier(m)
-	keys := make(map[string]cometml.PrivKey)
-	for i := byte(0xa1); i <= 0xa4; i++ {
-		seed := [32]byte{i}
-		key, err := cometml.GenPrivKeyFromSeed(seed[:])
-		if err != nil {
-			t.Fatal(err)
-		}
-		keys[string(key.PubKey().Address())] = key
-	}
+	verifier, keys := verifierFixture(t)
 	block, absent, nilVote := types.BlockIDFlagCommit, types.BlockIDFlagAbsent, types.BlockIDFlagNil
 	fourBlocks := [4]types.BlockIDFlag{block, block, block, block}
 	threeBlocksNil := [4]types.BlockIDFlag{block, block, block, nilVote}
@@ -76,6 +59,29 @@ func TestFullCommitVerification(t *testing.T) {
 	}
 }
 
+func verifierFixture(t *testing.T) (*Verifier, map[string]cometml.PrivKey) {
+	t.Helper()
+	raw, err := os.ReadFile("../genesis/testdata/devnet-v0.1.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	m, err := genesis.Parse(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	verifier := NewVerifier(m)
+	keys := make(map[string]cometml.PrivKey)
+	for i := byte(0xa1); i <= 0xa4; i++ {
+		seed := [32]byte{i}
+		key, err := cometml.GenPrivKeyFromSeed(seed[:])
+		if err != nil {
+			t.Fatal(err)
+		}
+		keys[string(key.PubKey().Address())] = key
+	}
+	return verifier, keys
+}
+
 func corruptFourthSignature(commit *types.Commit) {
 	commit.Signatures[3].Signature[0] ^= 1
 }
@@ -90,9 +96,16 @@ func signFixture(t *testing.T, verifier *Verifier, keys map[string]cometml.PrivK
 		ProposerAddress: vals.Validators[0].Address,
 	}
 	partHash := sha256.Sum256([]byte("QBTC test part set"))
+	return signFixtureHeader(t, verifier, keys, flags, header, types.PartSetHeader{Total: 1, Hash: partHash[:]})
+}
+
+func signFixtureHeader(t *testing.T, verifier *Verifier, keys map[string]cometml.PrivKey, flags [4]types.BlockIDFlag,
+	header *types.Header, parts types.PartSetHeader,
+) *types.SignedHeader {
+	t.Helper()
 	commit := &types.Commit{
 		Height:     header.Height,
-		BlockID:    types.BlockID{Hash: header.Hash(), PartSetHeader: types.PartSetHeader{Total: 1, Hash: partHash[:]}},
+		BlockID:    types.BlockID{Hash: header.Hash(), PartSetHeader: parts},
 		Signatures: make([]types.CommitSig, len(flags)),
 	}
 	for i, flag := range flags {
@@ -100,7 +113,7 @@ func signFixture(t *testing.T, verifier *Verifier, keys map[string]cometml.PrivK
 			commit.Signatures[i] = types.NewCommitSigAbsent()
 			continue
 		}
-		address := vals.Validators[i].Address
+		address := verifier.validators.Validators[i].Address
 		commit.Signatures[i] = types.CommitSig{BlockIDFlag: flag, ValidatorAddress: address, Timestamp: header.Time}
 		signature, err := keys[string(address)].Sign(commit.VoteSignBytes(header.ChainID, int32(i)))
 		if err != nil {
