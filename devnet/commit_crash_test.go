@@ -220,8 +220,8 @@ func TestCommitCrashRecovery(t *testing.T) {
 			verifier := NewVerifier(manifest)
 			healthy, victim := validators[0], validators[3]
 			coin := uint64(utxo.AtomicUnitsPerQBTC)
-			raw, input, payment, change := crashTransfer(t, manifest, 10*coin)
-			conflict, _, _, _ := crashTransfer(t, manifest, 11*coin)
+			raw, input, payment, change := signedDevnetTransfer(t, manifest, 10*coin)
+			conflict, _, _, _ := signedDevnetTransfer(t, manifest, 11*coin)
 			txID, transportID, err := utxo.TransactionIDs(raw)
 			if err != nil {
 				t.Fatal(err)
@@ -255,7 +255,7 @@ func TestCommitCrashRecovery(t *testing.T) {
 			waitHeight(t, healthy, event.Height+1)
 			ctx, cancel = context.WithTimeout(t.Context(), 15*time.Second)
 			defer cancel()
-			expected := replayThrough(t, ctx, healthy, manifest, verifier, event.Height)
+			expected := replayThrough(t, ctx, healthy, manifest, event.Height)
 			checkTransfer := func(snapshot utxo.Snapshot) {
 				t.Helper()
 				_, unspent := snapshot.UTXOs[input]
@@ -303,7 +303,7 @@ func TestCommitCrashRecovery(t *testing.T) {
 			waitHeight(t, victim, later+1)
 			ctx, cancel = context.WithTimeout(t.Context(), 15*time.Second)
 			defer cancel()
-			postReplay := replayThrough(t, ctx, victim, manifest, verifier, later)
+			postReplay := replayThrough(t, ctx, victim, manifest, later)
 			checkTransfer(postReplay)
 			checkState(t, waitState(t, victim, later), postReplay)
 			t.Logf("verified height %d, block %x, transaction %x, transport ID %x: AppHash %x, LastResultsHash %x, %d atomic units burned once",
@@ -322,7 +322,7 @@ func requireRejectedSpend(t *testing.T, victim *localNode, raw []byte, reason er
 	}
 }
 
-func crashTransfer(t *testing.T, manifest *genesis.Manifest, amount uint64) ([]byte, utxo.Outpoint, utxo.Output, utxo.Output) {
+func signedDevnetTransfer(t *testing.T, manifest *genesis.Manifest, amount uint64) ([]byte, utxo.Outpoint, utxo.Output, utxo.Output) {
 	t.Helper()
 	g := manifest.LedgerGenesis()
 	alice, secret := circl.NewKeyFromSeed(&[circl.SeedSize]byte{1})
