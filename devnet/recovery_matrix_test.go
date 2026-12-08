@@ -1,0 +1,260 @@
+//go:build devnet_integration && devnet_fault_matrix
+
+package devnet
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"maps"
+	"path/filepath"
+	"testing"
+	"time"
+
+	circl "github.com/cloudflare/circl/sign/mldsa/mldsa65"
+	"github.com/cometbft/cometbft/types"
+	utxo "github.com/qubitcdev-code/QBTC"
+	"github.com/qubitcdev-code/QBTC/genesis"
+)
+
+const (
+	matrixDrain   = 10 * time.Second
+	matrixObserve = 60 * time.Second
+)
+
+func TestFourValidatorRecoveryMatrix(t *testing.T) {
+	for i := range 4 {
+		t.Run(fmt.Sprintf("offline-%d", i+1), func(t *testing.T) {
+			t.Parallel()
+			testOneValidatorOffline(t, i)
+		})
+	}
+	for i := range 4 {
+		for j := i + 1; j < 4; j++ {
+			t.Run(fmt.Sprintf("pair-%d-%d", i+1, j+1), func(t *testing.T) {
+				t.Parallel()
+				testQuorumLossPair(t, i, j)
+			})
+		}
+	}
+}
+
+func startMatrixNetwork(t *testing.T) (*genesis.Manifest, *Verifier, []*localNode, utxo.Hash, utxo.Snapshot) {
+	t.Helper()
+	manifest, validators := makeNetwork(t)
+	for _, validator := range validators {
+		validator.start(t)
+	}
+	for _, validator := range validators {
+		waitHeight(t, validator, 5)
+	}
+	verifier := NewVerifier(manifest)
+	raw, _, _, _ := signedDevnetTransfer(t, manifest, 10*utxo.AtomicUnitsPerQBTC)
+	_, txID, baseline := confirmTransfer(t, validators[0], manifest, verifier, raw)
+	for _, validator := range validators {
+		verifyAnchor(t, validator, verifier, baseline)
+	}
+	return manifest, verifier, validators, txID, baseline
+}
+
+func testOneValidatorOffline(t *testing.T, offline int) {
+	t.Helper()
+	manifest, verifier, validators, funding, baseline := startMatrixNetwork(t)
+	validators[offline].stop(t)
+	stopped := time.Now()
+	active := make([]*localNode, 0, 3)
+	for i, validator := range validators {
+		if i != offline {
+			active = append(active, validator)
+		}
+	}
+	coin := uint64(utxo.AtomicUnitsPerQBTC)
+	input := utxo.Outpoint{TxID: funding, Index: 1}
+	raw := matrixSpend(t, manifest.NetworkID(), input, baseline.UTXOs[input], 1, 2, 7*coin, coin)
+	confirmed := confirmMatrixTransfer(t, manifest, verifier, active, baseline, raw, coin, stopped, 60*time.Second)
+	restarted := time.Now()
+	validators[offline].start(t)
+	verifyMatrixAgreement(t, manifest, verifier, validators, confirmed)
+	if elapsed := time.Since(restarted); elapsed > 120*time.Second {
+		t.Fatalf("validator catch-up and authentication took %s", elapsed)
+	}
+	t.Logf("validator %d restarted and matched the signed state at height %d after %s",
+		offline+1, confirmed.Height, time.Since(restarted).Round(time.Millisecond))
+}
+
+func testQuorumLossPair(t *testing.T, first, second int) {
+	t.Helper()
+	manifest, verifier, validators, funding, baseline := startMatrixNetwork(t)
+	validators[first].stop(t)
+	validators[second].stop(t)
+	active := make([]*localNode, 0, 3)
+	for i, validator := range validators {
+		if i != first && i != second {
+			active = append(active, validator)
+		}
+	}
+
+	bobInput := utxo.Outpoint{TxID: funding}
+	pending := matrixSpend(t, manifest.NetworkID(), bobInput, baseline.UTXOs[bobInput], 2, 1, 2*utxo.AtomicUnitsPerQBTC, 0)
+	assertMatrixStall(t, verifier, active, pending)
+	restored := time.Now()
+	validators[first].start(t)
+	active = append(active, validators[first])
+	queued := confirmMatrixTransfer(t, manifest, verifier, active, baseline, pending, 0, restored, 120*time.Second)
+
+	input := utxo.Outpoint{TxID: funding, Index: 1}
+	raw := matrixSpend(t, manifest.NetworkID(), input, queued.UTXOs[input], 1, 2, 3*utxo.AtomicUnitsPerQBTC, utxo.AtomicUnitsPerQBTC)
+	confirmed := confirmMatrixTransfer(t, manifest, verifier, active, queued, raw, utxo.AtomicUnitsPerQBTC, restored, 120*time.Second)
+	caughtUp := time.Now()
+	validators[second].start(t)
+	verifyMatrixAgreement(t, manifest, verifier, validators, confirmed)
+	if elapsed := time.Since(caughtUp); elapsed > 120*time.Second {
+		t.Fatalf("fourth validator catch-up and authentication took %s", elapsed)
+	}
+	t.Logf("validators %d and %d recovered and matched state at height %d after %s",
+		first+1, second+1, confirmed.Height, time.Since(caughtUp).Round(time.Millisecond))
+}
+
+func assertMatrixStall(t *testing.T, verifier *Verifier, nodes []*localNode, pending []byte) {
+	t.Helper()
+	time.Sleep(matrixDrain)
+	_, transport, err := utxo.TransactionIDs(pending)
+	if err != nil {
+		t.Fatal(err)
+	}
+	height := func(n *localNode) int64 {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
+		defer cancel()
+		status, err := n.client.Status(ctx)
+		if err != nil {
+			t.Fatalf("read survivor status: %v", err)
+		}
+		return status.SyncInfo.LatestBlockHeight
+	}
+	baseline := make([]int64, len(nodes))
+	for i, n := range nodes {
+		h := height(n)
+		baseline[i] = h
+		ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
+		commit, err := n.client.Commit(ctx, &h)
+		cancel()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := verifier.VerifyCommit(h, &commit.SignedHeader); err != nil {
+			t.Fatalf("unauthenticated survivor height %d: %v", h, err)
+		}
+	}
+
+	start := time.Now()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	admission, err := nodes[0].client.BroadcastTxSync(ctx, pending)
+	cancel()
+	if err != nil || admission.Code != 0 || !bytes.Equal(admission.Hash, transport[:]) {
+		t.Fatalf("survivor refused the fresh pending transfer: %+v, %v", admission, err)
+	}
+	ticker := time.NewTicker(500 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		for i, n := range nodes {
+			if h := height(n); h != baseline[i] {
+				t.Fatalf("survivor height changed from %d to %d during quorum loss", baseline[i], h)
+			}
+		}
+		if time.Since(start) >= matrixObserve {
+			break
+		}
+		select {
+		case <-ticker.C:
+		case <-t.Context().Done():
+			t.Fatal(t.Context().Err())
+		}
+	}
+	t.Logf("unchanged authenticated survivor heights %v through %s after %s drain; pending transport hash %x",
+		baseline, time.Since(start).Round(time.Millisecond), matrixDrain, transport)
+}
+
+func matrixSpend(t *testing.T, network utxo.Hash, input utxo.Outpoint, output utxo.Output,
+	senderSeed, recipientSeed byte, amount, fee uint64,
+) []byte {
+	t.Helper()
+	sender, key := circl.NewKeyFromSeed(&[circl.SeedSize]byte{senderSeed})
+	recipient, _ := circl.NewKeyFromSeed(&[circl.SeedSize]byte{recipientSeed})
+	if output.OwnerID != utxo.OwnerID([circl.PublicKeySize]byte(sender.Bytes())) ||
+		amount == 0 || amount >= output.Amount || fee >= output.Amount-amount {
+		t.Fatal("test spend requires an owned input and positive recipient and change amounts")
+	}
+	body := utxo.Body{
+		NetworkID: network,
+		Inputs:    []utxo.Outpoint{input},
+		Outputs: []utxo.Output{
+			{Amount: amount, ConditionType: utxo.ConditionMLDSA65, OwnerID: utxo.OwnerID([circl.PublicKeySize]byte(recipient.Bytes()))},
+			{Amount: output.Amount - amount - fee, ConditionType: output.ConditionType, OwnerID: output.OwnerID},
+		},
+	}
+	message, err := utxo.SpendMessage(body, 0, output)
+	if err != nil {
+		t.Fatal(err)
+	}
+	witness := utxo.Witness{PublicKey: [circl.PublicKeySize]byte(sender.Bytes())}
+	if err := circl.SignTo(key, message, []byte(utxo.SpendContext), false, witness.Signature[:]); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := utxo.EncodeTransaction(utxo.Transaction{Body: body, Witnesses: []utxo.Witness{witness}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return raw
+}
+
+func confirmMatrixTransfer(t *testing.T, manifest *genesis.Manifest, verifier *Verifier, nodes []*localNode,
+	prior utxo.Snapshot, raw []byte, fee uint64, start time.Time, limit time.Duration,
+) utxo.Snapshot {
+	t.Helper()
+	height, id, state := confirmTransfer(t, nodes[0], manifest, verifier, raw)
+	tx, err := utxo.DecodeTransaction(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	expected := maps.Clone(prior.UTXOs)
+	delete(expected, tx.Inputs[0])
+	for i, output := range tx.Outputs {
+		expected[utxo.Outpoint{TxID: id, Index: uint32(i)}] = output
+	}
+	if state.Height <= prior.Height || state.BurnedFees != prior.BurnedFees+fee || !maps.Equal(state.UTXOs, expected) {
+		t.Fatal("authenticated execution changed the wrong inputs, outputs, or burned fee total")
+	}
+	for _, n := range nodes {
+		checkState(t, waitState(t, n, height), state)
+	}
+	durable := time.Since(start)
+	if durable > limit {
+		t.Fatalf("transfer %x exceeded the %s durable execution deadline after %s", id, limit, durable)
+	}
+	for _, n := range nodes {
+		verifyAnchor(t, n, verifier, state)
+	}
+	t.Logf("network %x, exact transport hash %x, body ID %x, height %d, block hash %x, AppHash %x, burned fees %d, durable within %s, successor checks completed after %s",
+		manifest.NetworkID(), types.Tx(raw).Hash(), id, height, state.LastBlockHash, state.AppHash, state.BurnedFees,
+		durable.Round(time.Millisecond), time.Since(start).Round(time.Millisecond))
+	return state
+}
+
+func verifyMatrixAgreement(t *testing.T, manifest *genesis.Manifest, verifier *Verifier, validators []*localNode, state utxo.Snapshot) {
+	t.Helper()
+	height := int64(state.Height)
+	for _, validator := range validators {
+		verifyAnchor(t, validator, verifier, state)
+		ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+		report, err := Replay(ctx, validator.client, manifest, filepath.Join(t.TempDir(), "matrix-replay.db"), height)
+		cancel()
+		if err != nil || report.State.AppHash != state.AppHash || report.State.LastBlockHash != state.LastBlockHash ||
+			report.State.BurnedFees != state.BurnedFees || !maps.Equal(report.State.UTXOs, state.UTXOs) {
+			t.Fatalf("validator %s differs at agreed height %d: %v", filepath.Base(validator.home), height, err)
+		}
+		checkState(t, waitState(t, validator, height), state)
+		t.Logf("validator %s confirmed block %x, AppHash %x, and result hash %x at height %d",
+			filepath.Base(validator.home), report.State.LastBlockHash, report.State.AppHash, report.ResultsHash, height)
+	}
+}
