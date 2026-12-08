@@ -28,6 +28,7 @@ import (
 	utxo "github.com/qubitcdev-code/QBTC"
 	"github.com/qubitcdev-code/QBTC/abciapp"
 	"github.com/qubitcdev-code/QBTC/genesis"
+	"github.com/qubitcdev-code/QBTC/internal/cometnode"
 )
 
 type crashPoint string
@@ -121,7 +122,7 @@ func (h *crashHook) halt(event *crashEvent) {
 }
 
 func (h *crashHook) openDB(ctx *cfg.DBContext) (dbm.DB, error) {
-	db, err := cfg.DefaultDBProvider(ctx)
+	db, err := cometnode.OpenDB(ctx)
 	if err != nil || ctx.ID != "state" || h.spec.Point != beforeEngineSave {
 		return db, err
 	}

@@ -59,7 +59,7 @@ func provisionValidator(args []string, stdout io.Writer) error {
 	}
 	signerDir := filepath.Join(*home, signerDirectory)
 	if err := os.Mkdir(signerDir, 0700); errors.Is(err, os.ErrExist) {
-		return errors.New("validator signer directory already exists; preserve its original key and state")
+		return errors.New("validator signer directory already exists. Preserve its original key and state")
 	} else if err != nil {
 		return fmt.Errorf("create validator signer directory: %w", err)
 	}

@@ -37,6 +37,7 @@ import (
 	utxo "github.com/qubitcdev-code/QBTC"
 	"github.com/qubitcdev-code/QBTC/abciapp"
 	"github.com/qubitcdev-code/QBTC/genesis"
+	"github.com/qubitcdev-code/QBTC/internal/cometnode"
 )
 
 const validatorHomeEnv = "QBTC_TEST_VALIDATOR_HOME"
@@ -115,7 +116,7 @@ func TestValidatorProcess(t *testing.T) {
 	defer stop()
 	logger := log.NewFilter(log.NewTMLogger(log.NewSyncWriter(os.Stderr)), log.AllowError())
 	var application abci.Application = app
-	dbProvider := cfg.DefaultDBProvider
+	dbProvider := cometnode.OpenDB
 	if setup.Crash != nil {
 		hook := &crashHook{Application: app, home: home, spec: *setup.Crash}
 		application, dbProvider = hook, hook.openDB

@@ -26,6 +26,7 @@ import (
 	"github.com/cometbft/cometbft/types"
 	"github.com/qubitcdev-code/QBTC/abciapp"
 	"github.com/qubitcdev-code/QBTC/genesis"
+	"github.com/qubitcdev-code/QBTC/internal/cometnode"
 )
 
 type observerIdentity struct {
@@ -107,7 +108,7 @@ func startNode(ctx context.Context, args []string, stdout, stderr io.Writer) err
 	}
 	genesisProvider := func() (*types.GenesisDoc, error) { return doc, nil }
 	instance, err := node.NewNodeWithContext(ctx, config, signer, key, proxy.NewLocalClientCreator(app),
-		genesisProvider, cfg.DefaultDBProvider, node.DefaultMetricsProvider(config.Instrumentation), logger)
+		genesisProvider, cometnode.OpenDB, node.DefaultMetricsProvider(config.Instrumentation), logger)
 	if err != nil {
 		return fmt.Errorf("initialize node: %w", err)
 	}
