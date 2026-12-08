@@ -6,7 +6,6 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"maps"
 	"math"
 	"slices"
 
@@ -164,15 +163,14 @@ func (l *Ledger) CommitBlock(block Block) (BlockResult, error) {
 			return err
 		}
 		candidate := newExecution(store, current.State)
-		next := maps.Clone(outputs)
-		result, err = candidate.execute(block.Height, block.Transactions, next)
+		result, err = candidate.execute(block.Height, block.Transactions, outputs)
 		if err != nil {
 			return err
 		}
 		current.State = candidate.state
 		current.LastBlockHash = block.Hash
 		current.LastDataHash = dataHash
-		if err := writeOutputs(store, outputs, next); err != nil {
+		if err := writeOutputs(store, candidate.changes); err != nil {
 			return err
 		}
 		return l.writeMetadata(store, current)
