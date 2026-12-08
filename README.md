@@ -62,6 +62,8 @@ Generate a CometBFT genesis document from a validated QBTC manifest. The bundled
 go run ./cmd/qbtc-node genesis --manifest genesis/testdata/devnet-v0.1.json > /tmp/qbtc-devnet-genesis.json
 ```
 
+Use the [observer guide](docs/testing/testnet-observer.md) to start a non-signing node, synchronize from genesis, and independently verify its signed history.
+
 ## Local four-validator devnet
 
 Run the integration tests locally on a host that permits loopback sockets.

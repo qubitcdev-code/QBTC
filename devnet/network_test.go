@@ -327,13 +327,18 @@ func (n *localNode) writeSettings(t *testing.T) {
 
 func (n *localNode) start(t *testing.T) {
 	t.Helper()
+	cmd := exec.Command(os.Args[0], "-test.run", "^TestValidatorProcess$")
+	cmd.Env = append(os.Environ(), validatorHomeEnv+"="+n.home)
+	n.startCommand(t, cmd)
+}
+
+func (n *localNode) startCommand(t *testing.T, cmd *exec.Cmd) {
+	t.Helper()
 	file, err := os.OpenFile(filepath.Join(n.home, "validator.log"), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0600)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer file.Close()
-	cmd := exec.Command(os.Args[0], "-test.run", "^TestValidatorProcess$")
-	cmd.Env = append(os.Environ(), validatorHomeEnv+"="+n.home)
 	cmd.Stdout, cmd.Stderr = file, file
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
@@ -353,12 +358,12 @@ func (n *localNode) stop(t *testing.T) {
 	select {
 	case err := <-n.done:
 		if err != nil {
-			t.Errorf("validator %s: %v\n%s", filepath.Base(n.home), err, n.tail())
+			t.Errorf("node %s: %v\n%s", filepath.Base(n.home), err, n.tail())
 		}
 	case <-time.After(10 * time.Second):
 		_ = n.cmd.Process.Kill()
 		<-n.done
-		t.Errorf("validator %s did not stop cleanly\n%s", filepath.Base(n.home), n.tail())
+		t.Errorf("node %s did not stop cleanly\n%s", filepath.Base(n.home), n.tail())
 	}
 	n.cmd = nil
 }
@@ -475,76 +480,17 @@ func confirmTransfer(t *testing.T, n *localNode, manifest *genesis.Manifest, ver
 	if _, err := ResultCommitment(1, []*abci.ExecTxResult{&inclusion.TxResult}); err != nil {
 		t.Fatal(err)
 	}
-	snapshot := replayThrough(t, ctx, n, manifest, verifier, height)
+	snapshot := replayThrough(t, ctx, n, manifest, height)
 	return height, txID, snapshot
 }
 
-func replayThrough(t *testing.T, ctx context.Context, n *localNode, manifest *genesis.Manifest, verifier *Verifier, last int64) utxo.Snapshot {
+func replayThrough(t *testing.T, ctx context.Context, n *localNode, manifest *genesis.Manifest, last int64) utxo.Snapshot {
 	t.Helper()
-	configuration := manifest.LedgerGenesis()
-	ledger, err := utxo.Open(filepath.Join(t.TempDir(), "replay.db"), configuration)
+	report, err := Replay(ctx, n.client, manifest, filepath.Join(t.TempDir(), "replay.db"), last)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer ledger.Close()
-	appHash, err := ledger.InitChain(configuration)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var previousID types.BlockID
-	// CometBFT's height-zero handshake starts from its empty Merkle root.
-	resultsHash, err := ResultCommitment(0, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for height := int64(1); height <= last+1; height++ {
-		signed, err := n.client.Commit(ctx, &height)
-		if err != nil {
-			t.Fatal(err)
-		}
-		got, err := n.client.Block(ctx, &height)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := verifier.VerifyBlock(height, &signed.SignedHeader, got.Block); err != nil {
-			t.Fatalf("verify height %d: %v", height, err)
-		}
-		if !got.BlockID.Equals(signed.Commit.BlockID) || !signed.Header.LastBlockID.Equals(previousID) ||
-			!bytes.Equal(signed.Header.AppHash, appHash[:]) || !bytes.Equal(signed.Header.LastResultsHash, resultsHash) {
-			t.Fatalf("height %d anchor mismatch: block ID=%t, parent=%t, app=%x want %x, results=%x want %x", height,
-				got.BlockID.Equals(signed.Commit.BlockID), signed.Header.LastBlockID.Equals(previousID),
-				signed.Header.AppHash, appHash, signed.Header.LastResultsHash, resultsHash)
-		}
-		if height == last+1 {
-			break
-		}
-		previousID = signed.Commit.BlockID
-		txs := got.Block.Txs.ToSliceOfBytes()
-		result, err := ledger.CommitBlock(utxo.Block{
-			Height: uint64(height), Hash: utxo.Hash(previousID.Hash), Transactions: txs,
-		})
-		if err != nil {
-			t.Fatalf("replay height %d: %v", height, err)
-		}
-		results, err := n.client.BlockResults(ctx, &height)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if results.Height != height || len(results.FinalizeBlockEvents) != 0 || len(results.ValidatorUpdates) != 0 ||
-			results.ConsensusParamUpdates != nil || !bytes.Equal(results.AppHash, result.AppHash[:]) {
-			t.Fatalf("unexpected finalize metadata at height %d", height)
-		}
-		resultsHash, err = ResultCommitment(len(txs), results.TxsResults)
-		if err != nil {
-			t.Fatal(err)
-		}
-		appHash = result.AppHash
-	}
-	snapshot, err := ledger.Snapshot()
-	if err != nil {
-		t.Fatal(err)
-	}
-	return snapshot
+	return report.State
 }
 
 func assertQuorumStalls(t *testing.T, validators []*localNode, verifier *Verifier) {

@@ -2,6 +2,8 @@ package main
 
 import (
 	"bytes"
+	"context"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -23,10 +25,10 @@ func TestGenesisCommand(t *testing.T) {
 	}
 
 	var original, alternate bytes.Buffer
-	if err := run([]string{"genesis", "--manifest", fixture}, &original); err != nil {
+	if err := run(t.Context(), []string{"genesis", "--manifest", fixture}, &original, io.Discard); err != nil {
 		t.Fatal(err)
 	}
-	if err := run([]string{"genesis", "--manifest", reformatted}, &alternate); err != nil {
+	if err := run(t.Context(), []string{"genesis", "--manifest", reformatted}, &alternate, io.Discard); err != nil {
 		t.Fatal(err)
 	}
 	if !bytes.Equal(original.Bytes(), alternate.Bytes()) {
@@ -52,8 +54,8 @@ func TestGenesisCommandErrors(t *testing.T) {
 		args   []string
 		notice string
 	}{
-		{"missing command", nil, "expected the genesis command"},
-		{"unknown command", []string{"status"}, "expected the genesis command"},
+		{"missing command", nil, "expected a command"},
+		{"unknown command", []string{"status"}, "unknown command"},
 		{"missing manifest", []string{"genesis"}, "expected a manifest path"},
 		{"missing file", []string{"genesis", "--manifest", filepath.Join(dir, "missing.json")}, "read QBTC genesis manifest"},
 		{"invalid manifest", []string{"genesis", "--manifest", invalid}, "validate QBTC genesis manifest"},
@@ -62,7 +64,7 @@ func TestGenesisCommandErrors(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var output bytes.Buffer
-			err := run(tc.args, &output)
+			err := run(t.Context(), tc.args, &output, io.Discard)
 			if err == nil || !strings.Contains(err.Error(), tc.notice) || output.Len() != 0 {
 				t.Fatalf("output %q, error %v, want empty output and a %q diagnostic", output.String(), err, tc.notice)
 			}
@@ -73,7 +75,7 @@ func TestGenesisCommandErrors(t *testing.T) {
 func TestHelp(t *testing.T) {
 	for _, args := range [][]string{{"--help"}, {"genesis", "--help"}} {
 		var output bytes.Buffer
-		if err := run(args, &output); err != nil || output.String() != usage {
+		if err := run(context.Background(), args, &output, io.Discard); err != nil || output.String() != usage {
 			t.Fatalf("help with %v returned %q and error %v", args, output.String(), err)
 		}
 	}

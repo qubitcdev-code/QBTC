@@ -1,37 +1,59 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"os"
+	"os/signal"
+	"syscall"
 
 	cmtjson "github.com/cometbft/cometbft/libs/json"
 	"github.com/qubitcdev-code/QBTC/genesis"
 )
 
-const usage = "Usage\n  qbtc-node genesis --manifest PATH\n"
+const usage = `Usage
+  qbtc-node genesis --manifest PATH
+  qbtc-node start --home PATH --peers ID@HOST:PORT[,ID@HOST:PORT...] [--rpc-listen IP:PORT] [--p2p-listen IP:PORT]
+  qbtc-node verify --manifest PATH --height HEIGHT [--rpc URL] [--tx-hash HASH]
+`
 
 func main() {
-	if err := run(os.Args[1:], os.Stdout); err != nil {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	if err := run(ctx, os.Args[1:], os.Stdout, os.Stderr); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
 }
 
-func run(args []string, stdout io.Writer) error {
+func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	if len(args) == 1 && (args[0] == "--help" || args[0] == "-h") {
 		_, err := io.WriteString(stdout, usage)
 		return err
 	}
-	if len(args) == 0 || args[0] != "genesis" {
-		return errors.New("expected the genesis command (see qbtc-node --help)")
+	if len(args) == 0 {
+		return errors.New("expected a command (see qbtc-node --help)")
 	}
+	switch args[0] {
+	case "genesis":
+		return generateGenesis(args[1:], stdout)
+	case "start":
+		return startObserver(ctx, args[1:], stdout, stderr)
+	case "verify":
+		return verifyHistory(ctx, args[1:], stdout)
+	default:
+		return fmt.Errorf("unknown command %q (see qbtc-node --help)", args[0])
+	}
+}
+
+func generateGenesis(args []string, stdout io.Writer) error {
 	flags := flag.NewFlagSet("genesis", flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
 	path := flags.String("manifest", "", "path to the QBTC genesis manifest")
-	if err := flags.Parse(args[1:]); errors.Is(err, flag.ErrHelp) {
+	if err := flags.Parse(args); errors.Is(err, flag.ErrHelp) {
 		_, err := io.WriteString(stdout, usage)
 		return err
 	} else if err != nil {
