@@ -290,6 +290,77 @@ func TestKeyedReadsReportInvalidRecords(t *testing.T) {
 	}
 }
 
+func TestDeltaCommitPreservesV1(t *testing.T) {
+	f := newFixture()
+	coin := uint64(AtomicUnitsPerQBTC)
+	funding := f.genesis.Allocations[0]
+	for range 256 {
+		f.genesis.Allocations = append(f.genesis.Allocations, f.bob.output(coin))
+	}
+	f.input.Index = 256
+	f.genesis.Allocations[f.input.Index] = funding
+	l := openInitialized(t, filepath.Join(t.TempDir(), "ledger.db"), f.genesis)
+	expected := snapshot(t, l)
+
+	signSpend := func(input Outpoint, previous, next Output, signer testKey) ([]byte, Outpoint) {
+		t.Helper()
+		body := Body{NetworkID: f.genesis.NetworkID, Inputs: []Outpoint{input}, Outputs: []Output{next}}
+		raw := signed(t, body, []Output{previous}, []testKey{signer}, SpendContext, false)
+		id, _, err := TransactionIDs(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return raw, Outpoint{TxID: id}
+	}
+	intermediate, received, settled := f.alice.output(99*coin), f.bob.output(98*coin), f.alice.output(97*coin)
+	parent, temporary := signSpend(f.input, funding, intermediate, f.alice)
+	child, payment := signSpend(temporary, intermediate, received, f.alice)
+	later, change := signSpend(payment, received, settled, f.bob)
+
+	steps := []struct {
+		transactions [][]byte
+		spent        Outpoint
+		created      Outpoint
+		output       Output
+		fee          uint64
+	}{
+		{[][]byte{parent, child}, f.input, payment, received, 2 * coin},
+		{[][]byte{later}, payment, change, settled, coin},
+		{},
+	}
+	for index, step := range steps {
+		height := uint64(index + 1)
+		block := Block{Height: height, Hash: Hash{byte(height)}, Transactions: step.transactions}
+		before := snapshot(t, l)
+		if len(step.transactions) != 0 {
+			delete(expected.UTXOs, step.spent)
+			expected.UTXOs[step.created] = step.output
+		}
+		expected.Height = height
+		expected.BurnedFees += step.fee
+		expected.TransactionCount = uint32(len(step.transactions))
+		expected.LastBlockHash = block.Hash
+		expected.AppHash = stateHash(expected.State, expected.UTXOs)
+		want := expected.State.blockResult()
+		if got, err := l.ValidateProposal(height, step.transactions); err != nil || got != want {
+			t.Fatalf("validate height %d: got %+v, want %+v, error %v", height, got, want, err)
+		}
+		if got, err := l.PreviewBlock(block); err != nil || got != want {
+			t.Fatalf("preview height %d: got %+v, want %+v, error %v", height, got, want, err)
+		}
+		assertUnchanged(t, l, before)
+		if got, err := l.CommitBlock(block); err != nil || got != want {
+			t.Fatalf("commit height %d: got %+v, want %+v, error %v", height, got, want, err)
+		}
+		if got, err := l.CommitBlock(block); err != nil || got != want {
+			t.Fatalf("replay height %d: got %+v, want %+v, error %v", height, got, want, err)
+		}
+		assertUnchanged(t, l, expected)
+		t.Logf("height %d: AppHash %x, transactions %d, burned fees %d",
+			height, want.AppHash, want.TransactionCount, expected.BurnedFees)
+	}
+}
+
 func TestProcessRecovery(t *testing.T) {
 	f := newFixture()
 	path, stage := os.Getenv("QBTC_TEST_LEDGER_PATH"), os.Getenv("QBTC_TEST_LEDGER_STAGE")

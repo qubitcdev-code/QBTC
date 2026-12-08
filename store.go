@@ -145,7 +145,7 @@ func (l *Ledger) InitChain(genesis Genesis) (Hash, error) {
 		if err != nil {
 			return err
 		}
-		if err := writeOutputs(store, nil, outputs); err != nil {
+		if err := writeOutputs(store, outputs); err != nil {
 			return err
 		}
 		return l.writeMetadata(store, metadata{State: initial})
@@ -336,20 +336,17 @@ func readOutputs(store *bolt.Bucket) (map[Outpoint]Output, error) {
 	return outputs, err
 }
 
-func writeOutputs(store *bolt.Bucket, previous, next map[Outpoint]Output) error {
-	for outpoint := range previous {
-		if _, exists := next[outpoint]; !exists {
-			if err := store.Delete(appendOutpoint(nil, outpoint)); err != nil {
+func writeOutputs(store *bolt.Bucket, changes map[Outpoint]Output) error {
+	for outpoint, output := range changes {
+		key := appendOutpoint(nil, outpoint)
+		if output.Amount == 0 {
+			if err := store.Delete(key); err != nil {
 				return err
 			}
-		}
-	}
-	for outpoint, output := range next {
-		if earlier, exists := previous[outpoint]; exists && earlier == output {
-			continue
-		}
-		if err := store.Put(appendOutpoint(nil, outpoint), appendOutput(nil, output)); err != nil {
-			return err
+		} else {
+			if err := store.Put(key, appendOutput(nil, output)); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
