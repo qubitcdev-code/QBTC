@@ -1,0 +1,80 @@
+package main
+
+import (
+	"bytes"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/qubitcdev-code/QBTC/genesis"
+)
+
+func TestGenesisCommand(t *testing.T) {
+	const expectedChainID = "qbtc-lAekT5pGjgCItadDwn2rfuj-NUuzqIvpV9kUy75LSYk"
+	fixture := filepath.Join("..", "..", "genesis", "testdata", "devnet-v0.1.json")
+	raw, err := os.ReadFile(fixture)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reformatted := filepath.Join(t.TempDir(), "manifest.json")
+	if err := os.WriteFile(reformatted, append([]byte("\n "), raw...), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	var original, alternate bytes.Buffer
+	if err := run([]string{"genesis", "--manifest", fixture}, &original); err != nil {
+		t.Fatal(err)
+	}
+	if err := run([]string{"genesis", "--manifest", reformatted}, &alternate); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(original.Bytes(), alternate.Bytes()) {
+		t.Fatal("equivalent manifests produced different genesis documents")
+	}
+	manifest, engine, err := genesis.ParseCometGenesis(original.Bytes())
+	if err != nil {
+		t.Fatalf("validate command output: %v", err)
+	}
+	if engine.ChainID != expectedChainID || manifest.ChainID() != expectedChainID {
+		t.Fatalf("generated chain ID %q, want %q", engine.ChainID, expectedChainID)
+	}
+}
+
+func TestGenesisCommandErrors(t *testing.T) {
+	dir := t.TempDir()
+	invalid := filepath.Join(dir, "invalid.json")
+	if err := os.WriteFile(invalid, []byte("{}"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name   string
+		args   []string
+		notice string
+	}{
+		{"missing command", nil, "expected the genesis command"},
+		{"unknown command", []string{"status"}, "expected the genesis command"},
+		{"missing manifest", []string{"genesis"}, "expected a manifest path"},
+		{"missing file", []string{"genesis", "--manifest", filepath.Join(dir, "missing.json")}, "read QBTC genesis manifest"},
+		{"invalid manifest", []string{"genesis", "--manifest", invalid}, "validate QBTC genesis manifest"},
+		{"unknown option", []string{"genesis", "--other"}, "flag provided but not defined"},
+		{"unexpected argument", []string{"genesis", "--manifest", invalid, "extra"}, "expected a manifest path"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var output bytes.Buffer
+			err := run(tc.args, &output)
+			if err == nil || !strings.Contains(err.Error(), tc.notice) || output.Len() != 0 {
+				t.Fatalf("output %q, error %v, want empty output and a %q diagnostic", output.String(), err, tc.notice)
+			}
+		})
+	}
+}
+
+func TestHelp(t *testing.T) {
+	for _, args := range [][]string{{"--help"}, {"genesis", "--help"}} {
+		var output bytes.Buffer
+		if err := run(args, &output); err != nil || output.String() != usage {
+			t.Fatalf("help with %v returned %q and error %v", args, output.String(), err)
+		}
+	}
+}

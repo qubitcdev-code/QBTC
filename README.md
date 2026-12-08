@@ -56,6 +56,12 @@ The `genesis` package validates the [devnet manifest](genesis/testdata/devnet-v0
 
 Run `go test ./genesis` and `python3 scripts/check-genesis-vector.py` to verify the fixture, canonical bytes, validator addresses, exact genesis outpoints, and initial application hash. The four validator seeds in the Go tests are disposable and distinct from the transfer test seeds. The transaction vector uses its own test network ID.
 
+Generate a CometBFT genesis document from a validated QBTC manifest. The bundled manifest is for local development. Operators joining a shared testnet must use the manifest agreed for that network.
+
+```sh
+go run ./cmd/qbtc-node genesis --manifest genesis/testdata/devnet-v0.1.json > /tmp/qbtc-devnet-genesis.json
+```
+
 ## Local four-validator devnet
 
 Run the integration tests locally on a host that permits loopback sockets.
