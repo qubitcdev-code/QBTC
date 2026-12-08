@@ -73,3 +73,20 @@ go test -race -tags=devnet_integration -run '^TestTransferBinaryNetwork$' -count
 ```
 
 The test builds the node binary, creates temporary wallet and validator keys, starts four validators and a separate observer, and verifies the exact submitted transfer. It checks the recipient and change amounts, input consumption, a single fee burn, and rejection of invalid or repeated spends.
+
+## Record the independent rehearsal evidence
+
+After a transfer is confirmed, use the collector from the repository with the verified candidate binary and its original public submission receipt. Choose a rehearsal block at height 2 or later containing only this transfer. The collector compares the reference node and independently synced observer at that exact height. It also checks the sender's funding output at the preceding height.
+
+```sh
+python3 scripts/collect-testnet-transfer.py --node ./qbtc-node \
+  --manifest testnet-manifest.json \
+  --reference-rpc http://127.0.0.1:26657 --observer-rpc http://127.0.0.1:27657 \
+  --receipt "$work/submission.json" --height "$height" --input "$input" \
+  --sender "$sender" --recipient "$recipient" --amount 1000000000 --fee 100000000 \
+  > transfer-evidence.json
+```
+
+Set `height` to the authenticated execution height reported by `verify --tx-hash`. The RPC endpoints above represent tunnels or listeners for separately operated nodes in a cross-host rehearsal. The collector uses only public receipts and blocks. A successful report includes the candidate source revision, manifest file digest, authenticated state and result hashes, spent input, outputs, and fee delta. A failed check produces a nonzero exit and no JSON report.
+
+The elapsed times in the report measure the complete verification invocation, including RPC and replay. For the deployment report, record node startup and catch-up time in a fresh home, time from submission to authenticated confirmation, serialized commit size, signature verification time, and resource observations alongside this evidence. Run those measurements on the actual deployment and state the workload and platform.
