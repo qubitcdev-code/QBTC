@@ -33,6 +33,31 @@ Use the [package guide](testnet-package.md) to verify and unpack the candidate. 
 | External operator rehearsal | Pending | Use a verified candidate on independent hosts. Record the agreed manifest identity, reachability, observer sync, and an authenticated transfer receipt. |
 | Deployed workload measurements | Pending | Record confirmation latency, serialized commit size, signature verification time, CPU and memory, and catch-up observations on the same external deployment. Use the [deployment measurement procedure](testnet-deployment-measurements.md) and record workload, hardware, software version, and elapsed time alongside the results. |
 
+## Local rolling upgrade and workload evidence
+
+The local Apple Silicon archive for `v0.1.0-testnet.3` came from reviewed revision `cc9fd9d4f32007771ae379765e57e35f76b82988` and has SHA-256 `5a53076704ad467300cd056b353fe46d5ab8a0f5d0ab894d425b8f921e4b8794`. The hosted macOS ARM64 job was canceled before a runner accepted it, so the [v0.1.0-testnet.3 workflow](https://github.com/qubitcdev-code/QBTC/actions/runs/48090343609/attempts/2) did not attest both archives. The package and provenance section above identifies the signed draft candidate.
+
+During the local rolling upgrade, one validator at a time stopped and restarted with its existing genesis, ledger, and signing state. While each validator was offline, the other three signed a new transfer block and its successor. The four transfer heights were 9607, 9615, 9622, and 9630. At execution height 9633, the four validators returned snapshots verified against the signed successor with AppHash `d591e9b631610eefd07b8bd4a006f98fa348fcd2c68bb4ebef9b705052b03ac1`. The four transfers spent 4000000 atomic units in payments and burned 40000 atomic units in fees.
+
+Each 30-minute workload ran four validators on one Apple M1 Max host, with eight funded payer wallets and two recipients. Submit one transfer every two seconds and two additional transfers every 30 seconds. Cycle through payment amounts from 1000000 to 9000000 atomic units and fees of 0, 25000, 50000, and 75000 atomic units across the payer wallets. Restart one validator at elapsed minutes 6, 12, 18, and 24. Keep each stopped validator offline for about 12 seconds and wait for it to recover before stopping the next one. Both runs confirmed all 1018 planned transfers, comprising 900 steady transfers and 118 burst transfers. Verify the final snapshots against a signed successor at the same execution height and reconcile every output and the fee total with the accepted workload.
+
+Time from the start of each submission until observation of its committed successor, including RPC and polling time. Sample process CPU and resident memory every five seconds, using the elapsed CPU time deltas to express CPU as a share of one core. Count process log bytes in the same 30-minute windows. The earlier run used a fresh disposable fixture while the later run used an established local ledger, so measured differences reflect both environments.
+
+| Observation | v0.1.0-testnet.2 fresh fixture | v0.1.0-testnet.3 upgraded ledger |
+| --- | --- | --- |
+| Confirmation latency p50 | 2.55 s | 2.51 s |
+| Confirmation latency p95 | 3.15 s | 2.99 s |
+| Confirmation latency p99 | 6.76 s | 6.23 s |
+| Per-validator CPU p95 | 6.97–7.37% of one core | 3.92–4.31% of one core |
+| Highest sampled resident memory per validator | 110.9 MiB | 125.9 MiB |
+| Four-validator log growth | 4006371240 bytes | 8407919 bytes |
+| Final AppHash verification height | 1358 | 12585 |
+| Workload fees burned | 38175000 atomic units | 38175000 atomic units |
+
+The earlier workload used manifest file SHA-256 `ad258470692064e10b1bb781329c81781d3eb95442b1c03757258dcc7e410ee4` and produced AppHash `bcc19157d4901fd0c601e33d859e918d5b357014f8faa7626935beea088af360` at the final audit height. The upgraded ledger used manifest file SHA-256 `8851359433c9c720b59686eda843cc397fe5373c45d397e058194adc1d2b3e13`. Its four snapshots agreed on 1034 outputs and AppHash `6b9b63cf77fde4ff0117ddb2ea116307346b520a76bc4bc659cc2122da0bfe18` at height 12585. Unspent balances totaled 9961675000 atomic units and cumulative burned fees totaled 38325000 atomic units, reconciling to the genesis supply of 10000000000 atomic units.
+
+The external operator rehearsal and public deployment measurements in the gate table remain pending.
+
 ## Independent operator inputs
 
 1. Obtain the four public ML-DSA-65 validator keys, P2P node IDs, and reachable endpoints from the operators. Each operator keeps its own key and signing state.
