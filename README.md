@@ -66,7 +66,7 @@ Use the [observer guide](docs/testing/testnet-observer.md) to start a non-signin
 Use the [validator guide](docs/testing/testnet-validator.md) to provision four fixed-set validator identities and start them from one shared manifest.
 Use the [test transfer guide](docs/testing/testnet-transfer.md) to create disposable wallets, send a transfer, and verify the confirmed outputs through an observer.
 
-Use the [testnet package guide](docs/testing/testnet-package.md) to verify or rebuild a versioned operator candidate.
+Use the [testnet package guide](docs/testing/testnet-package.md) to verify or rebuild a versioned operator candidate. The [public testnet readiness record](docs/testing/public-testnet-readiness.md) tracks the evidence and remaining operator inputs.
 
 ## Local four-validator devnet
 
