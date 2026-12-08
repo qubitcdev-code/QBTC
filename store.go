@@ -170,9 +170,12 @@ func (l *Ledger) Info() (State, error) {
 // Snapshot returns a consistent copy of all live outputs and durable metadata.
 func (l *Ledger) Snapshot() (Snapshot, error) {
 	var snapshot Snapshot
-	err := l.evaluate(func(candidate *execution) error {
-		snapshot = Snapshot{State: candidate.state, UTXOs: candidate.outputs}
-		return nil
+	err := l.viewInitialized(func(store *bolt.Bucket, state State) error {
+		outputs, err := readOutputs(store)
+		if err == nil {
+			snapshot = Snapshot{State: state, UTXOs: outputs}
+		}
+		return err
 	})
 	return snapshot, err
 }
@@ -208,7 +211,7 @@ func (l *Ledger) update(write func(*bolt.Tx) error) error {
 	return err
 }
 
-func (l *Ledger) evaluate(evaluate func(*execution) error) error {
+func (l *Ledger) viewInitialized(read func(*bolt.Bucket, State) error) error {
 	return l.view(func(tx *bolt.Tx) error {
 		store := tx.Bucket(ledgerBucket)
 		current, err := l.readMetadata(store)
@@ -218,16 +221,8 @@ func (l *Ledger) evaluate(evaluate func(*execution) error) error {
 		if !current.Initialized {
 			return ErrUninitialized
 		}
-		outputs, err := readOutputs(store)
-		if err != nil {
-			return err
-		}
-		return evaluate(newExecution(current.State, outputs))
+		return read(store, current.State)
 	})
-}
-
-func newExecution(state State, outputs map[Outpoint]Output) *execution {
-	return &execution{state: state, outputs: outputs, seen: make(map[Hash]struct{})}
 }
 
 func initialState(genesis Genesis) (State, map[Outpoint]Output, error) {
@@ -311,6 +306,19 @@ func (l *Ledger) writeMetadata(store *bolt.Bucket, current metadata) error {
 		return err
 	}
 	return store.Put(metadataKey, raw)
+}
+
+func lookupOutput(store *bolt.Bucket, outpoint Outpoint) (Output, bool, error) {
+	var key [inputSize]byte
+	rawKey := appendOutpoint(key[:0], outpoint)
+	raw := store.Get(rawKey)
+	if raw == nil && store.Bucket(rawKey) == nil {
+		return Output{}, false, nil
+	}
+	if len(raw) != outputSize {
+		return Output{}, false, fmt.Errorf("%w: invalid UTXO record", errStorage)
+	}
+	return readOutput(raw), true, nil
 }
 
 func readOutputs(store *bolt.Bucket) (map[Outpoint]Output, error) {

@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/cloudflare/circl/sign/mldsa/mldsa65"
+	bolt "go.etcd.io/bbolt"
 )
 
 type testKey struct {
@@ -144,6 +145,9 @@ func TestBaselineTransfer(t *testing.T) {
 		after.GenesisSupply != 100*AtomicUnitsPerQBTC || after.Height != 1 || after.LastBlockHash != block.Hash {
 		t.Fatalf("unexpected committed state %+v", after)
 	}
+	if err := l.CheckTransaction(raw); !errors.Is(err, ErrOutpoint) {
+		t.Fatalf("check for collision with a committed output: %v", err)
+	}
 	if err := l.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -197,6 +201,15 @@ func TestOrderedExecution(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	conflictBody := Body{
+		NetworkID: f.genesis.NetworkID,
+		Inputs:    []Outpoint{f.input},
+		Outputs:   []Output{f.bob.output(99 * AtomicUnitsPerQBTC)},
+	}
+	conflict := signed(t, conflictBody, f.genesis.Allocations, []testKey{f.alice}, SpendContext, false)
+	if err := l.CheckTransaction(conflict); err != nil {
+		t.Fatalf("conflicting spend must be valid before selecting the parent: %v", err)
+	}
 	prev := []Output{f.alice.output(89 * AtomicUnitsPerQBTC), f.bob.output(10 * AtomicUnitsPerQBTC)}
 	body := Body{
 		NetworkID: f.genesis.NetworkID,
@@ -204,6 +217,7 @@ func TestOrderedExecution(t *testing.T) {
 		Outputs:   []Output{f.bob.output(99 * AtomicUnitsPerQBTC)},
 	}
 	child := signed(t, body, prev, []testKey{f.alice, f.bob}, SpendContext, false)
+	invalidChild := signed(t, body, prev, []testKey{f.alice, f.bob}, "wrong", false)
 	otherWitnesses := signed(t, body, prev, []testKey{f.alice, f.bob}, SpendContext, true)
 	childID, childTransport, err := TransactionIDs(child)
 	if err != nil {
@@ -238,7 +252,8 @@ func TestOrderedExecution(t *testing.T) {
 	}
 
 	ordered := [][]byte{parent, otherWitnesses}
-	selected, err := l.PrepareProposal([][]byte{child, parent, parent, otherWitnesses, child}, MaxBlockTxBytes)
+	candidates := [][]byte{child, parent, conflict, parent, invalidChild, otherWitnesses, child}
+	selected, err := l.PrepareProposal(candidates, MaxBlockTxBytes)
 	if err != nil || !reflect.DeepEqual(selected, ordered) {
 		t.Fatalf("prepared %d transactions, error %v", len(selected), err)
 	}
@@ -257,6 +272,48 @@ func TestOrderedExecution(t *testing.T) {
 	}
 	if err := l.CheckTransaction(parent); !errors.Is(err, ErrInput) {
 		t.Fatalf("rebroadcast of spent output: %v", err)
+	}
+}
+
+func TestKeyedReadsReportInvalidRecords(t *testing.T) {
+	f := newFixture()
+	other := Outpoint{TxID: f.input.TxID, Index: 1}
+	previous := f.alice.output(10 * AtomicUnitsPerQBTC)
+	f.genesis.Allocations = append(f.genesis.Allocations, previous)
+	good := f.transfer(t)
+	body := Body{NetworkID: f.genesis.NetworkID, Inputs: []Outpoint{other}, Outputs: []Output{previous}}
+	bad := signed(t, body, []Output{previous}, []testKey{f.alice}, SpendContext, false)
+	for _, test := range []struct {
+		name         string
+		replaceValue func(*bolt.Bucket, []byte) error
+	}{
+		{"short value", func(store *bolt.Bucket, key []byte) error { return store.Put(key, []byte{1}) }},
+		{"empty value", func(store *bolt.Bucket, key []byte) error { return store.Put(key, nil) }},
+		{"nested bucket", func(store *bolt.Bucket, key []byte) error {
+			if err := store.Delete(key); err != nil {
+				return err
+			}
+			_, err := store.CreateBucket(key)
+			return err
+		}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			l := openInitialized(t, filepath.Join(t.TempDir(), "ledger.db"), f.genesis)
+			if err := l.update(func(tx *bolt.Tx) error {
+				return test.replaceValue(tx.Bucket(ledgerBucket), appendOutpoint(nil, other))
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if err := l.CheckTransaction(good); err != nil {
+				t.Fatalf("check unrelated valid spend: %v", err)
+			}
+			if err := l.CheckTransaction(bad); !errors.Is(err, errStorage) {
+				t.Fatalf("check malformed input record: %v", err)
+			}
+			if selected, err := l.PrepareProposal([][]byte{good, bad}, MaxBlockTxBytes); !errors.Is(err, errStorage) || len(selected) != 0 {
+				t.Fatalf("malformed input record returned %d transactions, error %v", len(selected), err)
+			}
+		})
 	}
 }
 
