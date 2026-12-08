@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/hex"
 	"encoding/json"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"strconv"
@@ -21,7 +22,12 @@ import (
 )
 
 func TestTransferBinaryNetwork(t *testing.T) {
-	binary := buildNodeBinary(t)
+	binary := os.Getenv("QBTC_TEST_NODE_BINARY")
+	if binary == "" {
+		binary = buildNodeBinary(t)
+	} else if !filepath.IsAbs(binary) {
+		t.Fatal("QBTC_TEST_NODE_BINARY must be an absolute path")
+	}
 	dir := t.TempDir()
 	amount := uint64(utxo.AtomicUnitsPerQBTC)
 	senderKey := filepath.Join(dir, "sender.key")

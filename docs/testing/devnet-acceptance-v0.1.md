@@ -113,7 +113,7 @@ Recommended follow-up tests include a 3/1 partition that progresses on the quoru
 
 ## 7. Current review gates
 
-The integration baseline uses CometBFT v0.40.1 and provides versioned [genesis](../../genesis/testdata/devnet-v0.1.json) and [transfer](../../testdata/transfer-v1.json) fixtures. The [Ledger workflow](../../.github/workflows/ledger.yml) checks both vectors, runs the packages under the Go race detector, exercises bbolt write faults, and runs the four-validator, commit crash, observer, and validator binary integration tests.
+The integration baseline uses CometBFT v0.40.1 and provides versioned [genesis](../../genesis/testdata/devnet-v0.1.json) and [transfer](../../testdata/transfer-v1.json) fixtures. The [Ledger workflow](../../.github/workflows/ledger.yml) checks both vectors, runs the packages under the Go race detector, exercises bbolt write faults, and runs the four-validator, commit crash, observer, validator binary, and transfer binary integration tests.
 
 | Area | Evidence established | Remaining gate |
 | --- | --- | --- |

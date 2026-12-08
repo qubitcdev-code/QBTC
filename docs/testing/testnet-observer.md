@@ -4,10 +4,13 @@ The observer uses a dedicated node home and a trusted QBTC genesis manifest. It 
 
 ## Build and configure
 
-Go 1.25 or later is required. Build from the repository root.
+Use the unpacked candidate binary or build from the repository root with Go 1.25 or later. Run the configuration commands from the directory containing the binary.
 
 ```sh
 go build -trimpath -o qbtc-node ./cmd/qbtc-node
+```
+
+```sh
 mkdir -p observer/config
 ./qbtc-node genesis --manifest testnet-manifest.json > observer/config/genesis.json
 ```

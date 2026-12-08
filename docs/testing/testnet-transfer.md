@@ -4,10 +4,13 @@ This workflow uses two disposable ML-DSA-65 wallets, a running four-validator te
 
 ## Create the two wallet identities
 
-Build the node binary from the repository root and use a fresh directory for the two wallets. These examples use `jq` to extract values from JSON.
+Use the unpacked candidate binary or build from the repository root. Use a fresh directory for the two wallets. These examples use `jq` to extract values from JSON.
 
 ```sh
 go build -trimpath -o qbtc-node ./cmd/qbtc-node
+```
+
+```sh
 work=$(mktemp -d)
 ./qbtc-node wallet-init --wallet "$work/sender.key" > "$work/sender.json"
 ./qbtc-node wallet-init --wallet "$work/recipient.key" > "$work/recipient.json"
