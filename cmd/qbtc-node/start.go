@@ -19,7 +19,6 @@ import (
 	cometed "github.com/cometbft/cometbft/crypto/ed25519"
 	cmtjson "github.com/cometbft/cometbft/libs/json"
 	"github.com/cometbft/cometbft/libs/log"
-	"github.com/cometbft/cometbft/libs/tempfile"
 	"github.com/cometbft/cometbft/node"
 	"github.com/cometbft/cometbft/p2p"
 	cmtproto "github.com/cometbft/cometbft/proto/tendermint/types"
@@ -43,13 +42,15 @@ func (observerIdentity) SignProposal(string, *cmtproto.Proposal) error {
 	return errors.New("observer nodes cannot sign consensus proposals")
 }
 
-func startObserver(ctx context.Context, args []string, stdout, stderr io.Writer) error {
+func startNode(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	flags := flag.NewFlagSet("start", flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
-	home := flags.String("home", "", "observer node home")
+	home := flags.String("home", "", "node home")
 	peers := flags.String("peers", "", "comma-separated persistent P2P peers")
 	rpcListen := flags.String("rpc-listen", "127.0.0.1:26657", "RPC IP address and port")
 	p2pListen := flags.String("p2p-listen", "0.0.0.0:26656", "P2P IP address and port")
+	validatorMode := flags.Bool("validator", false, "enable the provisioned consensus signer")
+	allowDuplicateIP := flags.Bool("allow-duplicate-ip", false, "allow peers sharing an IP address during local rehearsals")
 	if err := flags.Parse(args); errors.Is(err, flag.ErrHelp) {
 		_, err := io.WriteString(stdout, usage)
 		return err
@@ -59,17 +60,18 @@ func startObserver(ctx context.Context, args []string, stdout, stderr io.Writer)
 	if *home == "" || *peers == "" || flags.NArg() != 0 {
 		return errors.New("start requires --home PATH and --peers ID@HOST:PORT[,ID@HOST:PORT...]")
 	}
-	config, err := observerConfig(*home, *peers, *rpcListen, *p2pListen)
+	config, err := nodeConfig(*home, *peers, *rpcListen, *p2pListen)
 	if err != nil {
 		return err
 	}
+	config.P2P.AllowDuplicateIP = *allowDuplicateIP
 	raw, err := os.ReadFile(config.GenesisFile())
 	if err != nil {
-		return fmt.Errorf("read observer genesis: %w", err)
+		return fmt.Errorf("read node genesis: %w", err)
 	}
 	_, doc, err := genesis.ParseCometGenesis(raw)
 	if err != nil {
-		return fmt.Errorf("validate observer genesis: %w", err)
+		return fmt.Errorf("validate node genesis: %w", err)
 	}
 	logger := log.NewTMLogger(log.NewSyncWriter(stderr))
 	if delay := time.Until(doc.GenesisTime); delay > 0 {
@@ -86,51 +88,49 @@ func startObserver(ctx context.Context, args []string, stdout, stderr io.Writer)
 		return nil
 	}
 	if err := os.MkdirAll(config.DBDir(), 0700); err != nil {
-		return fmt.Errorf("create observer data directory: %w", err)
+		return fmt.Errorf("create node data directory: %w", err)
 	}
 	app, err := abciapp.Open(filepath.Join(config.DBDir(), "utxo.db"), raw)
 	if err != nil {
-		return fmt.Errorf("open observer ledger: %w", err)
+		return fmt.Errorf("open node ledger: %w", err)
 	}
 	defer app.Close()
 
 	// The open ledger locks this node home while its identity is loaded or created.
-	key, err := loadObserverKey(config.NodeKeyFile())
+	key, err := loadNodeKey(config.NodeKeyFile())
 	if err != nil {
-		return fmt.Errorf("prepare observer P2P identity: %w", err)
+		return fmt.Errorf("prepare P2P identity: %w", err)
 	}
-	publicKey := key.PubKey()
-	for _, validator := range doc.Validators {
-		if bytes.Equal(publicKey.Address(), validator.Address) {
-			return errors.New("observer identity matches a genesis validator address")
-		}
+	signer, role, err := nodeSigner(config.RootDir, doc, key.PubKey(), *validatorMode)
+	if err != nil {
+		return err
 	}
 	genesisProvider := func() (*types.GenesisDoc, error) { return doc, nil }
-	observer, err := node.NewNodeWithContext(ctx, config, observerIdentity{publicKey}, key, proxy.NewLocalClientCreator(app),
+	instance, err := node.NewNodeWithContext(ctx, config, signer, key, proxy.NewLocalClientCreator(app),
 		genesisProvider, cfg.DefaultDBProvider, node.DefaultMetricsProvider(config.Instrumentation), logger)
 	if err != nil {
-		return fmt.Errorf("initialize observer: %w", err)
+		return fmt.Errorf("initialize node: %w", err)
 	}
-	if observer.GenesisDoc().ChainID != doc.ChainID {
-		return errors.New("observer database belongs to a different genesis")
+	if instance.GenesisDoc().ChainID != doc.ChainID {
+		return errors.New("node database belongs to a different genesis")
 	}
-	if err := observer.Start(); err != nil {
-		return fmt.Errorf("start observer: %w", err)
+	if err := instance.Start(); err != nil {
+		return fmt.Errorf("start node: %w", err)
 	}
-	logger.Info("QBTC observer started", "chain_id", doc.ChainID, "node_id", key.ID())
+	logger.Info("QBTC node started", "role", role, "chain_id", doc.ChainID, "node_id", key.ID())
 	select {
 	case <-ctx.Done():
 	case <-app.Failed():
 	}
-	stopErr := observer.Stop()
-	observer.Wait()
+	stopErr := instance.Stop()
+	instance.Wait()
 	if failure := app.Failure(); failure != nil {
-		return fmt.Errorf("observer ledger halted: %w", failure)
+		return fmt.Errorf("node ledger halted: %w", failure)
 	}
 	return stopErr
 }
 
-func observerConfig(home, peers, rpcListen, p2pListen string) (*cfg.Config, error) {
+func nodeConfig(home, peers, rpcListen, p2pListen string) (*cfg.Config, error) {
 	rpc, err := netip.ParseAddrPort(rpcListen)
 	if err != nil || rpc.Port() == 0 || rpc.Addr().Zone() != "" {
 		return nil, errors.New("RPC listener must be an IP address and nonzero port")
@@ -167,12 +167,12 @@ func observerConfig(home, peers, rpcListen, p2pListen string) (*cfg.Config, erro
 	return config, config.ValidateBasic()
 }
 
-func loadObserverKey(path string) (*p2p.NodeKey, error) {
+func loadNodeKey(path string) (*p2p.NodeKey, error) {
 	info, err := os.Lstat(path)
 	var key *p2p.NodeKey
 	if err == nil {
 		if !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0 {
-			return nil, errors.New("observer P2P key must be a private regular file")
+			return nil, errors.New("P2P key must be a private regular file")
 		}
 		key, err = p2p.LoadNodeKey(path)
 		if err != nil {
@@ -180,7 +180,7 @@ func loadObserverKey(path string) (*p2p.NodeKey, error) {
 		}
 		private, ok := key.PrivKey.(cometed.PrivKey)
 		if !ok || len(private) != ed25519.PrivateKeySize || !bytes.Equal(private, ed25519.NewKeyFromSeed(private[:ed25519.SeedSize])) {
-			return nil, errors.New("invalid observer Ed25519 P2P key")
+			return nil, errors.New("invalid Ed25519 P2P key")
 		}
 	} else if errors.Is(err, os.ErrNotExist) {
 		key = &p2p.NodeKey{PrivKey: cometed.GenPrivKey()}
@@ -188,16 +188,22 @@ func loadObserverKey(path string) (*p2p.NodeKey, error) {
 		if err != nil {
 			return nil, err
 		}
-		if err := tempfile.WriteFileAtomic(path, data, 0600); err != nil {
+		if err := publishPrivateFile(path, data); errors.Is(err, os.ErrExist) {
+			return loadNodeKey(path)
+		} else if err != nil {
 			return nil, err
 		}
 	} else {
 		return nil, err
 	}
-	dir, err := os.Open(filepath.Dir(path))
+	return key, syncDirectory(filepath.Dir(path))
+}
+
+func syncDirectory(path string) error {
+	dir, err := os.Open(path)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	defer dir.Close()
-	return key, dir.Sync()
+	return dir.Sync()
 }

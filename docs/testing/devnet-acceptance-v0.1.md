@@ -113,12 +113,12 @@ Recommended follow-up tests include a 3/1 partition that progresses on the quoru
 
 ## 7. Current review gates
 
-The integration baseline uses CometBFT v0.40.1 and provides versioned [genesis](../../genesis/testdata/devnet-v0.1.json) and [transfer](../../testdata/transfer-v1.json) fixtures. The [Ledger workflow](../../.github/workflows/ledger.yml) checks both vectors, runs the packages under the Go race detector, exercises bbolt write faults, and runs the four-validator integration and commit crash tests.
+The integration baseline uses CometBFT v0.40.1 and provides versioned [genesis](../../genesis/testdata/devnet-v0.1.json) and [transfer](../../testdata/transfer-v1.json) fixtures. The [Ledger workflow](../../.github/workflows/ledger.yml) checks both vectors, runs the packages under the Go race detector, exercises bbolt write faults, and runs the four-validator, commit crash, observer, and validator binary integration tests.
 
 | Area | Evidence established | Remaining gate |
 | --- | --- | --- |
 | Ledger and finality | Wire and genesis vectors, ordered transfer execution, independent commit verification, and application and result hashes anchored in the signed successor header | Record implementation evidence for all mandatory cases in the completion report |
-| Validator availability | One validator offline, a representative two-validator stall, quorum restoration, catch-up, and a whole-network restart | Run all four single-validator cases and all six quorum-loss pairs with the specified observation windows. Verify an identical application state at an agreed height and exercise signer persistence across restart |
+| Validator availability | One validator offline, a representative two-validator stall, quorum restoration, catch-up, and a whole-network restart. Four provisioned binaries finalized transfers, a restarted validator contributed a verified vote, and a reopened signer refused a conflicting vote | Run all four single-validator cases and all six quorum-loss pairs with the specified observation windows. Verify an identical application state at an agreed height across the fault matrix |
 | Commit recovery | Real process termination after ABCI execution, after durable ledger commit, and before the engine's consensus-state write. Recovery verified the same-height application and result hashes and a single fee burn | Exercise the separate crash immediately after block decision and capture the full recovery evidence |
 | Performance | Reproducible local estimates for ledger scaling and an isolated state tree experiment | Measure transaction confirmation latency, signature-verification cost, commit size, CPU and memory, and catch-up time on the deployed test workload |
 
