@@ -32,6 +32,8 @@ curl --fail http://127.0.0.1:26657/status
 
 The validator command checks that its consensus key is in genesis and that its signer files are complete before opening listeners. For multiple nodes on one host during a disposable rehearsal, assign each node distinct RPC and P2P ports and explicitly use `--allow-duplicate-ip`. Across separate hosts, use the default duplicate-IP checks.
 
+Both validator and observer startup default to info-level logs. Set `--log-level debug` during diagnosis. Debug logs can grow quickly on a busy node. Rotate process logs during long-running deployments.
+
 Stop with Ctrl-C or SIGTERM. Restart with the same home and manifest. Preserve the signing state together with the key and chain data. If the current signing state has been lost or rolled back, keep the signer offline until the operators have established a safe recovery procedure. The node cannot detect a rollback of every local copy made outside the program.
 
 Operators and observers can follow the [observer verification guide](testnet-observer.md) to verify a committed transfer, application hash, and result hash from the shared genesis.

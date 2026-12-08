@@ -24,6 +24,7 @@ func TestStartRejectsInvalidConfiguration(t *testing.T) {
 		{"zero port", []string{"--peers", testPeer, "--rpc-listen", "127.0.0.1:0"}, "RPC listener"},
 		{"scoped IPv6 P2P address", []string{"--peers", testPeer, "--p2p-listen", "[fe80::1%eth0]:26656"}, "P2P listener"},
 		{"overlapping listeners", []string{"--peers", testPeer, "--p2p-listen", "0.0.0.0:26657"}, "must not overlap"},
+		{"invalid log level", []string{"--peers", testPeer, "--log-level", "verbose"}, "invalid --log-level"},
 		{"invalid genesis", []string{"--peers", testPeer}, "validate node genesis"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
