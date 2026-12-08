@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/cloudflare/circl/sign/mldsa/mldsa65"
+	bolt "go.etcd.io/bbolt"
 )
 
 type testKey struct {
@@ -55,7 +56,7 @@ func (f fixture) transfer(t *testing.T) []byte {
 	return signed(t, body, f.genesis.Allocations, []testKey{f.alice}, SpendContext, false)
 }
 
-func signed(t *testing.T, body Body, previous []Output, signers []testKey, context string, randomized bool) []byte {
+func signed(t testing.TB, body Body, previous []Output, signers []testKey, context string, randomized bool) []byte {
 	t.Helper()
 	tx := Transaction{Body: body, Witnesses: make([]Witness, len(signers))}
 	for index, key := range signers {
@@ -144,6 +145,9 @@ func TestBaselineTransfer(t *testing.T) {
 		after.GenesisSupply != 100*AtomicUnitsPerQBTC || after.Height != 1 || after.LastBlockHash != block.Hash {
 		t.Fatalf("unexpected committed state %+v", after)
 	}
+	if err := l.CheckTransaction(raw); !errors.Is(err, ErrOutpoint) {
+		t.Fatalf("check for collision with a committed output: %v", err)
+	}
 	if err := l.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -197,6 +201,15 @@ func TestOrderedExecution(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	conflictBody := Body{
+		NetworkID: f.genesis.NetworkID,
+		Inputs:    []Outpoint{f.input},
+		Outputs:   []Output{f.bob.output(99 * AtomicUnitsPerQBTC)},
+	}
+	conflict := signed(t, conflictBody, f.genesis.Allocations, []testKey{f.alice}, SpendContext, false)
+	if err := l.CheckTransaction(conflict); err != nil {
+		t.Fatalf("conflicting spend must be valid before selecting the parent: %v", err)
+	}
 	prev := []Output{f.alice.output(89 * AtomicUnitsPerQBTC), f.bob.output(10 * AtomicUnitsPerQBTC)}
 	body := Body{
 		NetworkID: f.genesis.NetworkID,
@@ -204,6 +217,7 @@ func TestOrderedExecution(t *testing.T) {
 		Outputs:   []Output{f.bob.output(99 * AtomicUnitsPerQBTC)},
 	}
 	child := signed(t, body, prev, []testKey{f.alice, f.bob}, SpendContext, false)
+	invalidChild := signed(t, body, prev, []testKey{f.alice, f.bob}, "wrong", false)
 	otherWitnesses := signed(t, body, prev, []testKey{f.alice, f.bob}, SpendContext, true)
 	childID, childTransport, err := TransactionIDs(child)
 	if err != nil {
@@ -238,7 +252,8 @@ func TestOrderedExecution(t *testing.T) {
 	}
 
 	ordered := [][]byte{parent, otherWitnesses}
-	selected, err := l.PrepareProposal([][]byte{child, parent, parent, otherWitnesses, child}, MaxBlockTxBytes)
+	candidates := [][]byte{child, parent, conflict, parent, invalidChild, otherWitnesses, child}
+	selected, err := l.PrepareProposal(candidates, MaxBlockTxBytes)
 	if err != nil || !reflect.DeepEqual(selected, ordered) {
 		t.Fatalf("prepared %d transactions, error %v", len(selected), err)
 	}
@@ -257,6 +272,142 @@ func TestOrderedExecution(t *testing.T) {
 	}
 	if err := l.CheckTransaction(parent); !errors.Is(err, ErrInput) {
 		t.Fatalf("rebroadcast of spent output: %v", err)
+	}
+}
+
+func TestKeyedReadsReportInvalidRecords(t *testing.T) {
+	f := newFixture()
+	other := Outpoint{TxID: f.input.TxID, Index: 1}
+	previous := f.alice.output(10 * AtomicUnitsPerQBTC)
+	f.genesis.Allocations = append(f.genesis.Allocations, previous)
+	good := f.transfer(t)
+	body := Body{NetworkID: f.genesis.NetworkID, Inputs: []Outpoint{other}, Outputs: []Output{previous}}
+	bad := signed(t, body, []Output{previous}, []testKey{f.alice}, SpendContext, false)
+	for _, test := range []struct {
+		name         string
+		replaceValue func(*bolt.Bucket, []byte) error
+	}{
+		{"short value", func(store *bolt.Bucket, key []byte) error { return store.Put(key, []byte{1}) }},
+		{"empty value", func(store *bolt.Bucket, key []byte) error { return store.Put(key, nil) }},
+		{"nested bucket", func(store *bolt.Bucket, key []byte) error {
+			if err := store.Delete(key); err != nil {
+				return err
+			}
+			_, err := store.CreateBucket(key)
+			return err
+		}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			l := openInitialized(t, filepath.Join(t.TempDir(), "ledger.db"), f.genesis)
+			if err := l.update(func(tx *bolt.Tx) error {
+				return test.replaceValue(tx.Bucket(ledgerBucket), appendOutpoint(nil, other))
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if err := l.CheckTransaction(good); err != nil {
+				t.Fatalf("check unrelated valid spend: %v", err)
+			}
+			if err := l.CheckTransaction(bad); !errors.Is(err, errStorage) {
+				t.Fatalf("check malformed input record: %v", err)
+			}
+			if selected, err := l.PrepareProposal([][]byte{good, bad}, MaxBlockTxBytes); !errors.Is(err, errStorage) || len(selected) != 0 {
+				t.Fatalf("malformed input record returned %d transactions, error %v", len(selected), err)
+			}
+		})
+	}
+}
+
+func TestDeltaCommitPreservesV1(t *testing.T) {
+	f := newFixture()
+	coin := uint64(AtomicUnitsPerQBTC)
+	funding := f.genesis.Allocations[0]
+	for range 256 {
+		f.genesis.Allocations = append(f.genesis.Allocations, f.bob.output(coin))
+	}
+	f.input.Index = 256
+	f.genesis.Allocations[f.input.Index] = funding
+	path := filepath.Join(t.TempDir(), "ledger.db")
+	l, err := Open(path, f.genesis)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := l.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	if _, err := l.InitChain(f.genesis); err != nil {
+		t.Fatal(err)
+	}
+	expected := snapshot(t, l)
+
+	signSpend := func(input Outpoint, previous, next Output, signer testKey) ([]byte, Outpoint) {
+		t.Helper()
+		body := Body{NetworkID: f.genesis.NetworkID, Inputs: []Outpoint{input}, Outputs: []Output{next}}
+		raw := signed(t, body, []Output{previous}, []testKey{signer}, SpendContext, false)
+		id, _, err := TransactionIDs(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return raw, Outpoint{TxID: id}
+	}
+	intermediate, received, settled := f.alice.output(99*coin), f.bob.output(98*coin), f.alice.output(97*coin)
+	parent, temporary := signSpend(f.input, funding, intermediate, f.alice)
+	child, payment := signSpend(temporary, intermediate, received, f.alice)
+	later, change := signSpend(payment, received, settled, f.bob)
+
+	steps := []struct {
+		transactions [][]byte
+		spent        Outpoint
+		created      Outpoint
+		output       Output
+		fee          uint64
+	}{
+		{[][]byte{parent, child}, f.input, payment, received, 2 * coin},
+		{[][]byte{later}, payment, change, settled, coin},
+		{},
+	}
+	for index, step := range steps {
+		height := uint64(index + 1)
+		block := Block{Height: height, Hash: Hash{byte(height)}, Transactions: step.transactions}
+		before := snapshot(t, l)
+		if len(step.transactions) != 0 {
+			delete(expected.UTXOs, step.spent)
+			expected.UTXOs[step.created] = step.output
+		}
+		expected.Height = height
+		expected.BurnedFees += step.fee
+		expected.TransactionCount = uint32(len(step.transactions))
+		expected.LastBlockHash = block.Hash
+		expected.AppHash = stateHash(expected.State, expected.UTXOs)
+		want := expected.State.blockResult()
+		if got, err := l.ValidateProposal(height, step.transactions); err != nil || got != want {
+			t.Fatalf("validate height %d: got %+v, want %+v, error %v", height, got, want, err)
+		}
+		if got, err := l.PreviewBlock(block); err != nil || got != want {
+			t.Fatalf("preview height %d: got %+v, want %+v, error %v", height, got, want, err)
+		}
+		assertUnchanged(t, l, before)
+		if got, err := l.CommitBlock(block); err != nil || got != want {
+			t.Fatalf("commit height %d: got %+v, want %+v, error %v", height, got, want, err)
+		}
+		if height == 1 {
+			if err := l.Close(); err != nil {
+				t.Fatal(err)
+			}
+			reopened, err := Open(path, f.genesis)
+			if err != nil {
+				t.Fatal(err)
+			}
+			l = reopened
+			assertUnchanged(t, l, expected)
+		}
+		if got, err := l.CommitBlock(block); err != nil || got != want {
+			t.Fatalf("replay height %d: got %+v, want %+v, error %v", height, got, want, err)
+		}
+		assertUnchanged(t, l, expected)
+		t.Logf("height %d: AppHash %x, transactions %d, burned fees %d",
+			height, want.AppHash, want.TransactionCount, expected.BurnedFees)
 	}
 }
 

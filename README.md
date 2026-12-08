@@ -6,7 +6,7 @@ QBTC is an early-stage Layer 1 blockchain project exploring Bitcoin-inspired UTX
 
 ## Project status
 
-The repository contains the devnet specifications and a standalone Go implementation of the single-node UTXO state machine. The CometBFT adapter, four-validator devnet, and independent finality verification remain development milestones.
+The repository contains the devnet specification, the Go UTXO ledger, and a four-validator CometBFT integration test with independent finality and execution checks.
 
 ## Proposed architecture
 
@@ -46,7 +46,29 @@ The fault tests use a disposable copy of the pinned bbolt module to exercise int
 
 The [wire version 1 transfer vector](testdata/transfer-v1.json) contains disposable test seeds, packed keys, signing inputs, the deterministic signature, full transaction bytes, and expected state commitments. The Go test regenerates and applies the vector. The Python script independently checks encoding and hashes. To verify the signature with OpenSSL 3.5 or later, run `python3 scripts/check-transaction-vector.py --openssl openssl`.
 
-The tests cover the 100-QBTC genesis transfer, zero-fee dependent transactions, exact identifiers and state hashes, transaction and proposal rejection, and process-exit recovery. The engine integration will validate the canonical genesis manifest, account for engine-specific proposal overhead, construct the ABCI results, and exercise the [devnet acceptance plan](docs/testing/devnet-acceptance-v0.1.md).
+The tests cover the 100-QBTC genesis transfer, zero-fee dependent transactions, exact identifiers and state hashes, transaction and proposal rejection, and process-exit recovery. The ABCI adapter accounts for CometBFT protobuf proposal overhead and publishes ledger changes only after its durable Commit.
+
+The [state commitment baseline](docs/testing/state-commitment-baseline.md) measures ledger scaling and reproduces an isolated incremental state proof experiment.
+
+## Devnet genesis
+
+The `genesis` package validates the [devnet manifest](genesis/testdata/devnet-v0.1.json) and derives the QBTC network ID from RFC 8785 canonical JSON. It builds a CometBFT v0.40.1 genesis document and validates supplied engine genesis JSON before the engine can fill defaults. Consensus parameters use CometBFT JSON encoding, including decimal strings for 64-bit integers. The version 1 engine genesis uses an empty `app_hash` because `InitChain` returns the first application hash.
+
+Run `go test ./genesis` and `python3 scripts/check-genesis-vector.py` to verify the fixture, canonical bytes, validator addresses, exact genesis outpoints, and initial application hash. The four validator seeds in the Go tests are disposable and distinct from the transfer test seeds. The transaction vector uses its own test network ID.
+
+## Local four-validator devnet
+
+Run the integration tests locally on a host that permits loopback sockets.
+
+```sh
+go test -race -tags=devnet_integration -run '^(TestFourValidators|TestCommitCrashRecovery)$' -count=1 -timeout=4m -v ./devnet
+```
+
+The test starts four independent CometBFT processes with disposable keys, separate temporary data directories, and loopback RPC and peer connections. It verifies signed transfer inclusion, independently replays committed blocks, and checks the application hash and ordered result commitment against the signed successor header. The test also checks progress with one validator offline, a short two-validator stall, quorum restoration, catch-up, and a whole-network restart with the original signer state. Failures include validator log output.
+
+`TestCommitCrashRecovery` sends SIGKILL after ABCI execution, after the ledger commits durably and before the ABCI commit reply, and immediately before CometBFT writes its consensus-state batch. Each case restarts the killed validator with its original data. The recovered state hash and ordered execution results match independent replay and the signed successor header at the transfer height. The recovered ledger rejects the spent input and retains the two transfer outputs and a single fee burn.
+
+The full [devnet acceptance plan](docs/testing/devnet-acceptance-v0.1.md) also requires every offline validator and quorum-loss pair, longer observation windows, a separate crash immediately after block decision, and signer-persistence evidence.
 
 ## Participate
 
