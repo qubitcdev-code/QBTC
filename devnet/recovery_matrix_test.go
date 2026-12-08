@@ -100,7 +100,7 @@ func testQuorumLossPair(t *testing.T, first, second int) {
 	restored := time.Now()
 	validators[first].start(t)
 	active = append(active, validators[first])
-	queued := confirmMatrixTransfer(t, manifest, verifier, active, baseline, pending, 0, restored, 120*time.Second)
+	queued := confirmMatrixTransfer(t, manifest, verifier, active, baseline, pending, utxo.Amount{}, restored, 120*time.Second)
 
 	input := utxo.Outpoint{TxID: funding, Index: 1}
 	raw := matrixSpend(t, manifest.NetworkID(), input, queued.UTXOs[input], 1, 2, testQBTC(t, 3), testQBTC(t, 1))
