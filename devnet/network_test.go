@@ -42,9 +42,11 @@ import (
 const validatorHomeEnv = "QBTC_TEST_VALIDATOR_HOME"
 
 type settings struct {
-	RPC   string
-	P2P   string
-	Peers string
+	RPC            string
+	P2P            string
+	Peers          string
+	Crash          *crashSpec `json:",omitempty"`
+	RecoveryHeight int64      `json:",omitempty"`
 }
 
 type localNode struct {
@@ -112,10 +114,19 @@ func TestValidatorProcess(t *testing.T) {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	logger := log.NewFilter(log.NewTMLogger(log.NewSyncWriter(os.Stderr)), log.AllowError())
-	validator, err := node.NewNodeWithContext(ctx, config, signer, nodeKey, proxy.NewLocalClientCreator(app),
-		genesisProvider, cfg.DefaultDBProvider, node.DefaultMetricsProvider(config.Instrumentation), logger)
+	var application abci.Application = app
+	dbProvider := cfg.DefaultDBProvider
+	if setup.Crash != nil {
+		hook := &crashHook{Application: app, home: home, spec: *setup.Crash}
+		application, dbProvider = hook, hook.openDB
+	}
+	validator, err := node.NewNodeWithContext(ctx, config, signer, nodeKey, proxy.NewLocalClientCreator(application),
+		genesisProvider, dbProvider, node.DefaultMetricsProvider(config.Instrumentation), logger)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if setup.RecoveryHeight != 0 {
+		recordRecoveredState(t, ctx, app, home, setup.RecoveryHeight)
 	}
 	if err := validator.Start(); err != nil {
 		t.Fatal(err)
@@ -298,15 +309,20 @@ func makeNetwork(t *testing.T) (*genesis.Manifest, []*localNode) {
 			}
 		}
 		n.settings.Peers = strings.Join(peers, ",")
-		data, err := json.Marshal(n.settings)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(filepath.Join(n.home, "settings.json"), data, 0600); err != nil {
-			t.Fatal(err)
-		}
+		n.writeSettings(t)
 	}
 	return manifest, validators
+}
+
+func (n *localNode) writeSettings(t *testing.T) {
+	t.Helper()
+	data, err := json.Marshal(n.settings)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(n.home, "settings.json"), data, 0600); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func (n *localNode) start(t *testing.T) {
@@ -597,6 +613,7 @@ func verifyAnchor(t *testing.T, n *localNode, verifier *Verifier, expected utxo.
 	}
 	if results.Height != height || !bytes.Equal(current.Commit.BlockID.Hash, expected.LastBlockHash[:]) ||
 		!next.Header.LastBlockID.Equals(current.Commit.BlockID) ||
+		!bytes.Equal(results.AppHash, expected.AppHash[:]) ||
 		!bytes.Equal(next.Header.AppHash, expected.AppHash[:]) ||
 		!bytes.Equal(next.Header.LastResultsHash, resultsHash) {
 		t.Fatalf("validator %s does not agree with authenticated replay at height %d", filepath.Base(n.home), height)

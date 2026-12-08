@@ -56,15 +56,17 @@ Run `go test ./genesis` and `python3 scripts/check-genesis-vector.py` to verify 
 
 ## Local four-validator devnet
 
-Run the integration test locally on a host that permits loopback sockets.
+Run the integration tests locally on a host that permits loopback sockets.
 
 ```sh
-go test -tags=devnet_integration -run '^TestFourValidators$' -count=1 -timeout=3m -v ./devnet
+go test -race -tags=devnet_integration -run '^(TestFourValidators|TestCommitCrashRecovery)$' -count=1 -timeout=4m -v ./devnet
 ```
 
 The test starts four independent CometBFT processes with disposable keys, separate temporary data directories, and loopback RPC and peer connections. It verifies signed transfer inclusion, independently replays committed blocks, and checks the application hash and ordered result commitment against the signed successor header. The test also checks progress with one validator offline, a short two-validator stall, quorum restoration, catch-up, and a whole-network restart with the original signer state. Failures include validator log output.
 
-This is a representative integration run. The full [devnet acceptance plan](docs/testing/devnet-acceptance-v0.1.md) also requires every offline validator and quorum-loss pair, longer observation windows, process termination at engine commit boundaries, and signer-persistence evidence.
+`TestCommitCrashRecovery` sends SIGKILL after ABCI execution, after the ledger commits durably and before the ABCI commit reply, and immediately before CometBFT writes its consensus-state batch. Each case restarts the killed validator with its original data. The recovered state hash and ordered execution results match independent replay and the signed successor header at the transfer height. The recovered ledger rejects the spent input and retains the two transfer outputs and a single fee burn.
+
+The full [devnet acceptance plan](docs/testing/devnet-acceptance-v0.1.md) also requires every offline validator and quorum-loss pair, longer observation windows, a separate crash immediately after block decision, and signer-persistence evidence.
 
 ## Participate
 
