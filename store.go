@@ -15,7 +15,7 @@ import (
 
 const (
 	maxAllocations = 65_535
-	storeVersion   = 1
+	storeVersion   = 2
 )
 
 var (
@@ -45,8 +45,8 @@ type diskMetadata struct {
 	Version          uint8
 	NetworkID        Hash
 	InitialHash      Hash
-	GenesisSupply    uint64
-	BurnedFees       uint64
+	GenesisSupply    [amountSize]byte
+	BurnedFees       [amountSize]byte
 	Height           uint64
 	AppHash          Hash
 	LastBlockHash    Hash
@@ -246,7 +246,7 @@ func initialState(genesis Genesis) (State, map[Outpoint]Output, error) {
 
 // GenesisTxID returns the transaction ID used for the ordered genesis allocations.
 func GenesisTxID(networkID Hash) Hash {
-	return taggedHash("QBTC/GENESIS/v1\x00", networkID[:])
+	return taggedHash("QBTC/GENESIS/v2\x00", networkID[:])
 }
 
 func (l *Ledger) readMetadata(store *bolt.Bucket) (metadata, error) {
@@ -255,21 +255,25 @@ func (l *Ledger) readMetadata(store *bolt.Bucket) (metadata, error) {
 	}
 	var disk diskMetadata
 	raw := store.Get(metadataKey)
+	if len(raw) > 0 && raw[0] != storeVersion {
+		return metadata{}, fmt.Errorf("%w: unsupported ledger schema %d", errStorage, raw[0])
+	}
 	if len(raw) != binary.Size(disk) {
 		return metadata{}, fmt.Errorf("%w: metadata length", errStorage)
 	}
 	if _, err := binary.Decode(raw, binary.LittleEndian, &disk); err != nil {
 		return metadata{}, fmt.Errorf("%w: %w", errStorage, err)
 	}
-	if disk.Version != storeVersion || disk.Height > math.MaxInt64 ||
-		disk.BurnedFees > disk.GenesisSupply || disk.TransactionCount > MaxBlockInputs {
+	supply := readAmountLE(disk.GenesisSupply[:])
+	burned := readAmountLE(disk.BurnedFees[:])
+	if disk.Height > math.MaxInt64 || burned.Cmp(supply) > 0 || disk.TransactionCount > MaxBlockInputs {
 		return metadata{}, fmt.Errorf("%w: metadata fields", errStorage)
 	}
-	if disk.NetworkID != l.origin.NetworkID || disk.GenesisSupply != l.origin.GenesisSupply ||
+	if disk.NetworkID != l.origin.NetworkID || supply != l.origin.GenesisSupply ||
 		disk.InitialHash != l.origin.AppHash {
 		return metadata{}, ErrGenesis
 	}
-	if disk.Height == 0 && (disk.AppHash != disk.InitialHash || disk.BurnedFees != 0 ||
+	if disk.Height == 0 && (disk.AppHash != disk.InitialHash || !burned.IsZero() ||
 		disk.LastBlockHash != (Hash{}) || disk.LastDataHash != (Hash{}) || disk.TransactionCount != 0) {
 		return metadata{}, fmt.Errorf("%w: height-zero metadata", errStorage)
 	}
@@ -277,8 +281,8 @@ func (l *Ledger) readMetadata(store *bolt.Bucket) (metadata, error) {
 		State: State{
 			Initialized:      true,
 			NetworkID:        disk.NetworkID,
-			GenesisSupply:    disk.GenesisSupply,
-			BurnedFees:       disk.BurnedFees,
+			GenesisSupply:    supply,
+			BurnedFees:       burned,
 			Height:           disk.Height,
 			AppHash:          disk.AppHash,
 			LastBlockHash:    disk.LastBlockHash,
@@ -293,8 +297,8 @@ func (l *Ledger) writeMetadata(store *bolt.Bucket, current metadata) error {
 		Version:          storeVersion,
 		NetworkID:        current.NetworkID,
 		InitialHash:      l.origin.AppHash,
-		GenesisSupply:    current.GenesisSupply,
-		BurnedFees:       current.BurnedFees,
+		GenesisSupply:    [amountSize]byte(current.GenesisSupply.appendLE(nil)),
+		BurnedFees:       [amountSize]byte(current.BurnedFees.appendLE(nil)),
 		Height:           current.Height,
 		AppHash:          current.AppHash,
 		LastBlockHash:    current.LastBlockHash,
@@ -339,7 +343,7 @@ func readOutputs(store *bolt.Bucket) (map[Outpoint]Output, error) {
 func writeOutputs(store *bolt.Bucket, changes map[Outpoint]Output) error {
 	for outpoint, output := range changes {
 		key := appendOutpoint(nil, outpoint)
-		if output.Amount == 0 {
+		if output.Amount.IsZero() {
 			if err := store.Delete(key); err != nil {
 				return err
 			}

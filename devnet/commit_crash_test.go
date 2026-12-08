@@ -242,9 +242,9 @@ func TestCommitCrashRecovery(t *testing.T) {
 			manifest, validators := makeNetwork(t)
 			verifier := NewVerifier(manifest)
 			healthy, victim := validators[0], validators[3]
-			coin := uint64(utxo.AtomicUnitsPerQBTC)
-			raw, input, payment, change := signedDevnetTransfer(t, manifest, 10*coin)
-			conflict, _, _, _ := signedDevnetTransfer(t, manifest, 11*coin)
+
+			raw, input, payment, change := signedDevnetTransfer(t, manifest, testQBTC(t, 10))
+			conflict, _, _, _ := signedDevnetTransfer(t, manifest, testQBTC(t, 11))
 			txID, transportID, err := utxo.TransactionIDs(raw)
 			if err != nil {
 				t.Fatal(err)
@@ -282,7 +282,7 @@ func TestCommitCrashRecovery(t *testing.T) {
 			checkTransfer := func(snapshot utxo.Snapshot) {
 				t.Helper()
 				_, unspent := snapshot.UTXOs[input]
-				if unspent || len(snapshot.UTXOs) != 2 || snapshot.BurnedFees != coin ||
+				if unspent || len(snapshot.UTXOs) != 2 || snapshot.BurnedFees != testQBTC(t, 1) ||
 					snapshot.UTXOs[utxo.Outpoint{TxID: txID}] != payment ||
 					snapshot.UTXOs[utxo.Outpoint{TxID: txID, Index: 1}] != change {
 					t.Fatalf("transfer effects differ from one spend and one fee burn: %+v", snapshot)
@@ -329,7 +329,7 @@ func TestCommitCrashRecovery(t *testing.T) {
 			postReplay := replayThrough(t, ctx, victim, manifest, later)
 			checkTransfer(postReplay)
 			checkState(t, waitState(t, victim, later), postReplay)
-			t.Logf("verified height %d, block %x, transaction %x, transport ID %x: AppHash %x, LastResultsHash %x, %d atomic units burned once",
+			t.Logf("verified height %d, block %x, transaction %x, transport ID %x: AppHash %x, LastResultsHash %x, %s atomic units burned once",
 				event.Height, expected.LastBlockHash, txID, transportID, expected.AppHash, originalHash, expected.BurnedFees)
 		})
 	}
@@ -345,7 +345,7 @@ func requireRejectedSpend(t *testing.T, victim *localNode, raw []byte, reason er
 	}
 }
 
-func signedDevnetTransfer(t *testing.T, manifest *genesis.Manifest, amount uint64) ([]byte, utxo.Outpoint, utxo.Output, utxo.Output) {
+func signedDevnetTransfer(t *testing.T, manifest *genesis.Manifest, amount utxo.Amount) ([]byte, utxo.Outpoint, utxo.Output, utxo.Output) {
 	t.Helper()
 	g := manifest.LedgerGenesis()
 	alice, secret := circl.NewKeyFromSeed(&[circl.SeedSize]byte{1})
@@ -357,7 +357,7 @@ func signedDevnetTransfer(t *testing.T, manifest *genesis.Manifest, amount uint6
 		OwnerID: utxo.OwnerID([circl.PublicKeySize]byte(bob.Bytes())),
 	}
 	change := previous
-	change.Amount -= payment.Amount + utxo.AtomicUnitsPerQBTC
+	change.Amount = testChange(t, previous.Amount, payment.Amount, testQBTC(t, 1))
 	tx := utxo.Transaction{
 		Body:      utxo.Body{NetworkID: g.NetworkID, Inputs: []utxo.Outpoint{input}, Outputs: []utxo.Output{payment, change}},
 		Witnesses: make([]utxo.Witness, 1),
@@ -458,7 +458,7 @@ func checkCrashCheckpoint(t *testing.T, checkpoint crashCheckpoint, event crashE
 	}
 	if event.Point == afterFinalize || event.Point == afterDecision {
 		if checkpoint.ledger.Height != uint64(event.Height-1) || !bytes.Equal(checkpoint.ledger.AppHash[:], block.AppHash) ||
-			checkpoint.ledger.BurnedFees != 0 || checkpoint.response != nil {
+			!checkpoint.ledger.BurnedFees.IsZero() || checkpoint.response != nil {
 			t.Fatal("ledger or finalize response advanced before application commit")
 		}
 		return
@@ -553,11 +553,11 @@ func TestGenesisCrashRecovery(t *testing.T) {
 	for _, n := range validators {
 		waitHeight(t, n, 3)
 	}
-	coin := uint64(utxo.AtomicUnitsPerQBTC)
-	raw, input, payment, change := signedDevnetTransfer(t, manifest, 10*coin)
+
+	raw, input, payment, change := signedDevnetTransfer(t, manifest, testQBTC(t, 10))
 	verifier := NewVerifier(manifest)
 	height, txID, state := confirmTransfer(t, victim, manifest, verifier, raw)
-	if _, exists := state.UTXOs[input]; exists || state.BurnedFees != coin || len(state.UTXOs) != 2 ||
+	if _, exists := state.UTXOs[input]; exists || state.BurnedFees != testQBTC(t, 1) || len(state.UTXOs) != 2 ||
 		state.UTXOs[utxo.Outpoint{TxID: txID}] != payment || state.UTXOs[utxo.Outpoint{TxID: txID, Index: 1}] != change {
 		t.Fatal("recovered genesis did not produce the expected spend and single fee burn")
 	}
@@ -569,6 +569,6 @@ func TestGenesisCrashRecovery(t *testing.T) {
 		t.Fatalf("recovered process did not retain its validator role: %v", err)
 	}
 	voteHeight := waitForValidatorVote(t, validators[0], verifier, status.ValidatorInfo.Address, height)
-	t.Logf("height-zero restart retained genesis AppHash %x and AppVersion %d, finalized height %d, voted at height %d, and burned %d atomic units once",
+	t.Logf("height-zero restart retained genesis AppHash %x and AppVersion %d, finalized height %d, voted at height %d, and burned %s atomic units once",
 		expected.AppHash, utxo.AppVersion, height, voteHeight, state.BurnedFees)
 }

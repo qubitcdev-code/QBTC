@@ -19,13 +19,15 @@ These are design goals subject to specification, implementation, review, and tes
 
 ## Initial development milestone
 
-1. [Specify the transaction format, signature domains, UTXO rules, and genesis configuration](docs/protocol/devnet-v0.1.md).
+1. [Specify the transaction format, signature domains, UTXO rules, and genesis configuration](docs/protocol/devnet-v2.md).
 2. Implement and exercise the single-node ledger.
 3. Run four independent local validator processes with equal configured voting power.
 4. Confirm a signed transfer and independently verify its commit signatures.
 5. Test one-node failure, loss of quorum, recovery, and agreement on block and application-state hashes.
 
 The first local milestone uses a fixed validator set. Dynamic staking, validator admission and exit, and slashing require additional protocol work.
+
+Wire v2 uses 18 decimal places and fresh node homes. Use the corresponding [wire v1 specification](docs/protocol/devnet-v0.1.md) and v1 binary to verify earlier devnet history.
 
 ## Single-node ledger
 
@@ -44,7 +46,7 @@ sh scripts/test-storage-faults.sh
 
 The fault tests use a disposable copy of the pinned bbolt module to exercise interruption after dirty pages and after the metadata page have been written. They also verify that an I/O failure prevents reads and retries on the affected ledger until it is reopened.
 
-The [wire version 1 transfer vector](testdata/transfer-v1.json) contains disposable test seeds, packed keys, signing inputs, the deterministic signature, full transaction bytes, and expected state commitments. The Go test regenerates and applies the vector. The Python script independently checks encoding and hashes. To verify the signature with OpenSSL 3.5 or later, run `python3 scripts/check-transaction-vector.py --openssl openssl`.
+The [wire version 2 transfer vector](testdata/transfer-v2.json) contains disposable test seeds, packed keys, signing inputs, the deterministic signature, full transaction bytes, and expected state commitments. The Go test regenerates and applies the vector. The Python script independently checks encoding and hashes. To verify the signature with OpenSSL 3.5 or later, run `python3 scripts/check-transaction-vector.py --openssl openssl`.
 
 The tests cover the 100-QBTC genesis transfer, zero-fee dependent transactions, exact identifiers and state hashes, transaction and proposal rejection, and process-exit recovery. The ABCI adapter accounts for CometBFT protobuf proposal overhead and publishes ledger changes only after its durable Commit.
 
@@ -52,14 +54,14 @@ The [state commitment baseline](docs/testing/state-commitment-baseline.md) measu
 
 ## Devnet genesis
 
-The `genesis` package validates the [devnet manifest](genesis/testdata/devnet-v0.1.json) and derives the QBTC network ID from RFC 8785 canonical JSON. It builds a CometBFT v0.40.1 genesis document and validates supplied engine genesis JSON before the engine can fill defaults. Consensus parameters use CometBFT JSON encoding, including decimal strings for 64-bit integers. The version 1 engine genesis uses an empty `app_hash` because `InitChain` returns the first application hash.
+The `genesis` package validates the [devnet manifest](genesis/testdata/devnet-v2.json) and derives the QBTC network ID from RFC 8785 canonical JSON. It builds a CometBFT v0.40.1 genesis document and validates supplied engine genesis JSON before the engine can fill defaults. Consensus parameters use CometBFT JSON encoding, including decimal strings for 64-bit integers. The version 2 engine genesis uses an empty `app_hash` because `InitChain` returns the first application hash.
 
 Run `go test ./genesis` and `python3 scripts/check-genesis-vector.py` to verify the fixture, canonical bytes, validator addresses, exact genesis outpoints, and initial application hash. The four validator seeds in the Go tests are disposable and distinct from the transfer test seeds. The transaction vector uses its own test network ID.
 
 Generate a CometBFT genesis document from a validated QBTC manifest. The bundled manifest is for local development. Operators joining a shared testnet must use the manifest agreed for that network.
 
 ```sh
-go run ./cmd/qbtc-node genesis --manifest genesis/testdata/devnet-v0.1.json > /tmp/qbtc-devnet-genesis.json
+go run ./cmd/qbtc-node genesis --manifest genesis/testdata/devnet-v2.json > /tmp/qbtc-devnet-genesis.json
 ```
 
 Use the [observer guide](docs/testing/testnet-observer.md) to start a non-signing node, synchronize from genesis, and independently verify its signed history.
@@ -80,7 +82,7 @@ The test starts four independent CometBFT processes with disposable keys, separa
 
 `TestCommitCrashRecovery` sends SIGKILL after a decided block is saved and before application execution, after execution and before application commit, after the ledger commits and before its reply, and before CometBFT writes the new consensus state. Each restart recovers the signed state and ordered result commitment, with one transfer and one fee burn. `TestGenesisCrashRecovery` stops a process after height-zero initialization is durable and before the ABCI reply. The restarted validator handshakes at the same genesis state, votes in the network, and participates in confirming a test transfer.
 
-Use the [four-validator matrix](docs/testing/devnet-quorum-matrix.md) for all individual outages and quorum-loss pairs. The [devnet acceptance plan](docs/testing/devnet-acceptance-v0.1.md) defines the evidence and independent operator gates for the testnet.
+Use the [18-decimal acceptance instructions](docs/testing/devnet-v2-precision.md) for a same-height comparison after binary validator recovery. Use the [four-validator matrix](docs/testing/devnet-quorum-matrix.md) for all individual outages and quorum-loss pairs. The [devnet acceptance plan](docs/testing/devnet-acceptance-v0.1.md) defines the evidence and independent operator gates for the testnet.
 
 ## Participate
 

@@ -35,11 +35,11 @@ func sendTransfer(ctx context.Context, args []string, stdout io.Writer) error {
 	if *path == "" || *wallet == "" || flags.NArg() != 0 {
 		return errors.New("send requires --manifest PATH and --wallet PATH")
 	}
-	amountUnits, err := strconv.ParseUint(*amount, 10, 63)
-	if err != nil || amountUnits == 0 {
+	amountUnits, err := utxo.ParseAmount(*amount)
+	if err != nil || amountUnits.IsZero() {
 		return errors.New("--amount must be positive and within the monetary bound")
 	}
-	feeUnits, err := strconv.ParseUint(*fee, 10, 63)
+	feeUnits, err := utxo.ParseAmount(*fee)
 	if err != nil {
 		return errors.New("--fee requires a nonnegative atomic-unit amount within the monetary bound")
 	}
@@ -114,7 +114,7 @@ func sendTransfer(ctx context.Context, args []string, stdout io.Writer) error {
 }
 
 func signTransfer(network utxo.Hash, public *mldsa65.PublicKey, private *mldsa65.PrivateKey, input utxo.Outpoint,
-	previous utxo.Output, recipient utxo.Hash, amount, fee uint64,
+	previous utxo.Output, recipient utxo.Hash, amount, fee utxo.Amount,
 ) ([]byte, error) {
 	var witness utxo.Witness
 	public.Pack(&witness.PublicKey)
@@ -122,7 +122,12 @@ func signTransfer(network utxo.Hash, public *mldsa65.PublicKey, private *mldsa65
 	if previous.ConditionType != utxo.ConditionMLDSA65 || previous.OwnerID != owner {
 		return nil, errors.New("input is not controlled by this wallet")
 	}
-	if amount == 0 || amount > previous.Amount || fee > previous.Amount-amount {
+	cost, err := amount.Add(fee)
+	if err != nil || amount.IsZero() {
+		return nil, errors.New("input cannot fund the requested amount and fee")
+	}
+	change, err := previous.Amount.Sub(cost)
+	if err != nil {
 		return nil, errors.New("input cannot fund the requested amount and fee")
 	}
 	body := utxo.Body{
@@ -130,7 +135,7 @@ func signTransfer(network utxo.Hash, public *mldsa65.PublicKey, private *mldsa65
 		Inputs:    []utxo.Outpoint{input},
 		Outputs:   []utxo.Output{{Amount: amount, ConditionType: utxo.ConditionMLDSA65, OwnerID: recipient}},
 	}
-	if change := previous.Amount - amount - fee; change > 0 {
+	if !change.IsZero() {
 		body.Outputs = append(body.Outputs, utxo.Output{Amount: change, ConditionType: utxo.ConditionMLDSA65, OwnerID: owner})
 	}
 	message, err := utxo.SpendMessage(body, 0, previous)

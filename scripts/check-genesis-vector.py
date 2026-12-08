@@ -34,20 +34,20 @@ def require_equal(label, actual, expected):
         raise SystemExit(f"Genesis vector mismatch: {label}")
 
 
-def main():
+def verify(version, stem, width, scale):
     root = Path(__file__).resolve().parents[1]
     directory = root / "genesis" / "testdata"
-    manifest = load(directory / "devnet-v0.1.json")
-    vector = load(directory / "devnet-v0.1-vector.json")
+    manifest = load(directory / f"{stem}.json")
+    vector = load(directory / f"{stem}-vector.json")
     # This known fixture uses only ASCII strings, integers, and containers.
     # In this subset sorted compact JSON uses the required JCS bytes.
     canonical = json.dumps(
         manifest, ensure_ascii=False, sort_keys=True, separators=(",", ":")
     ).encode("ascii")
-    require_equal("canonical bytes", canonical, (directory / "devnet-v0.1.jcs.json").read_bytes())
+    require_equal("canonical bytes", canonical, (directory / f"{stem}.jcs.json").read_bytes())
 
-    network = sha256(b"QBTC/NETWORK/v1\0" + canonical).digest()
-    txid = sha256(b"QBTC/GENESIS/v1\0" + network).digest()
+    network = sha256(f"QBTC/NETWORK/v{version}\0".encode("ascii") + canonical).digest()
+    txid = sha256(f"QBTC/GENESIS/v{version}\0".encode("ascii") + network).digest()
     chain_id = "qbtc-" + urlsafe_b64encode(network).decode("ascii").rstrip("=")
     validators = [bytes.fromhex(item["public_key"]) for item in manifest["validators"]]
     require_equal("validator count", len(validators), 4)
@@ -56,18 +56,20 @@ def main():
     require_equal("validator powers", [item["power"] for item in manifest["validators"]], [1] * 4)
     addresses = [sha256(key).digest()[:20].hex() for key in validators]
 
-    alice = bytes.fromhex(load(root / "testdata" / "transfer-v1.json")["alice_public_key"])
+    alice = bytes.fromhex(load(root / "testdata" / f"transfer-v{version}.json")["alice_public_key"])
     alice_owner = sha256(b"QBTC/OWNER/v1\0" + alice).hexdigest()
     require_equal("Alice allocation", manifest["allocations"], [
-        {"amount": "10000000000", "condition_type": 1, "owner_id": alice_owner}
+        {"amount": str(100 * scale), "condition_type": 1, "owner_id": alice_owner}
     ])
     records = [
-        txid + pack("<IQB", index, int(item["amount"]), item["condition_type"])
+        txid + pack("<I", index) + int(item["amount"]).to_bytes(width, "little")
+        + bytes([item["condition_type"]])
         + bytes.fromhex(item["owner_id"])
         for index, item in enumerate(manifest["allocations"])
     ]
     app_hash = sha256(
-        b"QBTC/STATE/v1\0" + network + pack("<QQQ", 0, 0, len(records)) + b"".join(records)
+        f"QBTC/STATE/v{version}\0".encode("ascii") + network + bytes(8 + width)
+        + pack("<Q", len(records)) + b"".join(records)
     ).hexdigest()
 
     for field, value in {
@@ -79,8 +81,9 @@ def main():
         "initial_app_hash": app_hash,
     }.items():
         require_equal(field, value, vector[field])
-    print("QBTC devnet genesis vector verified")
+    print(f"QBTC wire v{version} genesis vector verified")
 
 
 if __name__ == "__main__":
-    main()
+    verify(1, "devnet-v0.1", 8, 10**8)
+    verify(2, "devnet-v2", 16, 10**18)

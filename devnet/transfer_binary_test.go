@@ -7,6 +7,8 @@ import (
 	"context"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -30,7 +32,6 @@ func TestTransferBinaryNetwork(t *testing.T) {
 		t.Fatal("QBTC_TEST_NODE_BINARY must be an absolute path")
 	}
 	dir := t.TempDir()
-	amount := uint64(utxo.AtomicUnitsPerQBTC)
 	senderKey := filepath.Join(dir, "sender.key")
 	recipientKey := filepath.Join(dir, "recipient.key")
 	var sender, recipient struct {
@@ -42,8 +43,8 @@ func TestTransferBinaryNetwork(t *testing.T) {
 		t.Fatal("expected two separate wallet identities")
 	}
 
-	manifest, path, nodes, _ := provisionBinaryValidators(t, binary, []binaryAllocation{
-		{Amount: strconv.FormatUint(100*amount, 10), ConditionType: utxo.ConditionMLDSA65, OwnerID: sender.OwnerID},
+	manifest, path, nodes, entries := provisionBinaryValidators(t, binary, []binaryAllocation{
+		{Amount: testQBTC(t, 100).String(), ConditionType: utxo.ConditionMLDSA65, OwnerID: sender.OwnerID},
 	})
 	for _, n := range nodes {
 		n.startCommand(t, exec.Command(binary, binaryValidatorStartArgs(n)...))
@@ -65,7 +66,7 @@ func TestTransferBinaryNetwork(t *testing.T) {
 	readNodeCommand(t, binary, &funding, "verify", "--manifest", path, "--rpc", rpc, "--height", "2", "--owner-id", sender.OwnerID)
 	genesisID := utxo.GenesisTxID(manifest.NetworkID())
 	if len(funding.Unspent) != 1 || funding.Unspent[0].TxID != hex.EncodeToString(genesisID[:]) ||
-		funding.Unspent[0].Index != 0 || funding.Unspent[0].Amount != "10000000000" {
+		funding.Unspent[0].Index != 0 || funding.Unspent[0].Amount != "100000000000000000000" {
 		t.Fatalf("unexpected verified funding: %+v", funding.Unspent)
 	}
 
@@ -83,15 +84,15 @@ func TestTransferBinaryNetwork(t *testing.T) {
 			t.Fatalf("expected error %q, got %v\n%s", notice, err, raw)
 		}
 	}
-	reject("chain does not match", sendArgs("../genesis/testdata/devnet-v0.1.json", senderKey, outpoint, "1000000000", "100000000")...)
-	reject("not controlled", sendArgs(path, recipientKey, outpoint, "1000000000", "100000000")...)
-	reject("unknown or already spent", sendArgs(path, senderKey, funding.Unspent[0].TxID+":9", "1000000000", "100000000")...)
-	reject("--amount must be positive", sendArgs(path, senderKey, outpoint, "0", "100000000")...)
-	reject("--fee requires", sendArgs(path, senderKey, outpoint, "1000000000", "-1")...)
-	reject("cannot fund", sendArgs(path, senderKey, outpoint, "10000000000", "1")...)
+	reject("chain does not match", sendArgs("../genesis/testdata/devnet-v2.json", senderKey, outpoint, "25000000000000000000", "1000000000000000000")...)
+	reject("not controlled", sendArgs(path, recipientKey, outpoint, "25000000000000000000", "1000000000000000000")...)
+	reject("unknown or already spent", sendArgs(path, senderKey, funding.Unspent[0].TxID+":9", "25000000000000000000", "1000000000000000000")...)
+	reject("--amount must be positive", sendArgs(path, senderKey, outpoint, "0", "1000000000000000000")...)
+	reject("--fee requires", sendArgs(path, senderKey, outpoint, "25000000000000000000", "-1")...)
+	reject("cannot fund", sendArgs(path, senderKey, outpoint, "100000000000000000000", "1")...)
 
 	var sent receipt
-	args := sendArgs(path, senderKey, outpoint, "1000000000", "100000000")
+	args := sendArgs(path, senderKey, outpoint, "25000000000000000000", "1000000000000000000")
 	readNodeCommand(t, binary, &sent, args...)
 	transport, err := hex.DecodeString(sent.TransactionHash)
 	if err != nil || len(transport) != 32 || len(sent.TransactionID) != 64 {
@@ -141,12 +142,12 @@ func TestTransferBinaryNetwork(t *testing.T) {
 	readNodeCommand(t, binary, &change, append(verifyArgs, "--owner-id", sender.OwnerID)...)
 	if paid.Height != uint64(height) || paid.Height != change.Height || paid.TransactionID != sent.TransactionID ||
 		paid.TransactionHash != sent.TransactionHash || paid.AppHash != change.AppHash || paid.ResultsHash != change.ResultsHash ||
-		len(paid.AppHash) != 64 || len(paid.ResultsHash) != 64 || paid.BurnedFees != "100000000" || change.BurnedFees != paid.BurnedFees {
+		len(paid.AppHash) != 64 || len(paid.ResultsHash) != 64 || paid.BurnedFees != "1000000000000000000" || change.BurnedFees != paid.BurnedFees {
 		t.Fatalf("unexpected authenticated receipts: %+v, %+v", paid, change)
 	}
-	expectedRecipient := abciapp.OutputRecord{TxID: sent.TransactionID, Index: 0, Amount: "1000000000",
+	expectedRecipient := abciapp.OutputRecord{TxID: sent.TransactionID, Index: 0, Amount: "25000000000000000000",
 		ConditionType: utxo.ConditionMLDSA65, OwnerID: recipient.OwnerID}
-	expectedChange := abciapp.OutputRecord{TxID: sent.TransactionID, Index: 1, Amount: "8900000000",
+	expectedChange := abciapp.OutputRecord{TxID: sent.TransactionID, Index: 1, Amount: "74000000000000000000",
 		ConditionType: utxo.ConditionMLDSA65, OwnerID: sender.OwnerID}
 	if len(paid.Unspent) != 1 || paid.Unspent[0] != expectedRecipient ||
 		len(change.Unspent) != 1 || change.Unspent[0] != expectedChange {
@@ -211,6 +212,84 @@ func TestTransferBinaryNetwork(t *testing.T) {
 		authenticated.Height, authenticated.AppHash, authenticated.ResultsHash)
 	t.Logf("verified transfer %s at height %d with AppHash %s, result hash %s and a single fee burn of %s atomic units",
 		paid.TransactionHash, paid.Height, paid.AppHash, paid.ResultsHash, paid.BurnedFees)
+
+	// Spend one atomic unit while a validator is offline. The observer checks
+	// the original wide output and the new state independently from genesis.
+	restarting := nodes[len(nodes)-1]
+	restarting.stop(t)
+	var minimum receipt
+	readNodeCommand(t, binary, &minimum, sendArgs(path, senderKey, sent.TransactionID+":1", "1", "2")...)
+	minimumHash, err := hex.DecodeString(minimum.TransactionHash)
+	if err != nil || len(minimumHash) != len(utxo.Hash{}) {
+		t.Fatalf("invalid minimum transfer receipt: %+v", minimum)
+	}
+	wait(t, observer, "index one-atomic-unit transfer", 30*time.Second, func(ctx context.Context) error {
+		inclusion, err = observer.client.Tx(ctx, minimumHash, true)
+		return err
+	})
+	minimumHeight := inclusion.Height
+	waitHeight(t, observer, minimumHeight+1)
+	var minimumPaid receipt
+	readNodeCommand(t, binary, &minimumPaid, "verify", "--manifest", path, "--rpc", "http://"+observer.settings.RPC,
+		"--height", strconv.FormatInt(minimumHeight, 10), "--owner-id", recipient.OwnerID, "--tx-hash", minimum.TransactionHash)
+	minimumOutput := abciapp.OutputRecord{TxID: minimum.TransactionID, Index: 0, Amount: "1",
+		ConditionType: utxo.ConditionMLDSA65, OwnerID: recipient.OwnerID}
+	if minimumPaid.TransactionID != minimum.TransactionID || minimumPaid.TransactionHash != minimum.TransactionHash ||
+		minimumPaid.Height != uint64(minimumHeight) || minimumPaid.BurnedFees != "1000000000000000002" ||
+		len(minimumPaid.Unspent) != 2 || !slices.Contains(minimumPaid.Unspent, expectedRecipient) ||
+		!slices.Contains(minimumPaid.Unspent, minimumOutput) {
+		t.Fatalf("unexpected observer receipt for minimum transfer: %+v", minimumPaid)
+	}
+	t.Logf("minimum transfer %s finalized with three live validators at height %d, AppHash %s, results hash %s",
+		minimum.TransactionHash, minimumHeight, minimumPaid.AppHash, minimumPaid.ResultsHash)
+
+	restarting.startCommand(t, exec.Command(binary, binaryValidatorStartArgs(restarting)...))
+	allNodes := append(slices.Clone(nodes), observer)
+	var expected utxo.Snapshot
+	for i, n := range allNodes {
+		waitHeight(t, n, minimumHeight+1)
+		ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+		report, err := Replay(ctx, n.client, manifest, filepath.Join(t.TempDir(), "v2-replay.db"), minimumHeight)
+		cancel()
+		if err != nil {
+			t.Fatalf("replay %s: %v", n.home, err)
+		}
+		state := report.State
+		if state.Height != uint64(minimumHeight) || hex.EncodeToString(state.AppHash[:]) != minimumPaid.AppHash ||
+			hex.EncodeToString(report.ResultsHash) != minimumPaid.ResultsHash ||
+			state.GenesisSupply.String() != "100000000000000000000" || state.BurnedFees.String() != "1000000000000000002" {
+			t.Fatalf("node %s disagrees at the minimum transfer height: %+v", n.home, state.State)
+		}
+		if i == 0 {
+			expected = state
+		}
+		if state.State != expected.State || !maps.Equal(state.UTXOs, expected.UTXOs) {
+			t.Fatalf("node %s disagrees on the authenticated output set", n.home)
+		}
+		checkState(t, waitState(t, n, minimumHeight), expected)
+	}
+	rejoinedHeight := waitForValidatorVote(t, peer, NewVerifier(manifest),
+		signerAddress(t, manifest, entries[len(entries)-1]), minimumHeight+1)
+	var senderBalance, recipientBalance utxo.Amount
+	for _, output := range expected.UTXOs {
+		switch encoded := fmt.Sprintf("%x", output.OwnerID); encoded {
+		case sender.OwnerID:
+			senderBalance, err = senderBalance.Add(output.Amount)
+		case recipient.OwnerID:
+			recipientBalance, err = recipientBalance.Add(output.Amount)
+		default:
+			t.Fatalf("unexpected owner %s", encoded)
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(expected.UTXOs) != 3 || senderBalance.String() != "73999999999999999997" ||
+		recipientBalance.String() != "25000000000000000001" {
+		t.Fatalf("unexpected final output set: sender %s, recipient %s", senderBalance, recipientBalance)
+	}
+	t.Logf("wire v2: four validators and observer agreed at height %d on AppHash %x, results hash %s, %d UTXOs, sender %s, recipient %s and total burned fees %s atomic units; restarted validator voted at height %d",
+		minimumHeight, expected.AppHash, minimumPaid.ResultsHash, len(expected.UTXOs), senderBalance, recipientBalance, expected.BurnedFees, rejoinedHeight)
 }
 
 func readNodeCommand(t *testing.T, binary string, out any, args ...string) {
@@ -242,10 +321,10 @@ func collectTransferEvidence(t *testing.T, binary, manifest, referenceRPC, obser
 		"--manifest", manifest, "--reference-rpc", referenceRPC, "--observer-rpc", observerRPC,
 		"--receipt", receiptPath, "--height", strconv.FormatInt(height, 10),
 		"--input", input, "--sender", sender, "--recipient", recipient,
-		"--amount", "1000000000"}
+		"--amount", "25000000000000000000"}
 	ctx, cancel := context.WithTimeout(t.Context(), 40*time.Second)
 	defer cancel()
-	raw, err = exec.CommandContext(ctx, "python3", append(args, "--fee", "100000000")...).CombinedOutput()
+	raw, err = exec.CommandContext(ctx, "python3", append(args, "--fee", "1000000000000000000")...).CombinedOutput()
 	if err != nil {
 		t.Fatalf("collect verified transfer evidence: %v\n%s", err, raw)
 	}
@@ -267,7 +346,7 @@ func collectTransferEvidence(t *testing.T, binary, manifest, referenceRPC, obser
 		report.Anchor.AppHash != appHash || report.Anchor.ResultsHash != resultsHash ||
 		report.SpentInput.OwnerID != sender || len(report.Outputs) != 2 ||
 		report.Outputs[0].OwnerID != recipient || report.Outputs[1].OwnerID != sender ||
-		report.Fee != "100000000" {
+		report.Fee != "1000000000000000000" {
 		t.Fatalf("unexpected operator evidence: %s", raw)
 	}
 	badCtx, badCancel := context.WithTimeout(t.Context(), 40*time.Second)

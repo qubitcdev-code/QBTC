@@ -4,7 +4,7 @@ This workflow uses two disposable ML-DSA-65 wallets, a running four-validator te
 
 ## Create the two wallet identities
 
-Use the unpacked candidate binary or build from the repository root. Use a fresh directory for the two wallets. These examples use `jq` to extract values from JSON.
+Use a wire v2 build for this guide. Build from the repository root or use the candidate that matches the manifest. Use a fresh directory for the two wallets. These examples use `jq` to extract values from JSON.
 
 ```sh
 go build -trimpath -o qbtc-node ./cmd/qbtc-node
@@ -23,7 +23,7 @@ The JSON responses contain public owner IDs. Preserve the original wallet files.
 For a new local rehearsal, provision the fixed validator set using the [validator guide](testnet-validator.md) and include the sender in the manifest allocations. The following command generates the allocation entry for 100 QBTC. Include this entry in the shared manifest before deriving the engine genesis and starting the validators.
 
 ```sh
-jq -n --arg owner "$sender" '{amount:"10000000000", condition_type:1, owner_id:$owner}'
+jq -n --arg owner "$sender" '{amount:"100000000000000000000", condition_type:1, owner_id:$owner}'
 ```
 
 For an existing network, request test funds for the sender's public owner ID and obtain the funding height. Use the network's existing manifest for all commands.
@@ -41,13 +41,13 @@ funding_height=1
 jq .unspent_outputs "$work/funding.json"
 ```
 
-Identify the desired outpoint using its `tx_id` and zero-based `index`. The following example expects exactly one sender output. For multiple outputs, select the desired record explicitly. An atomic unit is one hundred-millionth of a QBTC. This example pays 10 QBTC and burns 1 QBTC in fees.
+Identify the desired outpoint using its `tx_id` and zero-based `index`. The following example expects exactly one sender output. For multiple outputs, select the desired record explicitly. Wire v2 uses 18 decimal places. Run `qbtc-node amount --qbtc 0.000000000000000001` to convert the minimum QBTC amount to one atomic unit. Use the wire v1 guide and binary from the corresponding release source for v1 history. This example pays 10 QBTC and burns 1 QBTC in fees.
 
 ```sh
 input=$(jq -er '.unspent_outputs | select(length == 1) | .[0] | "\(.tx_id):\(.index)"' "$work/funding.json")
 ./qbtc-node send --manifest "$manifest" --rpc "$rpc" \
   --wallet "$work/sender.key" --input "$input" --to "$recipient" \
-  --amount 1000000000 --fee 100000000 > "$work/submission.json"
+  --amount 10000000000000000000 --fee 1000000000000000000 > "$work/submission.json"
 hash=$(jq -er .transaction_hash "$work/submission.json")
 ```
 
@@ -83,7 +83,7 @@ python3 scripts/collect-testnet-transfer.py --node ./qbtc-node \
   --manifest testnet-manifest.json \
   --reference-rpc http://127.0.0.1:26657 --observer-rpc http://127.0.0.1:27657 \
   --receipt "$work/submission.json" --height "$height" --input "$input" \
-  --sender "$sender" --recipient "$recipient" --amount 1000000000 --fee 100000000 \
+  --sender "$sender" --recipient "$recipient" --amount 10000000000000000000 --fee 1000000000000000000 \
   > transfer-evidence.json
 ```
 

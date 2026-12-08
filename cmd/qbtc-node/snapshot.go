@@ -10,7 +10,6 @@ import (
 	"io"
 	"math"
 	"os"
-	"strconv"
 
 	"github.com/qubitcdev-code/QBTC/devnet"
 )
@@ -83,6 +82,6 @@ func verifySnapshot(ctx context.Context, args []string, stdout io.Writer) error 
 		ChainID: manifest.ChainID(), Height: report.State.Height,
 		BlockHash: hex.EncodeToString(report.State.LastBlockHash[:]),
 		AppHash:   hex.EncodeToString(report.State.AppHash[:]), ResultsHash: hex.EncodeToString(report.ResultsHash),
-		BurnedFees: strconv.FormatUint(report.State.BurnedFees, 10), UnspentCount: len(report.State.UTXOs),
+		BurnedFees: report.State.BurnedFees.String(), UnspentCount: len(report.State.UTXOs),
 	})
 }

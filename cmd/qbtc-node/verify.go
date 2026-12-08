@@ -15,7 +15,6 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"strconv"
 	"strings"
 	"time"
 
@@ -110,7 +109,7 @@ func verifyHistory(ctx context.Context, args []string, stdout io.Writer) error {
 		ChainID: manifest.ChainID(), Height: report.State.Height,
 		BlockHash: hex.EncodeToString(report.State.LastBlockHash[:]),
 		AppHash:   hex.EncodeToString(report.State.AppHash[:]), ResultsHash: hex.EncodeToString(report.ResultsHash),
-		BurnedFees: strconv.FormatUint(report.State.BurnedFees, 10), TransactionCount: report.State.TransactionCount,
+		BurnedFees: report.State.BurnedFees.String(), TransactionCount: report.State.TransactionCount,
 	}
 	if *txHash != "" {
 		for _, tx := range report.Transactions {
@@ -142,7 +141,7 @@ func ownerOutputs(state utxo.Snapshot, owner utxo.Hash) []abciapp.OutputRecord {
 		if output.OwnerID == owner {
 			outputs = append(outputs, abciapp.OutputRecord{
 				TxID: hex.EncodeToString(outpoint.TxID[:]), Index: outpoint.Index,
-				Amount: strconv.FormatUint(output.Amount, 10), OwnerID: ownerID, ConditionType: output.ConditionType,
+				Amount: output.Amount.String(), OwnerID: ownerID, ConditionType: output.ConditionType,
 			})
 		}
 	}

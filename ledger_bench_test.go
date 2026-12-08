@@ -16,10 +16,10 @@ func BenchmarkLedgerScaling(b *testing.B) {
 	for _, count := range []int{1_000, 10_000, 100_000} {
 		b.Run(fmt.Sprintf("UTXOs_%d", count), func(b *testing.B) {
 			signer := fixtureKey(1)
-			allocation := signer.output(uint64(count + 1))
+			allocation := signer.output(AmountFromUint64(uint64(count + 1)))
 			genesis := Genesis{NetworkID: Hash{0x51}, Allocations: []Output{allocation}}
-			previous := signer.output(2)
-			background := signer.output(1)
+			previous := signer.output(AmountFromUint64(2))
+			background := signer.output(AmountFromUint64(1))
 			input := benchmarkOutpoint(0)
 			outputs := make(map[Outpoint]Output, count)
 			for index := range count {

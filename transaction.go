@@ -1,4 +1,4 @@
-// Package utxo implements the QBTC wire version 1 ledger state machine.
+// Package utxo implements the QBTC wire version 2 ledger state machine.
 package utxo
 
 import (
@@ -11,20 +11,19 @@ import (
 )
 
 const (
-	AppVersion          = 1
-	WireVersion         = 1
+	AppVersion          = 2
+	WireVersion         = 2
 	ConditionMLDSA65    = 1
-	AtomicUnitsPerQBTC  = 100_000_000
-	MaxMoney            = 1<<63 - 1
 	MaxInputs           = 16
 	MaxOutputs          = 16
 	MaxTransactionBytes = 131_072
 	MaxBlockTxBytes     = 1_048_576
 	MaxBlockInputs      = 128
-	SpendContext        = "QBTC/TX/v1"
+	SpendContext        = "QBTC/TX/v2"
+	txIDTag             = "QBTC/TXID/v2\x00"
 
 	inputSize   = 36
-	outputSize  = 41
+	outputSize  = amountSize + 1 + sha256.Size
 	witnessSize = mldsa65.PublicKeySize + mldsa65.SignatureSize
 )
 
@@ -49,7 +48,7 @@ type Outpoint struct {
 
 // Output records an amount in atomic units and its spending condition.
 type Output struct {
-	Amount        uint64
+	Amount        Amount
 	ConditionType uint8
 	OwnerID       Hash
 }
@@ -73,7 +72,7 @@ type Transaction struct {
 	Witnesses []Witness
 }
 
-// EncodeBody returns the canonical wire version 1 body.
+// EncodeBody returns the canonical wire version 2 body.
 func EncodeBody(body Body) ([]byte, error) {
 	if len(body.Inputs) < 1 || len(body.Inputs) > MaxInputs ||
 		len(body.Outputs) < 1 || len(body.Outputs) > MaxOutputs {
@@ -166,7 +165,7 @@ func TransactionIDs(raw []byte) (txID, transportID Hash, err error) {
 	if err != nil {
 		return Hash{}, Hash{}, err
 	}
-	return taggedHash("QBTC/TXID/v1\x00", body), sha256.Sum256(raw), nil
+	return taggedHash(txIDTag, body), sha256.Sum256(raw), nil
 }
 
 // OwnerID returns the condition type 1 owner ID for a packed ML-DSA-65 public key.
@@ -188,7 +187,7 @@ func SpendMessage(body Body, inputIndex uint32, previous Output) ([]byte, error)
 }
 
 func spendMessage(body []byte, inputIndex uint32, previous Output) []byte {
-	const tag = "QBTC/SPEND/v1\x00"
+	const tag = "QBTC/SPEND/v2\x00"
 	message := make([]byte, 0, len(tag)+len(body)+4+outputSize)
 	message = append(message, tag...)
 	message = append(message, body...)
@@ -213,15 +212,15 @@ func readOutpoint(raw []byte) Outpoint {
 }
 
 func appendOutput(raw []byte, output Output) []byte {
-	raw = binary.LittleEndian.AppendUint64(raw, output.Amount)
+	raw = output.Amount.appendLE(raw)
 	raw = append(raw, output.ConditionType)
 	return append(raw, output.OwnerID[:]...)
 }
 
 func readOutput(raw []byte) Output {
 	return Output{
-		Amount:        binary.LittleEndian.Uint64(raw),
-		ConditionType: raw[8],
-		OwnerID:       Hash(raw[9:41]),
+		Amount:        readAmountLE(raw),
+		ConditionType: raw[amountSize],
+		OwnerID:       Hash(raw[amountSize+1 : outputSize]),
 	}
 }
