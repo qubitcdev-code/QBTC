@@ -159,6 +159,8 @@ func TestTransferBinaryNetwork(t *testing.T) {
 		t.Fatalf("duplicate submission affected later state: %+v", after)
 	}
 	reject("was not committed", append(verifyArgs, "--height", strconv.FormatInt(height+1, 10))...)
+	collectTransferEvidence(t, binary, path, rpc, "http://"+observer.settings.RPC, outpoint,
+		sender.OwnerID, recipient.OwnerID, height, sent, paid.TransactionID, paid.AppHash, paid.ResultsHash)
 
 	exported := waitState(t, observer, afterHeight)
 	if len(exported.UTXOs) != 2 || !slices.Contains(exported.UTXOs, expectedRecipient) ||
@@ -222,4 +224,60 @@ func readNodeCommand(t *testing.T, binary string, out any, args ...string) {
 	if err := json.Unmarshal(raw, out); err != nil {
 		t.Fatalf("decode qbtc-node %s result: %v\n%s", args[0], err, raw)
 	}
+}
+
+func collectTransferEvidence(t *testing.T, binary, manifest, referenceRPC, observerRPC, input, sender, recipient string,
+	height int64, receipt any, transactionID, appHash, resultsHash string,
+) {
+	t.Helper()
+	receiptPath := filepath.Join(t.TempDir(), "submission.json")
+	raw, err := json.Marshal(receipt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(receiptPath, raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	args := []string{"../scripts/collect-testnet-transfer.py", "--node", binary,
+		"--manifest", manifest, "--reference-rpc", referenceRPC, "--observer-rpc", observerRPC,
+		"--receipt", receiptPath, "--height", strconv.FormatInt(height, 10),
+		"--input", input, "--sender", sender, "--recipient", recipient,
+		"--amount", "1000000000"}
+	ctx, cancel := context.WithTimeout(t.Context(), 40*time.Second)
+	defer cancel()
+	raw, err = exec.CommandContext(ctx, "python3", append(args, "--fee", "100000000")...).CombinedOutput()
+	if err != nil {
+		t.Fatalf("collect verified transfer evidence: %v\n%s", err, raw)
+	}
+	var report struct {
+		SpentInput abciapp.OutputRecord   `json:"spent_input"`
+		Outputs    []abciapp.OutputRecord `json:"outputs"`
+		Fee        string                 `json:"burned_fee"`
+		Anchor     struct {
+			Height        int64  `json:"execution_height"`
+			TransactionID string `json:"transaction_id"`
+			AppHash       string `json:"app_hash"`
+			ResultsHash   string `json:"results_hash"`
+		} `json:"transfer_anchor"`
+	}
+	if err := json.Unmarshal(raw, &report); err != nil {
+		t.Fatal(err)
+	}
+	if report.Anchor.Height != height || report.Anchor.TransactionID != transactionID ||
+		report.Anchor.AppHash != appHash || report.Anchor.ResultsHash != resultsHash ||
+		report.SpentInput.OwnerID != sender || len(report.Outputs) != 2 ||
+		report.Outputs[0].OwnerID != recipient || report.Outputs[1].OwnerID != sender ||
+		report.Fee != "100000000" {
+		t.Fatalf("unexpected operator evidence: %s", raw)
+	}
+	badCtx, badCancel := context.WithTimeout(t.Context(), 40*time.Second)
+	defer badCancel()
+	command := exec.CommandContext(badCtx, "python3", append(args, "--fee", "99999999")...)
+	var diagnostics bytes.Buffer
+	command.Stderr = &diagnostics
+	raw, err = command.Output()
+	if err == nil || len(raw) != 0 || !strings.Contains(diagnostics.String(), "fee delta") {
+		t.Fatalf("expected no report and fee mismatch diagnostic, got %q, %q, %v", raw, diagnostics.String(), err)
+	}
+	t.Logf("collector verified transfer evidence through separate endpoints at height %d", height)
 }

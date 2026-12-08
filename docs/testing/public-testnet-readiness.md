@@ -36,7 +36,7 @@ Use the [package guide](testnet-package.md) to verify and unpack the candidate. 
 1. Obtain the four public ML-DSA-65 validator keys, P2P node IDs, and reachable endpoints from the operators. Each operator keeps its own key and signing state.
 2. Agree on one manifest and its canonical network ID and publish the manifest digest through the agreed distribution channel. Include funding for a disposable transfer wallet.
 3. Have an independent operator verify the candidate, start an observer with a fresh home, and confirm that its chain ID and signed hashes match the agreed network.
-4. Submit one test transfer. Record its body ID, transport hash, execution height, block hash, AppHash, results hash, recipient and change outputs, and fee. Capture the signed successor and verify the receipt through a separate observer.
+4. Submit one test transfer. Record its body ID, transport hash, execution height, block hash, AppHash, results hash, recipient and change outputs, and fee. Capture the signed successor and use the [transfer evidence collector](testnet-transfer.md#record-the-independent-rehearsal-evidence) to check the receipt and fee delta through a separate observer.
 5. Record PASS, FAIL, or PENDING for the external gates with links to reproducible artifacts. Establish a release and activation decision after the required records are complete.
 
 Track operator readiness in [Issue #24](https://github.com/qubitcdev-code/QBTC/issues/24).
