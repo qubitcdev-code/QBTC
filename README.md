@@ -73,14 +73,14 @@ Use the [testnet package guide](docs/testing/testnet-package.md) to verify or re
 Run the integration tests locally on a host that permits loopback sockets.
 
 ```sh
-go test -race -tags=devnet_integration -run '^(TestFourValidators|TestCommitCrashRecovery)$' -count=1 -timeout=4m -v ./devnet
+go test -race -tags=devnet_integration -run '^(TestFourValidators|TestCommitCrashRecovery|TestGenesisCrashRecovery)$' -count=1 -timeout=4m -v ./devnet
 ```
 
 The test starts four independent CometBFT processes with disposable keys, separate temporary data directories, and loopback RPC and peer connections. It verifies signed transfer inclusion, independently replays committed blocks, and checks the application hash and ordered result commitment against the signed successor header. The test also checks progress with one validator offline, a short two-validator stall, quorum restoration, catch-up, and a whole-network restart with the original signer state. Failures include validator log output.
 
-`TestCommitCrashRecovery` sends SIGKILL after ABCI execution, after the ledger commits durably and before the ABCI commit reply, and immediately before CometBFT writes its consensus-state batch. Each case restarts the killed validator with its original data. The recovered state hash and ordered execution results match independent replay and the signed successor header at the transfer height. The recovered ledger rejects the spent input and retains the two transfer outputs and a single fee burn.
+`TestCommitCrashRecovery` sends SIGKILL after a decided block is saved and before application execution, after execution and before application commit, after the ledger commits and before its reply, and before CometBFT writes the new consensus state. Each restart recovers the signed state and ordered result commitment, with one transfer and one fee burn. `TestGenesisCrashRecovery` stops a process after height-zero initialization is durable and before the ABCI reply. The restarted validator handshakes at the same genesis state, votes in the network, and participates in confirming a test transfer.
 
-The full [devnet acceptance plan](docs/testing/devnet-acceptance-v0.1.md) also requires every offline validator and quorum-loss pair, longer observation windows, a separate crash immediately after block decision, and signer-persistence evidence.
+Use the [four-validator matrix](docs/testing/devnet-quorum-matrix.md) for all individual outages and quorum-loss pairs. The [devnet acceptance plan](docs/testing/devnet-acceptance-v0.1.md) defines the evidence and independent operator gates for the testnet.
 
 ## Participate
 

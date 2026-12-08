@@ -7,9 +7,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"syscall"
@@ -34,6 +36,8 @@ import (
 type crashPoint string
 
 const (
+	afterDecision     crashPoint = "after-decision-before-execution"
+	afterInitDurable  crashPoint = "after-durable-init-chain"
 	afterFinalize     crashPoint = "after-finalize-block"
 	afterLedgerCommit crashPoint = "after-durable-ledger-commit"
 	beforeEngineSave  crashPoint = "before-comet-state-write"
@@ -65,28 +69,37 @@ type crashHook struct {
 	committed atomic.Pointer[crashEvent]
 }
 
+func (h *crashHook) InitChain(ctx context.Context, req *abci.RequestInitChain) (*abci.ResponseInitChain, error) {
+	res, err := h.Application.InitChain(ctx, req)
+	if err == nil && h.spec.Point == afterInitDurable {
+		h.halt(&crashEvent{PID: os.Getpid(), Point: h.spec.Point, AppHash: bytes.Clone(res.AppHash)})
+	}
+	return res, err
+}
+
 func (h *crashHook) FinalizeBlock(ctx context.Context, req *abci.RequestFinalizeBlock) (*abci.ResponseFinalizeBlock, error) {
+	if !slices.ContainsFunc(req.Txs, func(raw []byte) bool { return bytes.Equal(raw, h.spec.Transaction) }) {
+		return h.Application.FinalizeBlock(ctx, req)
+	}
+	event := &crashEvent{
+		PID: os.Getpid(), Point: h.spec.Point, Height: req.Height, BlockHash: bytes.Clone(req.Hash),
+	}
+	if h.spec.Point == afterDecision {
+		// CometBFT reaches this call after persisting the decided block, before the application executes it.
+		h.halt(event)
+	}
 	res, err := h.Application.FinalizeBlock(ctx, req)
+	if err != nil {
+		return res, err
+	}
+	resultsHash, err := ResultCommitment(len(req.Txs), res.TxResults)
 	if err != nil {
 		return nil, err
 	}
-	for _, raw := range req.Txs {
-		if !bytes.Equal(raw, h.spec.Transaction) {
-			continue
-		}
-		resultsHash, err := ResultCommitment(len(req.Txs), res.TxResults)
-		if err != nil {
-			return nil, err
-		}
-		event := &crashEvent{
-			PID: os.Getpid(), Point: h.spec.Point, Height: req.Height,
-			BlockHash: bytes.Clone(req.Hash), AppHash: bytes.Clone(res.AppHash), ResultsHash: resultsHash,
-		}
-		h.pending = event
-		if h.spec.Point == afterFinalize {
-			h.halt(event)
-		}
-		break
+	event.AppHash, event.ResultsHash = bytes.Clone(res.AppHash), resultsHash
+	h.pending = event
+	if h.spec.Point == afterFinalize {
+		h.halt(event)
 	}
 	return res, nil
 }
@@ -170,6 +183,10 @@ func recordRecoveredState(t *testing.T, ctx context.Context, app *abciapp.Applic
 	t.Helper()
 	// NewNodeWithContext has finished its handshake, and Start has yet to
 	// begin block sync. The durable ledger must be at the exact recovery height.
+	info, err := app.Info(ctx, &abci.RequestInfo{})
+	if err != nil || info.AppVersion != utxo.AppVersion || info.LastBlockHeight != height {
+		t.Fatalf("unexpected handshaken application info at height %d: %+v, error %v", height, info, err)
+	}
 	result, err := app.Query(ctx, &abci.RequestQuery{Path: abciapp.StatePath, Height: height})
 	if err != nil || result.Code != 0 || result.Height != height {
 		t.Fatalf("read durable state at handshaken height %d: %+v, error %v", height, result, err)
@@ -195,7 +212,12 @@ func (n *localNode) killAtCommitBoundary(t *testing.T) crashEvent {
 		}
 		return json.Unmarshal(data, &event)
 	})
-	if event.PID != n.cmd.Process.Pid || event.Point != n.settings.Crash.Point || event.Height <= 1 {
+	expectedPoint := n.settings.Crash.Point
+	validHeight := event.Height > 1
+	if expectedPoint == afterInitDurable {
+		validHeight = event.Height == 0
+	}
+	if event.PID != n.cmd.Process.Pid || event.Point != expectedPoint || !validHeight {
 		t.Fatalf("unexpected crash marker: %+v", event)
 	}
 	if err := n.cmd.Process.Kill(); err != nil {
@@ -215,7 +237,7 @@ func (n *localNode) killAtCommitBoundary(t *testing.T) crashEvent {
 }
 
 func TestCommitCrashRecovery(t *testing.T) {
-	for _, point := range []crashPoint{afterFinalize, afterLedgerCommit, beforeEngineSave} {
+	for _, point := range []crashPoint{afterDecision, afterFinalize, afterLedgerCommit, beforeEngineSave} {
 		t.Run(string(point), func(t *testing.T) {
 			manifest, validators := makeNetwork(t)
 			verifier := NewVerifier(manifest)
@@ -400,7 +422,7 @@ func readCrashCheckpoint(t *testing.T, victim *localNode, manifest *genesis.Mani
 	// The exact last response is used by the handshake when the ledger is ahead.
 	response, err := store.LoadLastFinalizeBlockResponse(height)
 	if err != nil {
-		if victim.settings.Crash.Point != afterFinalize {
+		if victim.settings.Crash.Point != afterFinalize && victim.settings.Crash.Point != afterDecision {
 			t.Fatal(err)
 		}
 		if _, err := store.LoadLastFinalizeBlockResponse(height - 1); err != nil {
@@ -417,8 +439,14 @@ func readCrashCheckpoint(t *testing.T, victim *localNode, manifest *genesis.Mani
 func checkCrashCheckpoint(t *testing.T, checkpoint crashCheckpoint, event crashEvent, block *types.Block,
 	expected utxo.Snapshot, results []*abci.ExecTxResult, resultsHash []byte) {
 	t.Helper()
-	if !bytes.Equal(event.BlockHash, expected.LastBlockHash[:]) ||
-		!bytes.Equal(event.AppHash, expected.AppHash[:]) || !bytes.Equal(event.ResultsHash, resultsHash) {
+	if !bytes.Equal(event.BlockHash, expected.LastBlockHash[:]) {
+		t.Fatalf("crash marker differs from the authenticated block at height %d", event.Height)
+	}
+	if event.Point == afterDecision {
+		if len(event.AppHash) != 0 || len(event.ResultsHash) != 0 {
+			t.Fatal("before-execution marker contains application results")
+		}
+	} else if !bytes.Equal(event.AppHash, expected.AppHash[:]) || !bytes.Equal(event.ResultsHash, resultsHash) {
 		t.Fatalf("crash marker differs from authenticated execution at height %d", event.Height)
 	}
 	if checkpoint.blockHeight != event.Height || !bytes.Equal(checkpoint.blockHash, event.BlockHash) ||
@@ -428,7 +456,7 @@ func checkCrashCheckpoint(t *testing.T, checkpoint crashCheckpoint, event crashE
 		!bytes.Equal(checkpoint.consensus.LastResultsHash, block.LastResultsHash) {
 		t.Fatalf("unexpected CometBFT checkpoint at the %s cut", event.Point)
 	}
-	if event.Point == afterFinalize {
+	if event.Point == afterFinalize || event.Point == afterDecision {
 		if checkpoint.ledger.Height != uint64(event.Height-1) || !bytes.Equal(checkpoint.ledger.AppHash[:], block.AppHash) ||
 			checkpoint.ledger.BurnedFees != 0 || checkpoint.response != nil {
 			t.Fatal("ledger or finalize response advanced before application commit")
@@ -461,4 +489,86 @@ func committedTransfer(t *testing.T, n *localNode, raw []byte, expected utxo.Sna
 		t.Fatalf("validator %s did not return the expected transfer and result at height %d", filepath.Base(n.home), height)
 	}
 	return block.Block, results.TxsResults
+}
+
+func TestGenesisCrashRecovery(t *testing.T) {
+	manifest, validators := makeNetwork(t)
+	victim := validators[3]
+	victim.settings.Crash = &crashSpec{Point: afterInitDurable}
+	victim.writeSettings(t)
+	victim.start(t)
+	event := victim.killAtCommitBoundary(t)
+
+	configuration := manifest.LedgerGenesis()
+	readInitialSnapshot := func(path string, initialize bool) utxo.Snapshot {
+		t.Helper()
+		ledger, err := utxo.Open(path, configuration)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer ledger.Close()
+		if initialize {
+			if _, err := ledger.InitChain(configuration); err != nil {
+				t.Fatal(err)
+			}
+		}
+		state, err := ledger.Snapshot()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return state
+	}
+	expected := readInitialSnapshot(filepath.Join(t.TempDir(), "reference.db"), true)
+	// Inspect a copy so the victim runs the first reopen of its original ledger.
+	copiedHome := t.TempDir()
+	if err := os.CopyFS(filepath.Join(copiedHome, "data"), os.DirFS(filepath.Join(victim.home, "data"))); err != nil {
+		t.Fatal(err)
+	}
+	crashed := readInitialSnapshot(filepath.Join(copiedHome, "data", "utxo.db"), false)
+	if crashed.State != expected.State || !maps.Equal(crashed.UTXOs, expected.UTXOs) ||
+		!bytes.Equal(event.AppHash, expected.AppHash[:]) || crashed.Height != 0 || !crashed.Initialized {
+		t.Fatal("genesis state was incomplete at the crash boundary")
+	}
+
+	victim.settings.Crash = nil
+	victim.settings.RecoverGenesis = true
+	victim.writeSettings(t)
+	victim.start(t)
+	var recovered abciapp.StateSnapshot
+	wait(t, victim, "read handshaken genesis state", 30*time.Second, func(context.Context) error {
+		raw, err := os.ReadFile(filepath.Join(victim.home, recoveryMarker))
+		if err != nil {
+			return err
+		}
+		return json.Unmarshal(raw, &recovered)
+	})
+	if recovered.ExecutionHeight != 0 {
+		t.Fatal("recovery evidence was captured after block execution")
+	}
+	checkState(t, recovered, expected)
+
+	for _, n := range validators[:3] {
+		n.start(t)
+	}
+	for _, n := range validators {
+		waitHeight(t, n, 3)
+	}
+	coin := uint64(utxo.AtomicUnitsPerQBTC)
+	raw, input, payment, change := signedDevnetTransfer(t, manifest, 10*coin)
+	verifier := NewVerifier(manifest)
+	height, txID, state := confirmTransfer(t, victim, manifest, verifier, raw)
+	if _, exists := state.UTXOs[input]; exists || state.BurnedFees != coin || len(state.UTXOs) != 2 ||
+		state.UTXOs[utxo.Outpoint{TxID: txID}] != payment || state.UTXOs[utxo.Outpoint{TxID: txID, Index: 1}] != change {
+		t.Fatal("recovered genesis did not produce the expected spend and single fee burn")
+	}
+	checkState(t, waitState(t, victim, height), state)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	status, err := victim.client.Status(ctx)
+	cancel()
+	if err != nil || status.ValidatorInfo.VotingPower != 1 {
+		t.Fatalf("recovered process did not retain its validator role: %v", err)
+	}
+	voteHeight := waitForValidatorVote(t, validators[0], verifier, status.ValidatorInfo.Address, height)
+	t.Logf("height-zero restart retained genesis AppHash %x and AppVersion %d, finalized height %d, voted at height %d, and burned %d atomic units once",
+		expected.AppHash, utxo.AppVersion, height, voteHeight, state.BurnedFees)
 }
