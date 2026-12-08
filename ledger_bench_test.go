@@ -53,6 +53,17 @@ func BenchmarkLedgerScaling(b *testing.B) {
 					}
 				}
 			})
+			b.Run("PrepareProposal", func(b *testing.B) {
+				ledger := seedBenchmarkLedger(b, genesis, state, outputs)
+				candidates := [][]byte{transfer(b, input)}
+				b.ReportAllocs()
+				for b.Loop() {
+					proposal, err := ledger.PrepareProposal(candidates, MaxBlockTxBytes)
+					if err != nil || len(proposal) != 1 || !bytes.Equal(proposal[0], candidates[0]) {
+						b.Fatalf("selected %d transactions, error %v", len(proposal), err)
+					}
+				}
+			})
 			b.Run("PreviewBlock", func(b *testing.B) {
 				ledger := seedBenchmarkLedger(b, genesis, state, outputs)
 				block := Block{Height: state.Height + 1, Hash: Hash{2}, Transactions: [][]byte{transfer(b, input)}}

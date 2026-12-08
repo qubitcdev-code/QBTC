@@ -61,8 +61,8 @@ type BlockResult struct {
 
 // CheckTransaction validates one transaction against committed outputs.
 func (l *Ledger) CheckTransaction(raw []byte) error {
-	return l.evaluate(func(candidate *execution) error {
-		return candidate.apply(raw)
+	return l.viewInitialized(func(store *bolt.Bucket, state State) error {
+		return newExecution(store, state).apply(raw)
 	})
 }
 
@@ -71,7 +71,8 @@ func (l *Ledger) CheckTransaction(raw []byte) error {
 func (l *Ledger) PrepareProposal(candidates [][]byte, engineTxBytes uint64) ([][]byte, error) {
 	budget := int(min(engineTxBytes, MaxBlockTxBytes))
 	var selected [][]byte
-	err := l.evaluate(func(candidate *execution) error {
+	err := l.viewInitialized(func(store *bolt.Bucket, state State) error {
+		candidate := newExecution(store, state)
 		for _, raw := range candidates {
 			if candidate.inputs == MaxBlockInputs || candidate.bytes == budget {
 				break
@@ -79,13 +80,20 @@ func (l *Ledger) PrepareProposal(candidates [][]byte, engineTxBytes uint64) ([][
 			if len(raw) > budget-candidate.bytes {
 				continue
 			}
-			if err := candidate.apply(raw); err == nil {
+			err := candidate.apply(raw)
+			if errors.Is(err, errStorage) {
+				return err
+			}
+			if err == nil {
 				selected = append(selected, bytes.Clone(raw))
 			}
 		}
 		return nil
 	})
-	return selected, err
+	if err != nil {
+		return nil, err
+	}
+	return selected, nil
 }
 
 // ValidateProposal evaluates the full ordered batch without committing it.
@@ -94,9 +102,12 @@ func (l *Ledger) ValidateProposal(height uint64, transactions [][]byte) (BlockRe
 		return BlockResult{}, err
 	}
 	var result BlockResult
-	err := l.evaluate(func(candidate *execution) error {
-		var err error
-		result, err = candidate.execute(height, transactions)
+	err := l.viewInitialized(func(store *bolt.Bucket, state State) error {
+		outputs, err := readOutputs(store)
+		if err != nil {
+			return err
+		}
+		result, err = newExecution(store, state).execute(height, transactions, outputs)
 		return err
 	})
 	return result, err
@@ -123,7 +134,7 @@ func (l *Ledger) PreviewBlock(block Block) (BlockResult, error) {
 		if err != nil {
 			return err
 		}
-		result, err = newExecution(current.State, outputs).execute(block.Height, block.Transactions)
+		result, err = newExecution(store, current.State).execute(block.Height, block.Transactions, outputs)
 		return err
 	})
 	return result, err
@@ -152,15 +163,16 @@ func (l *Ledger) CommitBlock(block Block) (BlockResult, error) {
 		if err != nil {
 			return err
 		}
-		candidate := newExecution(current.State, maps.Clone(outputs))
-		result, err = candidate.execute(block.Height, block.Transactions)
+		candidate := newExecution(store, current.State)
+		next := maps.Clone(outputs)
+		result, err = candidate.execute(block.Height, block.Transactions, next)
 		if err != nil {
 			return err
 		}
 		current.State = candidate.state
 		current.LastBlockHash = block.Hash
 		current.LastDataHash = dataHash
-		if err := writeOutputs(store, outputs, candidate.outputs); err != nil {
+		if err := writeOutputs(store, outputs, next); err != nil {
 			return err
 		}
 		return l.writeMetadata(store, current)
@@ -195,13 +207,27 @@ func (s State) blockResult() BlockResult {
 
 type execution struct {
 	state   State
-	outputs map[Outpoint]Output
+	store   *bolt.Bucket
+	changes map[Outpoint]Output // A zero amount marks an output spent in this execution.
 	seen    map[Hash]struct{}
 	bytes   int
 	inputs  int
 }
 
-func (e *execution) execute(height uint64, transactions [][]byte) (BlockResult, error) {
+func newExecution(store *bolt.Bucket, state State) *execution {
+	return &execution{
+		store: store, state: state, changes: make(map[Outpoint]Output), seen: make(map[Hash]struct{}),
+	}
+}
+
+func (e *execution) output(outpoint Outpoint) (Output, bool, error) {
+	if output, changed := e.changes[outpoint]; changed {
+		return output, output.Amount != 0, nil
+	}
+	return lookupOutput(e.store, outpoint)
+}
+
+func (e *execution) execute(height uint64, transactions [][]byte, outputs map[Outpoint]Output) (BlockResult, error) {
 	if height == 0 || height > math.MaxInt64 || height != e.state.Height+1 {
 		return BlockResult{}, ErrHeight
 	}
@@ -212,8 +238,15 @@ func (e *execution) execute(height uint64, transactions [][]byte) (BlockResult, 
 	}
 	e.state.Height = height
 	e.state.TransactionCount = uint32(len(transactions))
-	e.state.AppHash = stateHash(e.state, e.outputs)
-	return BlockResult{AppHash: e.state.AppHash, TransactionCount: e.state.TransactionCount}, nil
+	for outpoint, output := range e.changes {
+		if output.Amount == 0 {
+			delete(outputs, outpoint)
+		} else {
+			outputs[outpoint] = output
+		}
+	}
+	e.state.AppHash = stateHash(e.state, outputs)
+	return e.state.blockResult(), nil
 }
 
 func (e *execution) apply(raw []byte) error {
@@ -237,7 +270,11 @@ func (e *execution) apply(raw []byte) error {
 
 	var outputSum uint64
 	for index, output := range tx.Outputs {
-		if _, exists := e.outputs[Outpoint{TxID: id, Index: uint32(index)}]; exists {
+		_, exists, err := e.output(Outpoint{TxID: id, Index: uint32(index)})
+		if err != nil {
+			return err
+		}
+		if exists {
 			return ErrOutpoint
 		}
 		outputSum, err = addOutputAmount(outputSum, output)
@@ -250,7 +287,10 @@ func (e *execution) apply(raw []byte) error {
 	inputs := make(map[Outpoint]struct{}, len(tx.Inputs))
 	var inputSum uint64
 	for index, input := range tx.Inputs {
-		output, exists := e.outputs[input]
+		output, exists, err := e.output(input)
+		if err != nil {
+			return err
+		}
 		_, duplicate := inputs[input]
 		if !exists || duplicate {
 			return fmt.Errorf("input %d: %w", index, ErrInput)
@@ -280,10 +320,10 @@ func (e *execution) apply(raw []byte) error {
 	}
 
 	for _, input := range tx.Inputs {
-		delete(e.outputs, input)
+		e.changes[input] = Output{}
 	}
 	for index, output := range tx.Outputs {
-		e.outputs[Outpoint{TxID: id, Index: uint32(index)}] = output
+		e.changes[Outpoint{TxID: id, Index: uint32(index)}] = output
 	}
 	e.state.BurnedFees = burned
 	e.seen[id] = struct{}{}
