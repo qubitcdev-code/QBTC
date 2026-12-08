@@ -55,7 +55,7 @@ func (f fixture) transfer(t *testing.T) []byte {
 	return signed(t, body, f.genesis.Allocations, []testKey{f.alice}, SpendContext, false)
 }
 
-func signed(t *testing.T, body Body, previous []Output, signers []testKey, context string, randomized bool) []byte {
+func signed(t testing.TB, body Body, previous []Output, signers []testKey, context string, randomized bool) []byte {
 	t.Helper()
 	tx := Transaction{Body: body, Witnesses: make([]Witness, len(signers))}
 	for index, key := range signers {

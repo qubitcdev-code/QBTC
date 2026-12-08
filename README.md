@@ -48,6 +48,8 @@ The [wire version 1 transfer vector](testdata/transfer-v1.json) contains disposa
 
 The tests cover the 100-QBTC genesis transfer, zero-fee dependent transactions, exact identifiers and state hashes, transaction and proposal rejection, and process-exit recovery. The ABCI adapter accounts for CometBFT protobuf proposal overhead and publishes ledger changes only after its durable Commit.
 
+The [state commitment baseline](docs/testing/state-commitment-baseline.md) measures ledger scaling and reproduces an isolated incremental state proof experiment.
+
 ## Devnet genesis
 
 The `genesis` package validates the [devnet manifest](genesis/testdata/devnet-v0.1.json) and derives the QBTC network ID from RFC 8785 canonical JSON. It builds a CometBFT v0.40.1 genesis document and validates supplied engine genesis JSON before the engine can fill defaults. Consensus parameters use CometBFT JSON encoding, including decimal strings for 64-bit integers. The version 1 engine genesis uses an empty `app_hash` because `InitChain` returns the first application hash.
