@@ -326,7 +326,19 @@ func TestDeltaCommitPreservesV1(t *testing.T) {
 	}
 	f.input.Index = 256
 	f.genesis.Allocations[f.input.Index] = funding
-	l := openInitialized(t, filepath.Join(t.TempDir(), "ledger.db"), f.genesis)
+	path := filepath.Join(t.TempDir(), "ledger.db")
+	l, err := Open(path, f.genesis)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := l.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	if _, err := l.InitChain(f.genesis); err != nil {
+		t.Fatal(err)
+	}
 	expected := snapshot(t, l)
 
 	signSpend := func(input Outpoint, previous, next Output, signer testKey) ([]byte, Outpoint) {
@@ -378,6 +390,17 @@ func TestDeltaCommitPreservesV1(t *testing.T) {
 		assertUnchanged(t, l, before)
 		if got, err := l.CommitBlock(block); err != nil || got != want {
 			t.Fatalf("commit height %d: got %+v, want %+v, error %v", height, got, want, err)
+		}
+		if height == 1 {
+			if err := l.Close(); err != nil {
+				t.Fatal(err)
+			}
+			reopened, err := Open(path, f.genesis)
+			if err != nil {
+				t.Fatal(err)
+			}
+			l = reopened
+			assertUnchanged(t, l, expected)
 		}
 		if got, err := l.CommitBlock(block); err != nil || got != want {
 			t.Fatalf("replay height %d: got %+v, want %+v, error %v", height, got, want, err)
