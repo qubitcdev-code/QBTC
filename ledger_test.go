@@ -201,6 +201,15 @@ func TestOrderedExecution(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	conflictBody := Body{
+		NetworkID: f.genesis.NetworkID,
+		Inputs:    []Outpoint{f.input},
+		Outputs:   []Output{f.bob.output(99 * AtomicUnitsPerQBTC)},
+	}
+	conflict := signed(t, conflictBody, f.genesis.Allocations, []testKey{f.alice}, SpendContext, false)
+	if err := l.CheckTransaction(conflict); err != nil {
+		t.Fatalf("conflicting spend must be valid before selecting the parent: %v", err)
+	}
 	prev := []Output{f.alice.output(89 * AtomicUnitsPerQBTC), f.bob.output(10 * AtomicUnitsPerQBTC)}
 	body := Body{
 		NetworkID: f.genesis.NetworkID,
@@ -243,7 +252,8 @@ func TestOrderedExecution(t *testing.T) {
 	}
 
 	ordered := [][]byte{parent, otherWitnesses}
-	selected, err := l.PrepareProposal([][]byte{child, parent, parent, invalidChild, otherWitnesses, child}, MaxBlockTxBytes)
+	candidates := [][]byte{child, parent, conflict, parent, invalidChild, otherWitnesses, child}
+	selected, err := l.PrepareProposal(candidates, MaxBlockTxBytes)
 	if err != nil || !reflect.DeepEqual(selected, ordered) {
 		t.Fatalf("prepared %d transactions, error %v", len(selected), err)
 	}
@@ -270,23 +280,40 @@ func TestKeyedReadsReportInvalidRecords(t *testing.T) {
 	other := Outpoint{TxID: f.input.TxID, Index: 1}
 	previous := f.alice.output(10 * AtomicUnitsPerQBTC)
 	f.genesis.Allocations = append(f.genesis.Allocations, previous)
-	l := openInitialized(t, filepath.Join(t.TempDir(), "ledger.db"), f.genesis)
 	good := f.transfer(t)
 	body := Body{NetworkID: f.genesis.NetworkID, Inputs: []Outpoint{other}, Outputs: []Output{previous}}
 	bad := signed(t, body, []Output{previous}, []testKey{f.alice}, SpendContext, false)
-	if err := l.update(func(tx *bolt.Tx) error {
-		return tx.Bucket(ledgerBucket).Put(appendOutpoint(nil, other), []byte{1})
-	}); err != nil {
-		t.Fatal(err)
-	}
-	if err := l.CheckTransaction(good); err != nil {
-		t.Fatalf("check unrelated valid spend: %v", err)
-	}
-	if err := l.CheckTransaction(bad); !errors.Is(err, errStorage) {
-		t.Fatalf("check malformed input record: %v", err)
-	}
-	if selected, err := l.PrepareProposal([][]byte{good, bad}, MaxBlockTxBytes); !errors.Is(err, errStorage) || len(selected) != 0 {
-		t.Fatalf("malformed input record returned %d transactions, error %v", len(selected), err)
+	for _, test := range []struct {
+		name         string
+		replaceValue func(*bolt.Bucket, []byte) error
+	}{
+		{"short value", func(store *bolt.Bucket, key []byte) error { return store.Put(key, []byte{1}) }},
+		{"empty value", func(store *bolt.Bucket, key []byte) error { return store.Put(key, nil) }},
+		{"nested bucket", func(store *bolt.Bucket, key []byte) error {
+			if err := store.Delete(key); err != nil {
+				return err
+			}
+			_, err := store.CreateBucket(key)
+			return err
+		}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			l := openInitialized(t, filepath.Join(t.TempDir(), "ledger.db"), f.genesis)
+			if err := l.update(func(tx *bolt.Tx) error {
+				return test.replaceValue(tx.Bucket(ledgerBucket), appendOutpoint(nil, other))
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if err := l.CheckTransaction(good); err != nil {
+				t.Fatalf("check unrelated valid spend: %v", err)
+			}
+			if err := l.CheckTransaction(bad); !errors.Is(err, errStorage) {
+				t.Fatalf("check malformed input record: %v", err)
+			}
+			if selected, err := l.PrepareProposal([][]byte{good, bad}, MaxBlockTxBytes); !errors.Is(err, errStorage) || len(selected) != 0 {
+				t.Fatalf("malformed input record returned %d transactions, error %v", len(selected), err)
+			}
+		})
 	}
 }
 
