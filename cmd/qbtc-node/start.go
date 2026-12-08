@@ -52,6 +52,7 @@ func startNode(ctx context.Context, args []string, stdout, stderr io.Writer) err
 	p2pListen := flags.String("p2p-listen", "0.0.0.0:26656", "P2P IP address and port")
 	validatorMode := flags.Bool("validator", false, "enable the provisioned consensus signer")
 	allowDuplicateIP := flags.Bool("allow-duplicate-ip", false, "allow peers sharing an IP address during local rehearsals")
+	logLevel := flags.String("log-level", "info", "log level (debug, info, warn, error, or none)")
 	if err := flags.Parse(args); errors.Is(err, flag.ErrHelp) {
 		_, err := io.WriteString(stdout, usage)
 		return err
@@ -60,6 +61,10 @@ func startNode(ctx context.Context, args []string, stdout, stderr io.Writer) err
 	}
 	if *home == "" || *peers == "" || flags.NArg() != 0 {
 		return errors.New("start requires --home PATH and --peers ID@HOST:PORT[,ID@HOST:PORT...]")
+	}
+	filter, err := log.AllowLevel(*logLevel)
+	if err != nil {
+		return fmt.Errorf("invalid --log-level: %w", err)
 	}
 	config, err := nodeConfig(*home, *peers, *rpcListen, *p2pListen)
 	if err != nil {
@@ -74,7 +79,7 @@ func startNode(ctx context.Context, args []string, stdout, stderr io.Writer) err
 	if err != nil {
 		return fmt.Errorf("validate node genesis: %w", err)
 	}
-	logger := log.NewTMLogger(log.NewSyncWriter(stderr))
+	logger := log.NewFilter(log.NewTMLogger(log.NewSyncWriter(stderr)), filter)
 	if delay := time.Until(doc.GenesisTime); delay > 0 {
 		logger.Info("Waiting for testnet genesis time", "time", doc.GenesisTime)
 		timer := time.NewTimer(delay)

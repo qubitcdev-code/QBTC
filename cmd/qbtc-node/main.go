@@ -18,7 +18,7 @@ const usage = `Usage
   qbtc-node version
   qbtc-node genesis --manifest PATH
   qbtc-node validator-init --home PATH
-  qbtc-node start --home PATH --peers ID@HOST:PORT[,ID@HOST:PORT...] [--validator] [--rpc-listen IP:PORT] [--p2p-listen IP:PORT] [--allow-duplicate-ip]
+  qbtc-node start --home PATH --peers ID@HOST:PORT[,ID@HOST:PORT...] [--validator] [--rpc-listen IP:PORT] [--p2p-listen IP:PORT] [--allow-duplicate-ip] [--log-level LEVEL]
   qbtc-node wallet-init --wallet PATH
   qbtc-node send --manifest PATH --wallet PATH --input TXID:INDEX --to OWNER_ID --amount UNITS --fee UNITS [--rpc URL]
   qbtc-node verify-snapshot --manifest PATH --snapshot PATH [--rpc URL]
