@@ -16,7 +16,8 @@ import (
 
 const usage = `Usage
   qbtc-node genesis --manifest PATH
-  qbtc-node start --home PATH --peers ID@HOST:PORT[,ID@HOST:PORT...] [--rpc-listen IP:PORT] [--p2p-listen IP:PORT]
+  qbtc-node validator-init --home PATH
+  qbtc-node start --home PATH --peers ID@HOST:PORT[,ID@HOST:PORT...] [--validator] [--rpc-listen IP:PORT] [--p2p-listen IP:PORT] [--allow-duplicate-ip]
   qbtc-node verify --manifest PATH --height HEIGHT [--rpc URL] [--tx-hash HASH]
 `
 
@@ -40,8 +41,10 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	switch args[0] {
 	case "genesis":
 		return generateGenesis(args[1:], stdout)
+	case "validator-init":
+		return provisionValidator(args[1:], stdout)
 	case "start":
-		return startObserver(ctx, args[1:], stdout, stderr)
+		return startNode(ctx, args[1:], stdout, stderr)
 	case "verify":
 		return verifyHistory(ctx, args[1:], stdout)
 	default:

@@ -24,7 +24,7 @@ func TestStartRejectsInvalidConfiguration(t *testing.T) {
 		{"zero port", []string{"--peers", testPeer, "--rpc-listen", "127.0.0.1:0"}, "RPC listener"},
 		{"scoped IPv6 P2P address", []string{"--peers", testPeer, "--p2p-listen", "[fe80::1%eth0]:26656"}, "P2P listener"},
 		{"overlapping listeners", []string{"--peers", testPeer, "--p2p-listen", "0.0.0.0:26657"}, "must not overlap"},
-		{"invalid genesis", []string{"--peers", testPeer}, "validate observer genesis"},
+		{"invalid genesis", []string{"--peers", testPeer}, "validate node genesis"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			home := t.TempDir()
@@ -50,11 +50,11 @@ func TestStartRejectsInvalidConfiguration(t *testing.T) {
 
 func TestObserverIdentityPersistenceAndSigningGuard(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "node_key.json")
-	key, err := loadObserverKey(path)
+	key, err := loadNodeKey(path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	reopened, err := loadObserverKey(path)
+	reopened, err := loadNodeKey(path)
 	if err != nil || reopened.ID() != key.ID() {
 		t.Fatalf("observer identity did not survive reopen: %v", err)
 	}
@@ -68,7 +68,7 @@ func TestObserverIdentityPersistenceAndSigningGuard(t *testing.T) {
 	if err := os.Chmod(path, 0644); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := loadObserverKey(path); err == nil {
+	if _, err := loadNodeKey(path); err == nil {
 		t.Fatal("observer accepted a publicly readable key file")
 	}
 	if err := os.Chmod(path, 0600); err != nil {
@@ -77,7 +77,7 @@ func TestObserverIdentityPersistenceAndSigningGuard(t *testing.T) {
 	if err := os.WriteFile(path, []byte("{}"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := loadObserverKey(path); err == nil {
+	if _, err := loadNodeKey(path); err == nil {
 		t.Fatal("observer accepted an invalid existing key")
 	}
 	if data, err := os.ReadFile(path); err != nil || string(data) != "{}" {

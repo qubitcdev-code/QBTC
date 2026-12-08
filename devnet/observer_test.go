@@ -24,12 +24,7 @@ import (
 )
 
 func TestObserverStartSyncAndRestart(t *testing.T) {
-	binary := filepath.Join(t.TempDir(), "qbtc-node")
-	build := exec.CommandContext(t.Context(), "go", "build", "-race", "-o", binary, "./cmd/qbtc-node")
-	build.Dir = ".."
-	if output, err := build.CombinedOutput(); err != nil {
-		t.Fatalf("build observer: %v\n%s", err, output)
-	}
+	binary := buildNodeBinary(t)
 	manifest, validators := makeNetwork(t)
 	verifier := NewVerifier(manifest)
 	for _, validator := range validators {
@@ -76,7 +71,7 @@ func TestObserverStartSyncAndRestart(t *testing.T) {
 	}
 
 	observer.stop(t)
-	secondRaw := signObserverSpend(t, manifest, utxo.Outpoint{TxID: txID, Index: 1}, change)
+	secondRaw := signDevnetChangeSpend(t, manifest, utxo.Outpoint{TxID: txID, Index: 1}, change)
 	secondHeight, _, second := confirmTransfer(t, healthy, manifest, verifier, secondRaw)
 	if secondHeight <= height {
 		t.Fatal("second transfer did not advance the network while the observer was offline")
@@ -93,6 +88,17 @@ func TestObserverStartSyncAndRestart(t *testing.T) {
 	}
 	verifyObserverCommand(t, binary, observer, manifestFile, secondRaw, second, secondResultHash)
 	t.Logf("observer %s verified transfer heights %d and %d across restart", firstStatus, height, secondHeight)
+}
+
+func buildNodeBinary(t *testing.T) string {
+	t.Helper()
+	binary := filepath.Join(t.TempDir(), "qbtc-node")
+	build := exec.CommandContext(t.Context(), "go", "build", "-race", "-o", binary, "./cmd/qbtc-node")
+	build.Dir = ".."
+	if output, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("build QBTC node: %v\n%s", err, output)
+	}
+	return binary
 }
 
 func newObserver(t *testing.T, manifest *genesis.Manifest, peer *localNode) *localNode {
@@ -193,7 +199,7 @@ func verifyObserverCommand(t *testing.T, binary string, observer *localNode, man
 	}
 }
 
-func signObserverSpend(t *testing.T, manifest *genesis.Manifest, input utxo.Outpoint, previous utxo.Output) []byte {
+func signDevnetChangeSpend(t *testing.T, manifest *genesis.Manifest, input utxo.Outpoint, previous utxo.Output) []byte {
 	t.Helper()
 	alice, secret := circl.NewKeyFromSeed(&[circl.SeedSize]byte{1})
 	output := previous
