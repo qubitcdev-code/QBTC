@@ -51,10 +51,18 @@ jobs:
           name="qbtc-node-${PACKAGE_VERSION}-${PACKAGE_TARGET}"
           mkdir "$RUNNER_TEMP/testnet-unpacked"
           tar -xf "$RUNNER_TEMP/package/$name.tar" -C "$RUNNER_TEMP/testnet-unpacked"
-          binary="$RUNNER_TEMP/testnet-unpacked/$name/qbtc-node"
+          unpacked="$RUNNER_TEMP/testnet-unpacked/$name"
+          binary="$unpacked/qbtc-node"
+          manifest="genesis/testdata/devnet-v2.json"
+          collector="scripts/collect-testnet-transfer.py"
+          cmp "$manifest" "$unpacked/$manifest"
+          cmp "$collector" "$unpacked/$collector"
+          "$binary" genesis --manifest "$unpacked/$manifest" |
+            jq -e '.app_state.protocol_version == 2 and .consensus_params.version.app == "2"'
           "$binary" version | jq -e --arg version "$PACKAGE_VERSION" --arg revision "$GITHUB_SHA" \
             '.version == $version and .revision == $revision'
-          QBTC_TEST_NODE_BINARY="$binary" go test -tags=devnet_integration -run '^TestTransferBinaryNetwork$' -count=1 -timeout=4m -v ./devnet
+          QBTC_TEST_NODE_BINARY="$binary" QBTC_TEST_TRANSFER_COLLECTOR="$unpacked/$collector" \
+            go test -tags=devnet_integration -run '^TestTransferBinaryNetwork$' -count=1 -timeout=4m -v ./devnet
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: qbtc-node-${{ env.PACKAGE_VERSION }}-${{ matrix.target }}

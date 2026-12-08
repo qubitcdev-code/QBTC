@@ -317,7 +317,11 @@ func collectTransferEvidence(t *testing.T, binary, manifest, referenceRPC, obser
 	if err := os.WriteFile(receiptPath, raw, 0600); err != nil {
 		t.Fatal(err)
 	}
-	args := []string{"../scripts/collect-testnet-transfer.py", "--node", binary,
+	collector := os.Getenv("QBTC_TEST_TRANSFER_COLLECTOR")
+	if collector == "" {
+		collector = "../scripts/collect-testnet-transfer.py"
+	}
+	args := []string{collector, "--node", binary,
 		"--manifest", manifest, "--reference-rpc", referenceRPC, "--observer-rpc", observerRPC,
 		"--receipt", receiptPath, "--height", strconv.FormatInt(height, 10),
 		"--input", input, "--sender", sender, "--recipient", recipient,

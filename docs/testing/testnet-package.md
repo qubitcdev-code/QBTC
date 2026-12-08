@@ -1,6 +1,6 @@
 # QBTC testnet node package
 
-The testnet package contains a build of `qbtc-node`, `BUILD-INFO.json`, the project license, third-party license and notice files, and the three operator guides for validator setup, observer sync, and test transfers. Packages target Linux amd64 and Apple Silicon macOS. A separate SHA-256 checksum accompanies each archive. The version identifies a testnet candidate. Network activation requires a separate manifest and operator decision.
+The testnet package contains a build of `qbtc-node`, `BUILD-INFO.json`, the project license, third-party license and notice files, and the three operator guides for validator setup, observer sync, and test transfers. Wire v2 packages also include the sample v2 genesis manifest and the transfer evidence collector. Packages target Linux amd64 and Apple Silicon macOS. A separate SHA-256 checksum accompanies each archive. The version identifies a testnet candidate. Network activation requires a separate manifest and operator decision.
 
 ## Verify and extract a candidate
 
@@ -37,6 +37,8 @@ Compare the executable version and revision to that record after extraction. Pac
 Workflow artifacts expire. If the artifact has expired, request the archived candidate from the maintainers and verify its checksum and attestation against the same readiness record.
 
 Use the [validator guide](testnet-validator.md) or [observer guide](testnet-observer.md) to configure the unpacked binary. Continue with the [test transfer guide](testnet-transfer.md) to send test funds and verify the finality evidence. Use a dedicated data directory and a separately verified network manifest.
+
+In a wire v2 archive the guides are under `docs/testing/`. Run the operator commands from the archive root. To inspect the example engine genesis, run `./qbtc-node genesis --manifest genesis/testdata/devnet-v2.json`. Use the example only to check the manifest format. Use the manifest agreed by the operators when joining a shared network.
 
 ## Rebuild the archive
 

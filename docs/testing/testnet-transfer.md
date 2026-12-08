@@ -76,7 +76,7 @@ The test builds the node binary, creates temporary wallet and validator keys, st
 
 ## Record the independent rehearsal evidence
 
-After a transfer is confirmed, use the collector from the repository with the verified candidate binary and its original public submission receipt. Choose a rehearsal block at height 2 or later containing only this transfer. The collector compares the reference node and independently synced observer at that exact height. It also checks the sender's funding output at the preceding height.
+After a transfer is confirmed, run the bundled collector from the wire v2 archive root with the verified candidate binary and its original public submission receipt. Choose a rehearsal block at height 2 or later containing only this transfer. The collector compares the reference node and independently synced observer at that exact height. It also checks the sender's funding output at the preceding height.
 
 ```sh
 python3 scripts/collect-testnet-transfer.py --node ./qbtc-node \

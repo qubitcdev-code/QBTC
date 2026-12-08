@@ -15,13 +15,25 @@ import tempfile
 
 TOOLCHAIN = "go1.27.4"
 TARGETS = ("linux-amd64", "darwin-arm64")
-PACKAGE_FILES = {
+LEGACY_PACKAGE_FILES = {
     "LICENSE": "LICENSE",
     "docs/testnet-package.md": "docs/testing/testnet-package.md",
     "docs/testnet-observer.md": "docs/testing/testnet-observer.md",
     "docs/testnet-transfer.md": "docs/testing/testnet-transfer.md",
     "docs/testnet-validator.md": "docs/testing/testnet-validator.md",
 }
+V2_MANIFEST = "genesis/testdata/devnet-v2.json"
+TRANSFER_COLLECTOR = "scripts/collect-testnet-transfer.py"
+
+
+def operator_files(source):
+    paths = LEGACY_PACKAGE_FILES
+    if (source / V2_MANIFEST).is_file():
+        # Preserve source-relative links in the v2 guides.
+        paths = {path: path for path in LEGACY_PACKAGE_FILES.values()}
+        paths[V2_MANIFEST] = V2_MANIFEST
+        paths[TRANSFER_COLLECTOR] = TRANSFER_COLLECTOR
+    return {relative: ((source / original).read_bytes(), 0o644) for relative, original in paths.items()}
 
 
 def export_source(root, revision, directory):
@@ -118,8 +130,7 @@ def main():
         export_source(root, revision, source)
         binary = temporary / "qbtc-node"
         files = build_node(source, options.target, options.version, revision, binary)
-        files.update({relative: ((source / original).read_bytes(), 0o644)
-                      for relative, original in PACKAGE_FILES.items()})
+        files.update(operator_files(source))
         manifest = {"version": options.version, "revision": revision, "target": options.target, "go": TOOLCHAIN}
         files["BUILD-INFO.json"] = ((json.dumps(manifest, indent=2) + "\n").encode(), 0o644)
         files["qbtc-node"] = (binary.read_bytes(), 0o755)
