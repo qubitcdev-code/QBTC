@@ -25,7 +25,7 @@ jobs:
           - target: linux-amd64
             runner: ubuntu-24.04
           - target: darwin-arm64
-            runner: macos-15
+            runner: macos-26
     env:
       PACKAGE_VERSION: ${{ inputs.version || 'v0.1.0-testnet.1' }}
       PACKAGE_TARGET: ${{ matrix.target }}
