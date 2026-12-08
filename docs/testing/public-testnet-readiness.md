@@ -12,6 +12,8 @@ Candidate version `v0.1.0-testnet.2` and reviewed source commit `bc5402ca508064b
 | linux-amd64 | `10f8d9a11fd196a3155130092691e562bda2fef7d4eed20c0ff94fa4f6c74095` | [Native rehearsal](https://github.com/qubitcdev-code/QBTC/actions/runs/48011782419/job/147291199391) and [artifact](https://github.com/qubitcdev-code/QBTC/actions/runs/48011782419/artifacts/16146060831) |
 | darwin-arm64 | `bf9758cf9f1df82bc720a7a2fff4702d9e0adbc7b3bf00dfe9b252e90b5b7e53` | [Native rehearsal](https://github.com/qubitcdev-code/QBTC/actions/runs/48011782419/job/147291198947) and [artifact](https://github.com/qubitcdev-code/QBTC/actions/runs/48011782419/artifacts/16145329711) |
 
+To obtain the candidate during the rehearsal, follow the [download and verification commands](testnet-package.md#verify-and-extract-a-candidate) with run ID `48011782419`. The Actions artifact names are `qbtc-node-v0.1.0-testnet.2-linux-amd64` and `qbtc-node-v0.1.0-testnet.2-darwin-arm64`. Both artifacts are scheduled to expire on January 7, 2027 UTC.
+
 Both local rebuilds match the signed archive digests. The two native rehearsals ran on separate disposable networks and each burned 100000000 atomic units.
 
 - linux-amd64, transfer height 5. Transport hash `3aea9375d4d8d2153acd3fe394a287c1890c76b08a1f6f0325d75689d54ebca8`. AppHash `2a2c88e71e7a62595ebc881c8227c9ccfcfc31e8558badbfe103fdd6f247e0dc`. Results hash `6e340b9cffb37a989ca544e6bb780a2c78901d3fb33738768511a30617afa01d`. The later observer export and replay also agreed at height 8 with AppHash `903fe2a03ef808b22e76eac3f9fc099dae6c6af10313cd7b25694a6d0e5661f6` and results hash `e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855`.

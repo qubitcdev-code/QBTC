@@ -4,21 +4,37 @@ The testnet package contains a build of `qbtc-node`, `BUILD-INFO.json`, the proj
 
 ## Verify and extract a candidate
 
-Obtain the version, reviewed full source revision, and GitHub Actions run URL from the candidate record. Download the archive for the host and its corresponding `.sha256` file. The following verifies a macOS archive. Substitute the Linux filename as appropriate.
+Use the version, full source revision, and GitHub Actions run ID from the [candidate readiness record](https://github.com/qubitcdev-code/QBTC/blob/main/docs/testing/public-testnet-readiness.md). Sign in to GitHub to download the workflow artifact. Read access to the repository is sufficient. The example selects macOS on Apple Silicon. Use `linux-amd64` for Linux on x86-64.
 
 ```sh
-archive=qbtc-node-v0.1.0-testnet.1-darwin-arm64.tar
+version=RECORDED_CANDIDATE_VERSION
 revision=FULL_REVIEWED_SOURCE_COMMIT
-shasum -a 256 -c "$archive.sha256"
-gh attestation verify "$archive" --repo qubitcdev-code/QBTC \
-  --signer-workflow qubitcdev-code/QBTC/.github/workflows/testnet-package.yml \
-  --source-ref refs/heads/main --source-digest "$revision" --deny-self-hosted-runners
-tar -xf "$archive"
-cd "${archive%.tar}"
-./qbtc-node version
+run_id=RECORDED_ACTIONS_RUN_ID
+target=darwin-arm64
+artifact="qbtc-node-$version-$target"
+archive="$artifact.tar"
+download_dir=$(mktemp -d)
+gh run download "$run_id" --repo qubitcdev-code/QBTC \
+  --name "$artifact" --dir "$download_dir" &&
+  cd "$download_dir" &&
+  shasum -a 256 -c "$archive.sha256" &&
+  shasum -a 256 "$archive"
 ```
 
-Compare the reported version and revision to the verified candidate record. Package checksums detect changes to bytes. The [GitHub attestation](https://docs.github.com/en/actions/how-tos/secure-your-work/use-artifact-attestations/use-artifact-attestations) ties those bytes to the repository, workflow, and source revision. A pull request build supports contributor testing. A successful packaging workflow dispatched from `main` produces signed attestations for operator candidates.
+Continue only if the checksum check passes and the reported SHA-256 matches the readiness record. Verify the attestation before extracting the archive.
+
+```sh
+gh attestation verify "$archive" --repo qubitcdev-code/QBTC \
+  --signer-workflow qubitcdev-code/QBTC/.github/workflows/testnet-package.yml \
+  --source-ref refs/heads/main --source-digest "$revision" --deny-self-hosted-runners &&
+  tar -xf "$archive" &&
+  cd "${archive%.tar}" &&
+  ./qbtc-node version
+```
+
+Compare the executable version and revision to that record after extraction. Package checksums detect changes to bytes. The [GitHub attestation](https://docs.github.com/en/actions/how-tos/secure-your-work/use-artifact-attestations/use-artifact-attestations) ties those bytes to the repository, workflow, and source revision. A pull request build supports contributor testing. A successful packaging workflow dispatched from `main` produces signed attestations for operator candidates.
+
+Workflow artifacts expire. If the artifact has expired, request the archived candidate from the maintainers and verify its checksum and attestation against the same readiness record.
 
 Use the [validator guide](testnet-validator.md) or [observer guide](testnet-observer.md) to configure the unpacked binary. Continue with the [test transfer guide](testnet-transfer.md) to send test funds and verify the finality evidence. Use a dedicated data directory and a separately verified network manifest.
 
