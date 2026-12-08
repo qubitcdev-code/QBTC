@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -158,6 +159,54 @@ func TestTransferBinaryNetwork(t *testing.T) {
 		t.Fatalf("duplicate submission affected later state: %+v", after)
 	}
 	reject("was not committed", append(verifyArgs, "--height", strconv.FormatInt(height+1, 10))...)
+
+	exported := waitState(t, observer, afterHeight)
+	if len(exported.UTXOs) != 2 || !slices.Contains(exported.UTXOs, expectedRecipient) ||
+		!slices.Contains(exported.UTXOs, expectedChange) || exported.BurnedFees != paid.BurnedFees {
+		t.Fatal("observer snapshot does not contain the expected recipient and change")
+	}
+	exportHeight := int64(exported.ExecutionHeight)
+	waitHeight(t, observer, exportHeight+1)
+	exportPath := filepath.Join(dir, "snapshot.json")
+	writeSnapshot := func(snapshot abciapp.StateSnapshot) {
+		t.Helper()
+		raw, err := json.Marshal(snapshot)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(exportPath, raw, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	snapshotArgs := []string{"verify-snapshot", "--manifest", path, "--rpc", "http://" + observer.settings.RPC, "--snapshot", exportPath}
+	networkID := manifest.NetworkID()
+	writeSnapshot(abciapp.StateSnapshot{
+		NetworkID: hex.EncodeToString(networkID[:]), ExecutionHeight: paid.Height, AppHash: paid.AppHash,
+		GenesisSupply: funding.Unspent[0].Amount, BurnedFees: paid.BurnedFees,
+		UTXOs: []abciapp.OutputRecord{expectedRecipient, expectedChange},
+	})
+	var confirmedSnapshot receipt
+	readNodeCommand(t, binary, &confirmedSnapshot, snapshotArgs...)
+	if confirmedSnapshot.Height != paid.Height || confirmedSnapshot.AppHash != paid.AppHash ||
+		confirmedSnapshot.ResultsHash != paid.ResultsHash || confirmedSnapshot.BurnedFees != paid.BurnedFees {
+		t.Fatalf("full snapshot does not authenticate the transfer-height state and result: %+v", confirmedSnapshot)
+	}
+
+	writeSnapshot(exported)
+	var authenticated, replayed receipt
+	readNodeCommand(t, binary, &authenticated, snapshotArgs...)
+	readNodeCommand(t, binary, &replayed, "verify", "--manifest", path, "--rpc", rpc,
+		"--height", strconv.FormatInt(exportHeight, 10))
+	if authenticated.Height != exported.ExecutionHeight || authenticated.Height != replayed.Height ||
+		authenticated.AppHash != exported.AppHash || authenticated.AppHash != replayed.AppHash ||
+		authenticated.ResultsHash != replayed.ResultsHash || authenticated.BurnedFees != replayed.BurnedFees {
+		t.Fatalf("authenticated complete snapshot differs from independent replay: %+v, %+v", authenticated, replayed)
+	}
+	exported.UTXOs[0].OwnerID = strings.Repeat("f", 64)
+	writeSnapshot(exported)
+	reject("snapshot AppHash does not match", snapshotArgs...)
+	t.Logf("complete snapshot and replay agreed at execution height %d, AppHash %s, result hash %s",
+		authenticated.Height, authenticated.AppHash, authenticated.ResultsHash)
 	t.Logf("verified transfer %s at height %d with AppHash %s, result hash %s and a single fee burn of %s atomic units",
 		paid.TransactionHash, paid.Height, paid.AppHash, paid.ResultsHash, paid.BurnedFees)
 }

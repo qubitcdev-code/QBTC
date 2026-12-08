@@ -404,3 +404,23 @@ func hashBlockTransactions(transactions [][]byte) Hash {
 	}
 	return Hash(digest.Sum(nil))
 }
+
+// SnapshotCommitment validates the monetary invariant and hashes a complete
+// execution snapshot with the wire version 1 state commitment.
+func SnapshotCommitment(snapshot Snapshot) (Hash, error) {
+	total := snapshot.BurnedFees
+	if snapshot.GenesisSupply == 0 || snapshot.GenesisSupply > MaxMoney || snapshot.BurnedFees > snapshot.GenesisSupply {
+		return Hash{}, ErrAmount
+	}
+	for _, output := range snapshot.UTXOs {
+		next, err := addOutputAmount(total, output)
+		if err != nil {
+			return Hash{}, err
+		}
+		total = next
+	}
+	if total != snapshot.GenesisSupply {
+		return Hash{}, ErrAmount
+	}
+	return stateHash(snapshot.State, snapshot.UTXOs), nil
+}
