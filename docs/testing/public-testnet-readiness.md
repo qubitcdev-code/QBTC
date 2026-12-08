@@ -29,7 +29,7 @@ Use the [package guide](testnet-package.md) to verify and unpack the candidate. 
 | Four-validator availability and quorum | Pass in the local full-duration matrix | [Matrix reproduction command](devnet-quorum-matrix.md) and [recorded results for all ten combinations](https://github.com/qubitcdev-code/QBTC/commit/fb0f60ce36d82c17dd98519f76bc5778e28f4522). The six pairs each used a 10-second drain and a 60-second observation window. |
 | Process crash and durable initialization | Pass in Ledger CI | [Crash coverage and reports](https://github.com/qubitcdev-code/QBTC/pull/21). The process tests cover four block interruption boundaries and a durable height-zero restart. The bbolt tests exercise interruption during the initialization write. |
 | External operator rehearsal | Pending | Use a verified candidate on independent hosts. Record the agreed manifest identity, reachability, observer sync, and an authenticated transfer receipt. |
-| Deployed workload measurements | Pending | Record confirmation latency, serialized commit size, signature verification time, CPU and memory, and catch-up observations on the same external deployment. Record workload, hardware, software version, and elapsed time alongside the results. |
+| Deployed workload measurements | Pending | Record confirmation latency, serialized commit size, signature verification time, CPU and memory, and catch-up observations on the same external deployment. Use the [deployment measurement procedure](testnet-deployment-measurements.md) and record workload, hardware, software version, and elapsed time alongside the results. |
 
 ## Independent operator inputs
 
