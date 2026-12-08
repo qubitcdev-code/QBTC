@@ -1,0 +1,72 @@
+# QBTC testnet transfer
+
+This workflow uses two disposable ML-DSA-65 wallets, a running four-validator testnet, and a synced observer. Obtain the common manifest from the testnet organizers and verify its identity before use. The wallet command stores a test seed in a private file. Keep the file in a private directory on a local filesystem and use it only for test funds.
+
+## Create the two wallet identities
+
+Build the node binary from the repository root and use a fresh directory for the two wallets. These examples use `jq` to extract values from JSON.
+
+```sh
+go build -trimpath -o qbtc-node ./cmd/qbtc-node
+work=$(mktemp -d)
+./qbtc-node wallet-init --wallet "$work/sender.key" > "$work/sender.json"
+./qbtc-node wallet-init --wallet "$work/recipient.key" > "$work/recipient.json"
+sender=$(jq -er .owner_id "$work/sender.json")
+recipient=$(jq -er .owner_id "$work/recipient.json")
+```
+
+The JSON responses contain public owner IDs. Preserve the original wallet files. A second initialization at the same path fails.
+
+For a new local rehearsal, provision the fixed validator set using the [validator guide](testnet-validator.md) and include the sender in the manifest allocations. The following command generates the allocation entry for 100 QBTC. Include this entry in the shared manifest before deriving the engine genesis and starting the validators.
+
+```sh
+jq -n --arg owner "$sender" '{amount:"10000000000", condition_type:1, owner_id:$owner}'
+```
+
+For an existing network, request test funds for the sender's public owner ID and obtain the funding height. Use the network's existing manifest for all commands.
+
+## Find the funded output and submit a transfer
+
+Start an [observer](testnet-observer.md) with its own home and RPC listener. The examples use the observer RPC on loopback. The observer must have synced through the signed successor of the funding height. For a fresh local genesis allocation, use height 1 once height 2 is available.
+
+```sh
+rpc=http://127.0.0.1:26657
+manifest=testnet-manifest.json
+funding_height=1
+./qbtc-node verify --manifest "$manifest" --rpc "$rpc" \
+  --height "$funding_height" --owner-id "$sender" > "$work/funding.json"
+jq .unspent_outputs "$work/funding.json"
+```
+
+Identify the desired outpoint using its `tx_id` and zero-based `index`. The following example expects exactly one sender output. For multiple outputs, select the desired record explicitly. An atomic unit is one hundred-millionth of a QBTC. This example pays 10 QBTC and burns 1 QBTC in fees.
+
+```sh
+input=$(jq -er '.unspent_outputs | select(length == 1) | .[0] | "\(.tx_id):\(.index)"' "$work/funding.json")
+./qbtc-node send --manifest "$manifest" --rpc "$rpc" \
+  --wallet "$work/sender.key" --input "$input" --to "$recipient" \
+  --amount 1000000000 --fee 100000000 > "$work/submission.json"
+hash=$(jq -er .transaction_hash "$work/submission.json")
+```
+
+The sender independently replays the chain through the newest height with a signed successor before signing. The command signs the specified outpoint with the supplied wallet and returns any remaining amount to the sender. A zero fee must be supplied explicitly with `--fee 0`.
+
+The response records the QBTC transaction body ID, the CometBFT transport hash, and the height of the verified input state. Successful submission means the RPC accepted the transaction into its mempool. The input may still be spent by a competing transaction before inclusion. If the submission outcome is uncertain, retain the hash in the diagnostic and check inclusion before retrying.
+
+## Verify finality, outputs, and fee
+
+Use the same trusted manifest and an observer with full block history. The transaction index provides a candidate inclusion height. The verifier authenticates the transaction bytes and replayed state against the signed chain through the successor. Retry once the transaction is indexed and the signed successor is available. If the RPC has indexing disabled, supply the reported inclusion height using `--height`.
+
+```sh
+./qbtc-node verify --manifest "$manifest" --rpc "$rpc" --tx-hash "$hash" --owner-id "$recipient"
+./qbtc-node verify --manifest "$manifest" --rpc "$rpc" --tx-hash "$hash" --owner-id "$sender"
+```
+
+For the local 100-QBTC allocation, verify that both receipts report the same execution height, transaction hash, AppHash, and results hash. Output index 0 should have 10 QBTC under the recipient owner ID. Output index 1 should have 89 QBTC under the sender owner ID. The sender's original outpoint should be absent and cumulative burned fees should equal 1 QBTC in a fresh rehearsal chain. On an active shared testnet, cumulative fees also include other confirmed transactions.
+
+## Reproduce the binary rehearsal
+
+```sh
+go test -race -tags=devnet_integration -run '^TestTransferBinaryNetwork$' -count=1 -timeout=4m -v ./devnet
+```
+
+The test builds the node binary, creates temporary wallet and validator keys, starts four validators and a separate observer, and verifies the exact submitted transfer. It checks the recipient and change amounts, input consumption, a single fee burn, and rejection of invalid or repeated spends.

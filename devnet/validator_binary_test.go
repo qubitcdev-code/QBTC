@@ -31,14 +31,21 @@ type binaryValidatorEntry struct {
 	Power     int    `json:"power"`
 }
 
+type binaryAllocation struct {
+	Amount        string `json:"amount"`
+	ConditionType int    `json:"condition_type"`
+	OwnerID       string `json:"owner_id"`
+}
+
+func binaryValidatorStartArgs(n *localNode) []string {
+	return []string{"start", "--validator", "--allow-duplicate-ip", "--home", n.home,
+		"--peers", n.settings.Peers, "--rpc-listen", n.settings.RPC, "--p2p-listen", n.settings.P2P}
+}
+
 func TestValidatorBinaryNetwork(t *testing.T) {
 	binary := buildNodeBinary(t)
-	manifest, manifestFile, nodes, entries := provisionBinaryValidators(t, binary)
+	manifest, manifestFile, nodes, entries := provisionBinaryValidators(t, binary, nil)
 	verifier := NewVerifier(manifest)
-	startArgs := func(n *localNode) []string {
-		return []string{"start", "--validator", "--allow-duplicate-ip", "--home", n.home,
-			"--peers", n.settings.Peers, "--rpc-listen", n.settings.RPC, "--p2p-listen", n.settings.P2P}
-	}
 
 	restarting := nodes[3]
 	statePath := filepath.Join(restarting.home, "validator", "state.json")
@@ -47,7 +54,7 @@ func TestValidatorBinaryNetwork(t *testing.T) {
 		t.Fatal(err)
 	}
 	rejectContext, rejectCancel := context.WithTimeout(t.Context(), 10*time.Second)
-	result, err := exec.CommandContext(rejectContext, binary, startArgs(restarting)...).CombinedOutput()
+	result, err := exec.CommandContext(rejectContext, binary, binaryValidatorStartArgs(restarting)...).CombinedOutput()
 	rejectCancel()
 	if err == nil || !bytes.Contains(result, []byte("read validator signing state")) ||
 		bytes.Contains(result, []byte("QBTC node started")) {
@@ -61,7 +68,7 @@ func TestValidatorBinaryNetwork(t *testing.T) {
 	}
 
 	for _, n := range nodes {
-		n.startCommand(t, exec.Command(binary, startArgs(n)...))
+		n.startCommand(t, exec.Command(binary, binaryValidatorStartArgs(n)...))
 	}
 	for _, n := range nodes {
 		waitHeight(t, n, 4)
@@ -95,7 +102,7 @@ func TestValidatorBinaryNetwork(t *testing.T) {
 
 	nextRaw := signDevnetChangeSpend(t, manifest, utxo.Outpoint{TxID: txID, Index: 1}, change)
 	nextHeight, _, second := confirmTransfer(t, peer, manifest, verifier, nextRaw)
-	restarting.startCommand(t, exec.Command(binary, startArgs(restarting)...))
+	restarting.startCommand(t, exec.Command(binary, binaryValidatorStartArgs(restarting)...))
 	verifyAnchor(t, restarting, verifier, second)
 	address := signerAddress(t, manifest, entries[3])
 	rejoinedHeight := waitForValidatorVote(t, peer, verifier, address, max(nextHeight+1, priorState.Height+1))
@@ -121,7 +128,7 @@ func TestValidatorBinaryNetwork(t *testing.T) {
 		priorState.Height, rejoinedHeight)
 }
 
-func provisionBinaryValidators(t *testing.T, binary string) (*genesis.Manifest, string, []*localNode, []binaryValidatorEntry) {
+func provisionBinaryValidators(t *testing.T, binary string, allocations []binaryAllocation) (*genesis.Manifest, string, []*localNode, []binaryValidatorEntry) {
 	t.Helper()
 	root := t.TempDir()
 	var reserved []net.Listener
@@ -178,6 +185,12 @@ func provisionBinaryValidators(t *testing.T, binary string) (*genesis.Manifest, 
 	source["validators"], err = json.Marshal(sorted)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if allocations != nil {
+		source["allocations"], err = json.Marshal(allocations)
+		if err != nil {
+			t.Fatal(err)
+		}
 	}
 	raw, err = json.Marshal(source)
 	if err != nil {

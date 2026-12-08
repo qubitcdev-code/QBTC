@@ -14,16 +14,22 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
+	"strings"
 	"time"
 
 	rpc "github.com/cometbft/cometbft/rpc/client/http"
 	utxo "github.com/qubitcdev-code/QBTC"
+	"github.com/qubitcdev-code/QBTC/abciapp"
 	"github.com/qubitcdev-code/QBTC/devnet"
 	"github.com/qubitcdev-code/QBTC/genesis"
 )
 
-const rpcResponseLimit = 8 * 1024 * 1024
+const (
+	defaultRPC       = "http://127.0.0.1:26657"
+	rpcResponseLimit = 8 * 1024 * 1024
+)
 
 type boundedRPCTransport struct{}
 
@@ -40,78 +46,158 @@ func verifyHistory(ctx context.Context, args []string, stdout io.Writer) error {
 	flags := flag.NewFlagSet("verify", flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
 	path := flags.String("manifest", "", "trusted QBTC genesis manifest")
-	endpoint := flags.String("rpc", "http://127.0.0.1:26657", "CometBFT RPC endpoint")
+	endpoint := flags.String("rpc", defaultRPC, "CometBFT RPC endpoint")
 	height := flags.Int64("height", 0, "application execution height")
 	txHash := flags.String("tx-hash", "", "optional CometBFT transaction hash")
+	ownerID := flags.String("owner-id", "", "optional filter for verified unspent outputs")
 	if err := flags.Parse(args); errors.Is(err, flag.ErrHelp) {
 		_, err := io.WriteString(stdout, usage)
 		return err
 	} else if err != nil {
 		return err
 	}
-	if *path == "" || *height < 1 || *height == math.MaxInt64 || flags.NArg() != 0 {
-		return errors.New("verify requires --manifest PATH and a positive --height with a signed successor")
+	if *path == "" || *height < 0 || *height == math.MaxInt64 || (*height == 0 && *txHash == "") || flags.NArg() != 0 {
+		return errors.New("verify requires --manifest PATH and either a positive --height with a signed successor or --tx-hash HASH")
 	}
-	wanted, err := hex.DecodeString(*txHash)
-	if err != nil || (*txHash != "" && len(wanted) != len(utxo.Hash{})) {
-		return errors.New("transaction hash must contain 64 hexadecimal digits")
+
+	var wanted, owner utxo.Hash
+	if *txHash != "" {
+		parsed, err := parseHash(*txHash, "transaction hash")
+		if err != nil {
+			return err
+		}
+		wanted = parsed
 	}
-	remote, err := url.Parse(*endpoint)
+	if *ownerID != "" {
+		parsed, err := parseHash(*ownerID, "owner ID")
+		if err != nil {
+			return err
+		}
+		owner = parsed
+	}
+	manifest, client, err := verificationSource(*path, *endpoint)
+	if err != nil {
+		return err
+	}
+	if *height == 0 {
+		result, err := client.Tx(ctx, wanted[:], false)
+		if err != nil {
+			return fmt.Errorf("look up inclusion height for %x. Retry after inclusion or supply --height: %w", wanted, err)
+		}
+		if result.Height < 1 || result.Height == math.MaxInt64 || !bytes.Equal(result.Hash, wanted[:]) {
+			return errors.New("RPC returned an invalid transaction index entry")
+		}
+		// The index supplies a height hint. Replay below authenticates the block and transaction.
+		*height = result.Height
+	}
+	report, err := replayHistory(ctx, client, manifest, *height)
+	if err != nil {
+		return err
+	}
+
+	output := struct {
+		ChainID          string                  `json:"chain_id"`
+		Height           uint64                  `json:"execution_height"`
+		BlockHash        string                  `json:"block_hash"`
+		AppHash          string                  `json:"app_hash"`
+		ResultsHash      string                  `json:"results_hash"`
+		BurnedFees       string                  `json:"burned_fees"`
+		TransactionHash  string                  `json:"transaction_hash,omitempty"`
+		TransactionID    string                  `json:"transaction_id,omitempty"`
+		TransactionCount uint32                  `json:"transaction_count"`
+		UnspentOutputs   *[]abciapp.OutputRecord `json:"unspent_outputs,omitempty"`
+	}{
+		ChainID: manifest.ChainID(), Height: report.State.Height,
+		BlockHash: hex.EncodeToString(report.State.LastBlockHash[:]),
+		AppHash:   hex.EncodeToString(report.State.AppHash[:]), ResultsHash: hex.EncodeToString(report.ResultsHash),
+		BurnedFees: strconv.FormatUint(report.State.BurnedFees, 10), TransactionCount: report.State.TransactionCount,
+	}
+	if *txHash != "" {
+		for _, tx := range report.Transactions {
+			if bytes.Equal(tx.Hash(), wanted[:]) {
+				bodyID, _, err := utxo.TransactionIDs(tx)
+				if err != nil {
+					return err
+				}
+				output.TransactionID = hex.EncodeToString(bodyID[:])
+				output.TransactionHash = hex.EncodeToString(wanted[:])
+				break
+			}
+		}
+		if output.TransactionHash == "" {
+			return fmt.Errorf("transaction %x was not committed at height %d", wanted, *height)
+		}
+	}
+	if *ownerID != "" {
+		outputs := ownerOutputs(report.State, owner)
+		output.UnspentOutputs = &outputs
+	}
+	return json.NewEncoder(stdout).Encode(output)
+}
+
+func ownerOutputs(state utxo.Snapshot, owner utxo.Hash) []abciapp.OutputRecord {
+	ownerID := hex.EncodeToString(owner[:])
+	outputs := make([]abciapp.OutputRecord, 0)
+	for outpoint, output := range state.UTXOs {
+		if output.OwnerID == owner {
+			outputs = append(outputs, abciapp.OutputRecord{
+				TxID: hex.EncodeToString(outpoint.TxID[:]), Index: outpoint.Index,
+				Amount: strconv.FormatUint(output.Amount, 10), OwnerID: ownerID, ConditionType: output.ConditionType,
+			})
+		}
+	}
+	slices.SortFunc(outputs, func(a, b abciapp.OutputRecord) int {
+		if a.TxID != b.TxID {
+			return strings.Compare(a.TxID, b.TxID)
+		}
+		switch {
+		case a.Index < b.Index:
+			return -1
+		case a.Index > b.Index:
+			return 1
+		default:
+			return 0
+		}
+	})
+	return outputs
+}
+
+func parseHash(value, name string) (utxo.Hash, error) {
+	raw, err := hex.DecodeString(value)
+	if err != nil || len(raw) != len(utxo.Hash{}) {
+		return utxo.Hash{}, fmt.Errorf("%s must contain 64 hexadecimal digits", name)
+	}
+	return utxo.Hash(raw), nil
+}
+
+func verificationSource(path, endpoint string) (*genesis.Manifest, *rpc.HTTP, error) {
+	remote, err := url.Parse(endpoint)
 	if err != nil || (remote.Scheme != "http" && remote.Scheme != "https") || remote.Hostname() == "" ||
 		remote.User != nil || remote.RawQuery != "" || remote.Fragment != "" {
-		return errors.New("RPC endpoint must be an HTTP or HTTPS URL without credentials, a query, or a fragment")
+		return nil, nil, errors.New("RPC endpoint must be an HTTP or HTTPS URL without credentials, a query, or a fragment")
 	}
-	raw, err := os.ReadFile(*path)
+	raw, err := os.ReadFile(path)
 	if err != nil {
-		return fmt.Errorf("read trusted manifest: %w", err)
+		return nil, nil, fmt.Errorf("read trusted manifest: %w", err)
 	}
 	manifest, err := genesis.Parse(raw)
 	if err != nil {
-		return fmt.Errorf("validate trusted manifest: %w", err)
+		return nil, nil, fmt.Errorf("validate trusted manifest: %w", err)
 	}
 	client, err := rpc.NewWithClient(remote.String(), "/websocket", &http.Client{
 		Timeout: 15 * time.Second, Transport: boundedRPCTransport{},
 	})
 	if err != nil {
-		return fmt.Errorf("configure RPC verifier: %w", err)
+		return nil, nil, fmt.Errorf("configure RPC client: %w", err)
 	}
+	return manifest, client, nil
+}
+
+func replayHistory(ctx context.Context, client *rpc.HTTP, manifest *genesis.Manifest, height int64) (devnet.ReplayReport, error) {
 	dir, err := os.MkdirTemp("", "qbtc-replay-")
 	if err != nil {
-		return fmt.Errorf("create verification database directory: %w", err)
+		return devnet.ReplayReport{}, fmt.Errorf("create verification database directory: %w", err)
 	}
 	defer os.RemoveAll(dir)
-	report, err := devnet.Replay(ctx, client, manifest, filepath.Join(dir, "ledger.db"), *height)
-	if err != nil {
-		return err
-	}
-	if len(wanted) > 0 {
-		found := false
-		for _, tx := range report.Transactions {
-			if bytes.Equal(tx.Hash(), wanted) {
-				found = true
-				break
-			}
-		}
-		if !found {
-			return fmt.Errorf("transaction %x was not committed at height %d", wanted, *height)
-		}
-	}
-
-	output := struct {
-		ChainID          string `json:"chain_id"`
-		Height           uint64 `json:"execution_height"`
-		BlockHash        string `json:"block_hash"`
-		AppHash          string `json:"app_hash"`
-		ResultsHash      string `json:"results_hash"`
-		BurnedFees       string `json:"burned_fees"`
-		TransactionHash  string `json:"transaction_hash,omitempty"`
-		TransactionCount uint32 `json:"transaction_count"`
-	}{
-		ChainID: manifest.ChainID(), Height: report.State.Height,
-		BlockHash: hex.EncodeToString(report.State.LastBlockHash[:]),
-		AppHash:   hex.EncodeToString(report.State.AppHash[:]), ResultsHash: hex.EncodeToString(report.ResultsHash),
-		BurnedFees: strconv.FormatUint(report.State.BurnedFees, 10), TransactionHash: hex.EncodeToString(wanted),
-		TransactionCount: report.State.TransactionCount,
-	}
-	return json.NewEncoder(stdout).Encode(output)
+	return devnet.Replay(ctx, client, manifest, filepath.Join(dir, "ledger.db"), height)
 }

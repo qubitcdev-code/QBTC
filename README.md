@@ -64,6 +64,7 @@ go run ./cmd/qbtc-node genesis --manifest genesis/testdata/devnet-v0.1.json > /t
 
 Use the [observer guide](docs/testing/testnet-observer.md) to start a non-signing node, synchronize from genesis, and independently verify its signed history.
 Use the [validator guide](docs/testing/testnet-validator.md) to provision four fixed-set validator identities and start them from one shared manifest.
+Use the [test transfer guide](docs/testing/testnet-transfer.md) to create disposable wallets, send a transfer, and verify the confirmed outputs through an observer.
 
 ## Local four-validator devnet
 

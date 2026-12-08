@@ -1,0 +1,170 @@
+//go:build devnet_integration
+
+package devnet
+
+import (
+	"bytes"
+	"context"
+	"encoding/hex"
+	"encoding/json"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/cometbft/cometbft/mempool"
+	ctypes "github.com/cometbft/cometbft/rpc/core/types"
+	utxo "github.com/qubitcdev-code/QBTC"
+	"github.com/qubitcdev-code/QBTC/abciapp"
+)
+
+func TestTransferBinaryNetwork(t *testing.T) {
+	binary := buildNodeBinary(t)
+	dir := t.TempDir()
+	amount := uint64(utxo.AtomicUnitsPerQBTC)
+	senderKey := filepath.Join(dir, "sender.key")
+	recipientKey := filepath.Join(dir, "recipient.key")
+	var sender, recipient struct {
+		OwnerID string `json:"owner_id"`
+	}
+	readNodeCommand(t, binary, &sender, "wallet-init", "--wallet", senderKey)
+	readNodeCommand(t, binary, &recipient, "wallet-init", "--wallet", recipientKey)
+	if sender.OwnerID == recipient.OwnerID || len(sender.OwnerID) != 64 || len(recipient.OwnerID) != 64 {
+		t.Fatal("expected two separate wallet identities")
+	}
+
+	manifest, path, nodes, _ := provisionBinaryValidators(t, binary, []binaryAllocation{
+		{Amount: strconv.FormatUint(100*amount, 10), ConditionType: utxo.ConditionMLDSA65, OwnerID: sender.OwnerID},
+	})
+	for _, n := range nodes {
+		n.startCommand(t, exec.Command(binary, binaryValidatorStartArgs(n)...))
+	}
+	peer := nodes[0]
+	waitHeight(t, peer, 4)
+	rpc := "http://" + peer.settings.RPC
+
+	type receipt struct {
+		Height          uint64                 `json:"execution_height"`
+		BurnedFees      string                 `json:"burned_fees"`
+		AppHash         string                 `json:"app_hash"`
+		ResultsHash     string                 `json:"results_hash"`
+		TransactionID   string                 `json:"transaction_id"`
+		TransactionHash string                 `json:"transaction_hash"`
+		Unspent         []abciapp.OutputRecord `json:"unspent_outputs"`
+	}
+	var funding receipt
+	readNodeCommand(t, binary, &funding, "verify", "--manifest", path, "--rpc", rpc, "--height", "2", "--owner-id", sender.OwnerID)
+	genesisID := utxo.GenesisTxID(manifest.NetworkID())
+	if len(funding.Unspent) != 1 || funding.Unspent[0].TxID != hex.EncodeToString(genesisID[:]) ||
+		funding.Unspent[0].Index != 0 || funding.Unspent[0].Amount != "10000000000" {
+		t.Fatalf("unexpected verified funding: %+v", funding.Unspent)
+	}
+
+	outpoint := funding.Unspent[0].TxID + ":0"
+	sendArgs := func(manifestPath, wallet, input, sendUnits, feeUnits string) []string {
+		return []string{"send", "--manifest", manifestPath, "--rpc", rpc, "--wallet", wallet, "--input", input,
+			"--to", recipient.OwnerID, "--amount", sendUnits, "--fee", feeUnits}
+	}
+	reject := func(notice string, args ...string) {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(t.Context(), 25*time.Second)
+		defer cancel()
+		raw, err := exec.CommandContext(ctx, binary, args...).CombinedOutput()
+		if err == nil || !strings.Contains(string(raw), notice) {
+			t.Fatalf("expected error %q, got %v\n%s", notice, err, raw)
+		}
+	}
+	reject("chain does not match", sendArgs("../genesis/testdata/devnet-v0.1.json", senderKey, outpoint, "1000000000", "100000000")...)
+	reject("not controlled", sendArgs(path, recipientKey, outpoint, "1000000000", "100000000")...)
+	reject("unknown or already spent", sendArgs(path, senderKey, funding.Unspent[0].TxID+":9", "1000000000", "100000000")...)
+	reject("--amount must be positive", sendArgs(path, senderKey, outpoint, "0", "100000000")...)
+	reject("--fee requires", sendArgs(path, senderKey, outpoint, "1000000000", "-1")...)
+	reject("cannot fund", sendArgs(path, senderKey, outpoint, "10000000000", "1")...)
+
+	var sent receipt
+	args := sendArgs(path, senderKey, outpoint, "1000000000", "100000000")
+	readNodeCommand(t, binary, &sent, args...)
+	transport, err := hex.DecodeString(sent.TransactionHash)
+	if err != nil || len(transport) != 32 || len(sent.TransactionID) != 64 {
+		t.Fatalf("invalid broadcast receipt: %+v", sent)
+	}
+	var inclusion *ctypes.ResultTx
+	wait(t, peer, "include binary transfer", 30*time.Second, func(ctx context.Context) error {
+		inclusion, err = peer.client.Tx(ctx, transport, true)
+		return err
+	})
+	height := inclusion.Height
+	waitHeight(t, peer, height+1)
+	if !bytes.Equal(inclusion.Hash, transport) {
+		t.Fatal("the indexed hash does not match the CLI receipt")
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	admission, err := peer.client.BroadcastTxSync(ctx, inclusion.Tx)
+	cancel()
+	switch {
+	case err != nil && !strings.Contains(err.Error(), mempool.ErrTxInCache.Error()):
+		t.Fatalf("unexpected duplicate broadcast error: %v", err)
+	case err == nil && admission.Code == 0:
+		t.Fatal("the validator admitted a duplicate of the committed transaction")
+	}
+	reject("unknown or already spent", args...)
+	statusCtx, cancelStatus := context.WithTimeout(t.Context(), 10*time.Second)
+	status, err := peer.client.Status(statusCtx)
+	cancelStatus()
+	if err != nil {
+		t.Fatal(err)
+	}
+	afterHeight := status.SyncInfo.LatestBlockHeight + 1
+
+	observer := newObserver(t, manifest, peer)
+	observer.startCommand(t, exec.Command(binary, "start", "--home", observer.home, "--peers", observer.settings.Peers,
+		"--rpc-listen", observer.settings.RPC, "--p2p-listen", observer.settings.P2P))
+	waitHeight(t, observer, afterHeight+1)
+	wait(t, observer, "index binary transfer", 25*time.Second, func(ctx context.Context) error {
+		_, err := observer.client.Tx(ctx, transport, false)
+		return err
+	})
+
+	verifyArgs := []string{"verify", "--manifest", path, "--rpc", "http://" + observer.settings.RPC,
+		"--tx-hash", sent.TransactionHash}
+	var paid, change receipt
+	readNodeCommand(t, binary, &paid, append(verifyArgs, "--owner-id", recipient.OwnerID)...)
+	readNodeCommand(t, binary, &change, append(verifyArgs, "--owner-id", sender.OwnerID)...)
+	if paid.Height != uint64(height) || paid.Height != change.Height || paid.TransactionID != sent.TransactionID ||
+		paid.TransactionHash != sent.TransactionHash || paid.AppHash != change.AppHash || paid.ResultsHash != change.ResultsHash ||
+		len(paid.AppHash) != 64 || len(paid.ResultsHash) != 64 || paid.BurnedFees != "100000000" || change.BurnedFees != paid.BurnedFees {
+		t.Fatalf("unexpected authenticated receipts: %+v, %+v", paid, change)
+	}
+	expectedRecipient := abciapp.OutputRecord{TxID: sent.TransactionID, Index: 0, Amount: "1000000000",
+		ConditionType: utxo.ConditionMLDSA65, OwnerID: recipient.OwnerID}
+	expectedChange := abciapp.OutputRecord{TxID: sent.TransactionID, Index: 1, Amount: "8900000000",
+		ConditionType: utxo.ConditionMLDSA65, OwnerID: sender.OwnerID}
+	if len(paid.Unspent) != 1 || paid.Unspent[0] != expectedRecipient ||
+		len(change.Unspent) != 1 || change.Unspent[0] != expectedChange {
+		t.Fatalf("unexpected verified recipient/change outputs: %+v, %+v", paid.Unspent, change.Unspent)
+	}
+	var after receipt
+	readNodeCommand(t, binary, &after, "verify", "--manifest", path, "--rpc", "http://"+observer.settings.RPC,
+		"--height", strconv.FormatInt(afterHeight, 10), "--owner-id", sender.OwnerID)
+	if after.BurnedFees != paid.BurnedFees || len(after.Unspent) != 1 || after.Unspent[0] != expectedChange {
+		t.Fatalf("duplicate submission affected later state: %+v", after)
+	}
+	reject("was not committed", append(verifyArgs, "--height", strconv.FormatInt(height+1, 10))...)
+	t.Logf("verified transfer %s at height %d with AppHash %s, result hash %s and a single fee burn of %s atomic units",
+		paid.TransactionHash, paid.Height, paid.AppHash, paid.ResultsHash, paid.BurnedFees)
+}
+
+func readNodeCommand(t *testing.T, binary string, out any, args ...string) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 25*time.Second)
+	defer cancel()
+	raw, err := exec.CommandContext(ctx, binary, args...).CombinedOutput()
+	if err != nil {
+		t.Fatalf("qbtc-node %s: %v\n%s", args[0], err, raw)
+	}
+	if err := json.Unmarshal(raw, out); err != nil {
+		t.Fatalf("decode qbtc-node %s result: %v\n%s", args[0], err, raw)
+	}
+}
