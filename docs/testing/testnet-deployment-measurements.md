@@ -1,6 +1,6 @@
 # Testnet deployment measurements
 
-Record measurements on the same independently operated network used for the [release rehearsal](public-testnet-readiness.md). Include the candidate version and source revision, archive SHA-256, manifest digest, chain ID, node roles, OS, architecture, CPU model, core count, memory, and storage type. Describe the transaction counts, test window, and whether the network was otherwise idle.
+Record measurements on the same independently operated network used for the [release rehearsal](https://github.com/qubitcdev-code/QBTC/blob/main/docs/testing/public-testnet-readiness.md). Include the candidate version and source revision, archive SHA-256, manifest digest, chain ID, node roles, OS, architecture, CPU model, core count, memory, and storage type. Describe the transaction counts, test window, and whether the network was otherwise idle.
 
 ## Commit size and verification
 

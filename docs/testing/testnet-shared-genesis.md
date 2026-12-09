@@ -1,6 +1,8 @@
 # Assemble a shared QBTC testnet genesis
 
-Use the [signed wire v2 candidate](public-testnet-readiness-v2.md) and a checkout containing the assembly script. This procedure prepares public configuration offline. Each validator operator should [generate its own identity](testnet-validator.md#provision-identities) and retain its local private files and signing state.
+Start with a verified [signed wire v2 candidate](https://github.com/qubitcdev-code/QBTC/blob/main/docs/testing/public-testnet-readiness-v2.md). If the archive includes `scripts/assemble-testnet-genesis.py`, run these commands from the archive root. With an older archive, run them from a reviewed source checkout containing the assembler and set `candidate` to the verified archive's extraction directory.
+
+This procedure prepares public configuration offline. Each validator operator should [generate its own identity](testnet-validator.md#provision-identities) and retain its local private files and signing state.
 
 ## Collect the public inputs
 
@@ -8,7 +10,7 @@ Obtain one `validator-public.json` from each of the four operators and confirm t
 
 Agree on the UTC genesis time, in whole seconds, and the test wallet allocations. Save allocations as a JSON array with `owner_id`, `condition_type`, and `amount` fields. Use condition type `1` and atomic-unit amounts as decimal strings. Obtain each owner ID from its independently provisioned wallet. Allocation order is part of genesis and must remain the same.
 
-From the repository root, combine the public inputs. Set `genesis_time` to the agreed timestamp and replace the example endpoint names with the operators' addresses.
+Combine the public inputs. Set `genesis_time` to the agreed timestamp and replace the example endpoint names with the operators' addresses.
 
 ```sh
 jq -n --arg time "$genesis_time" \
@@ -23,7 +25,7 @@ jq -n --arg time "$genesis_time" \
   ]}' > roster.json
 ```
 
-The parameter source is a reviewed wire v2 manifest. When using the candidate defaults, set `candidate` to the verified archive's extraction directory. The script takes the protocol version, initial height, and consensus parameters from the parameter source. The roster supplies the launch time, allocations, and validator identities.
+The parameter source is a reviewed wire v2 manifest. From the verified archive root, set `candidate="$PWD"`. The script takes the protocol version, initial height, and consensus parameters from the parameter source. The roster supplies the launch time, allocations, and validator identities.
 
 ```sh
 python3 scripts/assemble-testnet-genesis.py \

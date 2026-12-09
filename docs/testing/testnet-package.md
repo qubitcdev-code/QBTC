@@ -1,6 +1,6 @@
 # QBTC testnet node package
 
-The testnet package contains a build of `qbtc-node`, `BUILD-INFO.json`, the project license, third-party license and notice files, and the three operator guides for validator setup, observer sync, and test transfers. Wire v2 packages also include the sample v2 genesis manifest and the transfer evidence collector. Packages target Linux amd64 and Apple Silicon macOS. A separate SHA-256 checksum accompanies each archive. The version identifies a testnet candidate. Network activation requires a separate manifest and operator decision.
+The testnet package contains a build of `qbtc-node`, `BUILD-INFO.json`, licenses and notices, and operator guides for validator setup, observer sync, and test transfers. Wire v2 packages also include the sample v2 genesis manifest and the transfer evidence collector. Packages built from revisions that include shared-genesis assembly also include the assembler, the [shared-genesis guide](testnet-shared-genesis.md), and the [deployment measurements guide](testnet-deployment-measurements.md). Packages target Linux amd64 and Apple Silicon macOS. A separate SHA-256 checksum accompanies each archive. Network activation requires a separate manifest and operator decision.
 
 ## Verify and extract a candidate
 
@@ -52,7 +52,7 @@ python3 scripts/package-testnet.py --version "$version" --source "$revision" \
   --target darwin-arm64 --output /tmp/qbtc-package
 ```
 
-The build exports the specified commit into a temporary directory, sets the version and revision in the executable, and writes a deterministic tar archive. The job builds the same revision twice and compares both archives. It then verifies the checksum, extracts the package, and runs that exact executable in a local four-validator network with a separate observer.
+The build exports the specified commit into a temporary directory, sets the version and revision in the executable, and writes a deterministic tar archive. The job builds the same revision twice and compares both archives. It then verifies the checksum, extracts the package, checks shared-genesis assembly with the bundled tools, and runs that exact executable in a local four-validator network with a separate observer.
 
 ## Record evidence before activation
 

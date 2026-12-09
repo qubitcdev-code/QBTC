@@ -24,6 +24,11 @@ LEGACY_PACKAGE_FILES = {
 }
 V2_MANIFEST = "genesis/testdata/devnet-v2.json"
 TRANSFER_COLLECTOR = "scripts/collect-testnet-transfer.py"
+GENESIS_ASSEMBLER = "scripts/assemble-testnet-genesis.py"
+GENESIS_GUIDES = (
+    "docs/testing/testnet-shared-genesis.md",
+    "docs/testing/testnet-deployment-measurements.md",
+)
 LEGACY_VERSION_PREFIX = "v0.1.0-testnet."
 
 
@@ -34,6 +39,9 @@ def operator_files(source):
         paths = {path: path for path in LEGACY_PACKAGE_FILES.values()}
         paths[V2_MANIFEST] = V2_MANIFEST
         paths[TRANSFER_COLLECTOR] = TRANSFER_COLLECTOR
+        # Earlier signed wire v2 source revisions predate shared genesis assembly.
+        if (source / GENESIS_ASSEMBLER).is_file():
+            paths.update((path, path) for path in (GENESIS_ASSEMBLER, *GENESIS_GUIDES))
     return {relative: ((source / original).read_bytes(), 0o644) for relative, original in paths.items()}
 
 
