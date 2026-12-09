@@ -1,6 +1,6 @@
 # QBTC wire v2 candidate readiness
 
-The current signed wire v2 candidate is `v0.2.0-testnet.3`. The candidate implements 18-decimal amounts and starts from a fresh wire v2 genesis. Use a dedicated data directory. The compatibility boundary is specified in [Devnet v2](../protocol/devnet-v2.md).
+The current signed wire v2 candidate is `v0.2.0-testnet.3`. The candidate implements 18-decimal amounts and starts from a fresh wire v2 genesis. Use a dedicated data directory. The compatibility boundary is specified in [Devnet v2](../protocol/devnet-v2.md). See the [v0.2.0-testnet.5 rehearsal](#v020-testnet5-rehearsal) for the packaged shared-genesis tools and the pending release checks.
 
 ## Package identity
 
@@ -59,3 +59,29 @@ height=$(jq -er '.execution_height | select(. > 0)' validator-snapshot.json)
 ```
 
 Compare the replay and snapshot receipts for chain ID, height, block hash, AppHash, results hash, and cumulative burned fees. Use the authenticated snapshot to reconcile unspent outputs and owner balances. Hashes and heights will differ when a new fixture generates its own genesis and validator identities.
+
+## v0.2.0-testnet.5 rehearsal
+
+The v0.2.0-testnet.5 archives include the [shared-genesis assembler and operator guide](testnet-shared-genesis.md). The reviewed source was `e4e30fd4034f3cf9ed61ecd11097b4caa1139498`. The [Ledger workflow](https://github.com/qubitcdev-code/QBTC/actions/runs/48324389957) and [hosted Linux package job](https://github.com/qubitcdev-code/QBTC/actions/runs/48324851002/job/148377039932) passed. In the first three [release attempts](https://github.com/qubitcdev-code/QBTC/actions/runs/48324851002/attempts/3), the macOS task timed out before runner assignment and the two-archive provenance job was skipped.
+
+| Target | SHA-256 of the tested archive | Evidence |
+| --- | --- | --- |
+| Linux amd64 | `f6cf1de47853ebabac2f41a7929a5c4d4234994cd36a5902e9dbc0cd5c7f891d` | The [GitHub Actions archive](https://github.com/qubitcdev-code/QBTC/actions/runs/48324851002/artifacts/16294901975) matched an independent rebuild byte for byte. |
+| macOS arm64 | `1aedfc602310ee054ac9ded8807fbe1a2ae1bf3ac50fbd106abfae764c599efb` | The independent rebuild passed the package handoff and transfer checks on Apple Silicon. |
+
+Local macOS and Linux validators generated matching shared genesis and peer plans. A fresh observer synced from genesis and independently verified the transfer, finality, and AppHash after quorum recovered. The hosted package and paired provenance gates remain pending for this version.
+
+In a private Docker regression using the Linux archive above, all 1,018 scheduled transfers finalized with zero missed slots. The four validators restarted one at a time. During each outage the remaining three validators signed a successor that confirmed pending transfers. After recovery, all four validators independently verified the same state at execution height 1362.
+
+| Observation | Result |
+| --- | --- |
+| Confirmation latency p50 / p95 / p99 | 2.4717 / 3.2896 / 6.6439 seconds |
+| Restart to catch-up | 2.257–3.082 seconds |
+| Per-validator CPU p95 | 4.24–4.82% of one core |
+| Maximum sampled validator RSS | 159.91 MiB |
+| Docker JSON log growth across four validators | 11,349,671 bytes |
+| AppHash | `c1592cf10c60d61012fc12b24dee2dcb7e54cc5f91b074cec31e5f9605d9647b` |
+| Results hash | `e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855` |
+| Total unspent balance plus cumulative burned fees | 98.618249999999999998 + 1.381750000000000002 = 100 QBTC |
+
+To reproduce the private workload, follow the [Docker regression procedure](devnet-v2-docker.md#run-the-regression) from the reviewed source above. Use the v0.2.0-testnet.5 Linux archive with its checksum sidecar. In a disposable copy of the harness, set the bootstrap's archive version, source revision, and pinned digest to the values in this section. The harness generates fresh keys and a fresh genesis, so heights, hashes, and timings change between runs. Independent operator rehearsal and public activation remain tracked in [Issue #24](https://github.com/qubitcdev-code/QBTC/issues/24).
