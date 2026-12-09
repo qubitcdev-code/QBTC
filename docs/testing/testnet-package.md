@@ -36,18 +36,19 @@ Compare the executable version and revision to that record after extraction. Pac
 
 Workflow artifacts expire. If the artifact has expired, request the archived candidate from the maintainers and verify its checksum and attestation against the same readiness record.
 
-Use the [validator guide](testnet-validator.md) or [observer guide](testnet-observer.md) to configure the unpacked binary. Continue with the [test transfer guide](testnet-transfer.md) to send test funds and verify the finality evidence. Use a dedicated data directory and a separately verified network manifest.
+Use the validator, observer, and transfer guides from the verified archive. Their commands and amount units match the bundled node. Use a dedicated data directory and a separately verified network manifest.
 
-In a wire v2 archive the guides are under `docs/testing/`. Run the operator commands from the archive root. To inspect the example engine genesis, run `./qbtc-node genesis --manifest genesis/testdata/devnet-v2.json`. Use the example only to check the manifest format. Use the manifest agreed by the operators when joining a shared network.
+In a wire v2 archive the [validator guide](testnet-validator.md), [observer guide](testnet-observer.md), and [transfer guide](testnet-transfer.md) are under `docs/testing/`. Run the operator commands from the archive root. To inspect the example engine genesis, run `./qbtc-node genesis --manifest genesis/testdata/devnet-v2.json`. Use the example only to check the manifest format. Use the manifest agreed by the operators when joining a shared network.
 
 ## Rebuild the archive
 
-Use Git and Python 3 with the Go toolchain configured in the package script. The script selects Go 1.27.4 and uses the committed module checksums. Run from the repository root.
+Use Git and Python 3 with the Go toolchain configured in the package script. The script selects Go 1.27.4 and uses the committed module checksums. Use the exact version and revision in the candidate record. The `v0.1.0-testnet.*` series is reserved for wire v1 source revisions. Run from the repository root.
 
 ```sh
+version=RECORDED_CANDIDATE_VERSION
 revision=FULL_REVIEWED_SOURCE_COMMIT
 git switch --detach "$revision"
-python3 scripts/package-testnet.py --version v0.1.0-testnet.1 --source "$revision" \
+python3 scripts/package-testnet.py --version "$version" --source "$revision" \
   --target darwin-arm64 --output /tmp/qbtc-package
 ```
 

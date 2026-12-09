@@ -7,7 +7,6 @@ on:
       version:
         description: Testnet candidate version
         required: true
-        default: v0.1.0-testnet.1
         type: string
 
 permissions:
@@ -27,7 +26,7 @@ jobs:
           - target: darwin-arm64
             runner: macos-15
     env:
-      PACKAGE_VERSION: ${{ inputs.version || 'v0.1.0-testnet.1' }}
+      PACKAGE_VERSION: ${{ github.event_name == 'pull_request' && format('v0.2.0-testnet.{0}', github.run_id) || inputs.version }}
       PACKAGE_TARGET: ${{ matrix.target }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0

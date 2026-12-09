@@ -24,6 +24,7 @@ LEGACY_PACKAGE_FILES = {
 }
 V2_MANIFEST = "genesis/testdata/devnet-v2.json"
 TRANSFER_COLLECTOR = "scripts/collect-testnet-transfer.py"
+LEGACY_VERSION_PREFIX = "v0.1.0-testnet."
 
 
 def operator_files(source):
@@ -104,7 +105,7 @@ def write_archive(destination, name, files):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--version", required=True, help="package version, for example v0.1.0-testnet.1")
+    parser.add_argument("--version", required=True, help="package version, for example v0.2.0-testnet.1")
     parser.add_argument("--source", default="HEAD", help="source Git revision")
     parser.add_argument("--target", required=True, choices=TARGETS)
     parser.add_argument("--output", required=True, type=Path)
@@ -121,13 +122,15 @@ def main():
 
     name = f"qbtc-node-{options.version}-{options.target}"
     destination = options.output.resolve()
-    destination.mkdir(parents=True, exist_ok=True)
     archive = destination / f"{name}.tar"
     checksum = destination / f"{archive.name}.sha256"
     with tempfile.TemporaryDirectory(prefix="qbtc-package-") as scratch:
         temporary = Path(scratch)
         source = temporary / "source"
         export_source(root, revision, source)
+        if (source / V2_MANIFEST).is_file() and options.version.startswith(LEGACY_VERSION_PREFIX):
+            parser.error("the v0.1.0-testnet version series is reserved for wire v1")
+        destination.mkdir(parents=True, exist_ok=True)
         binary = temporary / "qbtc-node"
         files = build_node(source, options.target, options.version, revision, binary)
         files.update(operator_files(source))
