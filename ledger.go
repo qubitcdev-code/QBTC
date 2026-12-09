@@ -37,8 +37,8 @@ type Block struct {
 type State struct {
 	Initialized      bool
 	NetworkID        Hash
-	GenesisSupply    uint64
-	BurnedFees       uint64
+	GenesisSupply    Amount
+	BurnedFees       Amount
 	Height           uint64
 	AppHash          Hash
 	LastBlockHash    Hash
@@ -220,7 +220,7 @@ func newExecution(store *bolt.Bucket, state State) *execution {
 
 func (e *execution) output(outpoint Outpoint) (Output, bool, error) {
 	if output, changed := e.changes[outpoint]; changed {
-		return output, output.Amount != 0, nil
+		return output, !output.Amount.IsZero(), nil
 	}
 	return lookupOutput(e.store, outpoint)
 }
@@ -237,7 +237,7 @@ func (e *execution) execute(height uint64, transactions [][]byte, outputs map[Ou
 	e.state.Height = height
 	e.state.TransactionCount = uint32(len(transactions))
 	for outpoint, output := range e.changes {
-		if output.Amount == 0 {
+		if output.Amount.IsZero() {
 			delete(outputs, outpoint)
 		} else {
 			outputs[outpoint] = output
@@ -261,12 +261,12 @@ func (e *execution) apply(raw []byte) error {
 	if tx.NetworkID != e.state.NetworkID {
 		return ErrNetwork
 	}
-	id := taggedHash("QBTC/TXID/v1\x00", body)
+	id := taggedHash(txIDTag, body)
 	if _, duplicate := e.seen[id]; duplicate {
 		return ErrOutpoint
 	}
 
-	var outputSum uint64
+	var outputSum Amount
 	for index, output := range tx.Outputs {
 		_, exists, err := e.output(Outpoint{TxID: id, Index: uint32(index)})
 		if err != nil {
@@ -283,7 +283,7 @@ func (e *execution) apply(raw []byte) error {
 
 	previous := make([]Output, len(tx.Inputs))
 	inputs := make(map[Outpoint]struct{}, len(tx.Inputs))
-	var inputSum uint64
+	var inputSum Amount
 	for index, input := range tx.Inputs {
 		output, exists, err := e.output(input)
 		if err != nil {
@@ -300,11 +300,12 @@ func (e *execution) apply(raw []byte) error {
 			return err
 		}
 	}
-	if outputSum > inputSum {
-		return ErrAmount
+	fee, err := inputSum.Sub(outputSum)
+	if err != nil {
+		return err
 	}
-	burned, err := addAmount(e.state.BurnedFees, inputSum-outputSum)
-	if err != nil || burned > e.state.GenesisSupply {
+	burned, err := e.state.BurnedFees.Add(fee)
+	if err != nil || burned.Cmp(e.state.GenesisSupply) > 0 {
 		return ErrAmount
 	}
 	for index, output := range previous {
@@ -330,26 +331,19 @@ func (e *execution) apply(raw []byte) error {
 	return nil
 }
 
-func addOutputAmount(total uint64, output Output) (uint64, error) {
-	if output.ConditionType != ConditionMLDSA65 || output.Amount == 0 {
-		return 0, ErrAmount
+func addOutputAmount(total Amount, output Output) (Amount, error) {
+	if output.ConditionType != ConditionMLDSA65 || output.Amount.IsZero() {
+		return Amount{}, ErrAmount
 	}
-	return addAmount(total, output.Amount)
-}
-
-func addAmount(total, amount uint64) (uint64, error) {
-	if total > MaxMoney || amount > MaxMoney-total {
-		return 0, ErrAmount
-	}
-	return total + amount, nil
+	return total.Add(output.Amount)
 }
 
 func stateHash(state State, outputs map[Outpoint]Output) Hash {
 	digest := sha256.New()
-	digest.Write([]byte("QBTC/STATE/v1\x00"))
+	digest.Write([]byte("QBTC/STATE/v2\x00"))
 	digest.Write(state.NetworkID[:])
 	header := binary.LittleEndian.AppendUint64(nil, state.Height)
-	header = binary.LittleEndian.AppendUint64(header, state.BurnedFees)
+	header = state.BurnedFees.appendLE(header)
 	header = binary.LittleEndian.AppendUint64(header, uint64(len(outputs)))
 	digest.Write(header)
 
@@ -395,7 +389,7 @@ func checkBlockSize(transactions [][]byte) error {
 // hashBlockTransactions binds the exact ordered bytes of a size-checked batch to a replay.
 func hashBlockTransactions(transactions [][]byte) Hash {
 	digest := sha256.New()
-	digest.Write([]byte("QBTC/STORE/BLOCK-DATA/v1\x00"))
+	digest.Write([]byte("QBTC/STORE/BLOCK-DATA/v2\x00"))
 	var length [4]byte
 	for _, raw := range transactions {
 		binary.LittleEndian.PutUint32(length[:], uint32(len(raw)))
@@ -406,10 +400,10 @@ func hashBlockTransactions(transactions [][]byte) Hash {
 }
 
 // SnapshotCommitment validates the monetary invariant and hashes a complete
-// execution snapshot with the wire version 1 state commitment.
+// execution snapshot with the wire version 2 state commitment.
 func SnapshotCommitment(snapshot Snapshot) (Hash, error) {
 	total := snapshot.BurnedFees
-	if snapshot.GenesisSupply == 0 || snapshot.GenesisSupply > MaxMoney || snapshot.BurnedFees > snapshot.GenesisSupply {
+	if snapshot.GenesisSupply.IsZero() || snapshot.GenesisSupply.Cmp(MaxAmount()) > 0 || snapshot.BurnedFees.Cmp(snapshot.GenesisSupply) > 0 {
 		return Hash{}, ErrAmount
 	}
 	for _, output := range snapshot.UTXOs {

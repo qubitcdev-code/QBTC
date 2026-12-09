@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
-	"strconv"
 
 	ctypes "github.com/cometbft/cometbft/rpc/core/types"
 	"github.com/cometbft/cometbft/types"
@@ -109,11 +108,11 @@ func (v *Verifier) decodeSnapshot(input abciapp.StateSnapshot) (utxo.Snapshot, e
 	if err != nil || network != v.networkID {
 		return utxo.Snapshot{}, fmt.Errorf("snapshot network does not match the trusted manifest")
 	}
-	supply, err := snapshotAmount(input.GenesisSupply)
+	supply, err := utxo.ParseAmount(input.GenesisSupply)
 	if err != nil || supply != v.supply {
 		return utxo.Snapshot{}, fmt.Errorf("snapshot genesis supply does not match the trusted manifest")
 	}
-	burned, err := snapshotAmount(input.BurnedFees)
+	burned, err := utxo.ParseAmount(input.BurnedFees)
 	if err != nil {
 		return utxo.Snapshot{}, fmt.Errorf("invalid snapshot burned fees: %w", err)
 	}
@@ -125,8 +124,8 @@ func (v *Verifier) decodeSnapshot(input abciapp.StateSnapshot) (utxo.Snapshot, e
 	for i, entry := range input.UTXOs {
 		id, txErr := snapshotHash(entry.TxID)
 		owner, ownerErr := snapshotHash(entry.OwnerID)
-		amount, amountErr := snapshotAmount(entry.Amount)
-		if txErr != nil || ownerErr != nil || amountErr != nil || amount == 0 || entry.ConditionType != utxo.ConditionMLDSA65 {
+		amount, amountErr := utxo.ParseAmount(entry.Amount)
+		if txErr != nil || ownerErr != nil || amountErr != nil || amount.IsZero() || entry.ConditionType != utxo.ConditionMLDSA65 {
 			return utxo.Snapshot{}, fmt.Errorf("malformed snapshot output %d", i)
 		}
 		outpoint := utxo.Outpoint{TxID: id, Index: entry.Index}
@@ -153,12 +152,4 @@ func snapshotHash(value string) (utxo.Hash, error) {
 		return utxo.Hash{}, fmt.Errorf("expected 64 lowercase hexadecimal digits")
 	}
 	return utxo.Hash(raw), nil
-}
-
-func snapshotAmount(value string) (uint64, error) {
-	amount, err := strconv.ParseUint(value, 10, 63)
-	if err != nil || value != strconv.FormatUint(amount, 10) {
-		return 0, fmt.Errorf("expected a canonical decimal amount")
-	}
-	return amount, nil
 }

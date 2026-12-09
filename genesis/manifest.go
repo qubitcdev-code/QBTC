@@ -9,7 +9,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"slices"
-	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -34,6 +33,7 @@ const (
 type Manifest struct {
 	canonical  []byte
 	genesis    utxo.Genesis
+	supply     utxo.Amount
 	genesisAt  time.Time
 	params     types.ConsensusParams
 	validators [validatorCount]cometml.PubKey
@@ -80,7 +80,7 @@ func Parse(raw []byte) (*Manifest, error) {
 	if err != nil {
 		return nil, err
 	}
-	allocations, err := parseAllocations(input.Allocations)
+	allocations, supply, err := parseAllocations(input.Allocations)
 	if err != nil {
 		return nil, err
 	}
@@ -94,13 +94,14 @@ func Parse(raw []byte) (*Manifest, error) {
 		return nil, fmt.Errorf("canonicalize genesis manifest: %w", err)
 	}
 	hash := sha256.New()
-	hash.Write([]byte("QBTC/NETWORK/v1\x00"))
+	hash.Write([]byte("QBTC/NETWORK/v2\x00"))
 	hash.Write(canonical)
 
 	return &Manifest{
 		canonical:  canonical,
 		genesis:    utxo.Genesis{NetworkID: utxo.Hash(hash.Sum(nil)), Allocations: allocations},
 		genesisAt:  genesisAt,
+		supply:     supply,
 		params:     params,
 		validators: validators,
 	}, nil
@@ -126,6 +127,9 @@ func (m *Manifest) ChainID() string {
 func (m *Manifest) LedgerGenesis() utxo.Genesis {
 	return utxo.Genesis{NetworkID: m.NetworkID(), Allocations: slices.Clone(m.genesis.Allocations)}
 }
+
+// Supply returns the validated total supply in atomic units.
+func (m *Manifest) Supply() utxo.Amount { return m.supply }
 
 func decodeObject(raw []byte, target any, fields ...string) error {
 	var object map[string]json.RawMessage
@@ -181,32 +185,35 @@ func parseValidators(entries []json.RawMessage) ([validatorCount]cometml.PubKey,
 	return validators, nil
 }
 
-func parseAllocations(entries []json.RawMessage) ([]utxo.Output, error) {
+func parseAllocations(entries []json.RawMessage) ([]utxo.Output, utxo.Amount, error) {
 	if len(entries) == 0 || len(entries) > maxAllocations {
-		return nil, fmt.Errorf("expected 1 through %d genesis allocations", maxAllocations)
+		return nil, utxo.Amount{}, fmt.Errorf("expected 1 through %d genesis allocations", maxAllocations)
 	}
 	outputs := make([]utxo.Output, 0, len(entries))
-	var supply uint64
+	var supply utxo.Amount
 	for i, entry := range entries {
 		var input allocationJSON
 		if err := decodeObject(entry, &input, "amount", "condition_type", "owner_id"); err != nil {
-			return nil, fmt.Errorf("allocations[%d]: %w", i, err)
+			return nil, utxo.Amount{}, fmt.Errorf("allocations[%d]: %w", i, err)
 		}
-		amount, err := strconv.ParseUint(input.Amount, 10, 63)
-		if err != nil || amount == 0 || strconv.FormatUint(amount, 10) != input.Amount || amount > utxo.MaxMoney-supply {
-			return nil, fmt.Errorf("allocations[%d].amount is malformed or exceeds the monetary bound", i)
+		amount, err := utxo.ParseAmount(input.Amount)
+		if err != nil || amount.IsZero() {
+			return nil, utxo.Amount{}, fmt.Errorf("allocations[%d].amount is malformed or exceeds the monetary bound", i)
 		}
 		if input.ConditionType != utxo.ConditionMLDSA65 {
-			return nil, fmt.Errorf("allocations[%d].condition_type must be %d", i, utxo.ConditionMLDSA65)
+			return nil, utxo.Amount{}, fmt.Errorf("allocations[%d].condition_type must be %d", i, utxo.ConditionMLDSA65)
 		}
 		owner, err := decodeHex(input.OwnerID, sha256.Size)
 		if err != nil {
-			return nil, fmt.Errorf("allocations[%d].owner_id: %w", i, err)
+			return nil, utxo.Amount{}, fmt.Errorf("allocations[%d].owner_id: %w", i, err)
 		}
-		supply += amount
+		supply, err = supply.Add(amount)
+		if err != nil {
+			return nil, utxo.Amount{}, fmt.Errorf("allocations[%d] exceeds the total monetary bound", i)
+		}
 		outputs = append(outputs, utxo.Output{Amount: amount, ConditionType: input.ConditionType, OwnerID: utxo.Hash(owner)})
 	}
-	return outputs, nil
+	return outputs, supply, nil
 }
 
 func decodeHex(text string, size int) ([]byte, error) {

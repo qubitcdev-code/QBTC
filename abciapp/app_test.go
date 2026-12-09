@@ -20,7 +20,7 @@ import (
 
 func testGenesis(t *testing.T) ([]byte, *abci.RequestInitChain) {
 	t.Helper()
-	raw, err := os.ReadFile("../genesis/testdata/devnet-v0.1.json")
+	raw, err := os.ReadFile("../genesis/testdata/devnet-v2.json")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -55,12 +55,16 @@ func signTransfer(t *testing.T, app *Application) []byte {
 	pub := [mldsa65.PublicKeySize]byte(public.Bytes())
 	configuration := app.manifest.LedgerGenesis()
 	previous := configuration.Allocations[0]
+	change, err := previous.Amount.Sub(utxo.AmountFromUint64(utxo.AtomicUnitsPerQBTC))
+	if err != nil {
+		t.Fatal(err)
+	}
 	tx := utxo.Transaction{
 		Body: utxo.Body{
 			NetworkID: configuration.NetworkID,
 			Inputs:    []utxo.Outpoint{{TxID: utxo.GenesisTxID(configuration.NetworkID)}},
 			Outputs: []utxo.Output{
-				{Amount: previous.Amount - utxo.AtomicUnitsPerQBTC, OwnerID: previous.OwnerID, ConditionType: utxo.ConditionMLDSA65},
+				{Amount: change, OwnerID: previous.OwnerID, ConditionType: utxo.ConditionMLDSA65},
 			},
 		},
 		Witnesses: []utxo.Witness{{PublicKey: pub}},
@@ -167,7 +171,7 @@ func TestABCICommitBoundaryAndReplay(t *testing.T) {
 		t.Fatalf("durable state query: %+v, %v", query, err)
 	}
 	var state StateSnapshot
-	if err := json.Unmarshal(query.Value, &state); err != nil || state.BurnedFees != "100000000" || len(state.UTXOs) != 1 {
+	if err := json.Unmarshal(query.Value, &state); err != nil || state.BurnedFees != "1000000000000000000" || len(state.UTXOs) != 1 {
 		t.Fatalf("unexpected ledger after exact replay: %+v, %v", state, err)
 	}
 

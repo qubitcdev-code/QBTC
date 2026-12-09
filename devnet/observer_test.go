@@ -32,8 +32,8 @@ func TestObserverStartSyncAndRestart(t *testing.T) {
 	}
 	healthy := validators[0]
 	waitHeight(t, healthy, 5)
-	coin := uint64(utxo.AtomicUnitsPerQBTC)
-	raw, _, _, change := signedDevnetTransfer(t, manifest, 10*coin)
+
+	raw, _, _, change := signedDevnetTransfer(t, manifest, testQBTC(t, 10))
 	height, txID, first := confirmTransfer(t, healthy, manifest, verifier, raw)
 	observer := newObserver(t, manifest, healthy)
 	manifestFile := filepath.Join(observer.home, "config", "manifest.json")
@@ -58,7 +58,7 @@ func TestObserverStartSyncAndRestart(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	firstStatus := checkObserver(t, observer, manifest, first, coin)
+	firstStatus := checkObserver(t, observer, manifest, first, testQBTC(t, 1))
 	verifyObserverCommand(t, binary, observer, manifestFile, raw, first, firstResultHash)
 	key, err := p2p.LoadNodeKey(config.NodeKeyFile())
 	if err != nil || key.ID() != firstStatus {
@@ -83,7 +83,7 @@ func TestObserverStartSyncAndRestart(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if restartedID := checkObserver(t, observer, manifest, second, 2*coin); restartedID != firstStatus {
+	if restartedID := checkObserver(t, observer, manifest, second, testQBTC(t, 2)); restartedID != firstStatus {
 		t.Fatalf("observer identity changed after restart: %s to %s", firstStatus, restartedID)
 	}
 	verifyObserverCommand(t, binary, observer, manifestFile, secondRaw, second, secondResultHash)
@@ -134,7 +134,7 @@ func newObserver(t *testing.T, manifest *genesis.Manifest, peer *localNode) *loc
 	return n
 }
 
-func checkObserver(t *testing.T, observer *localNode, manifest *genesis.Manifest, expected utxo.Snapshot, fee uint64) p2p.ID {
+func checkObserver(t *testing.T, observer *localNode, manifest *genesis.Manifest, expected utxo.Snapshot, fee utxo.Amount) p2p.ID {
 	t.Helper()
 	statusContext, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	status, err := observer.client.Status(statusContext)
@@ -203,7 +203,7 @@ func signDevnetChangeSpend(t *testing.T, manifest *genesis.Manifest, input utxo.
 	t.Helper()
 	alice, secret := circl.NewKeyFromSeed(&[circl.SeedSize]byte{1})
 	output := previous
-	output.Amount -= utxo.AtomicUnitsPerQBTC
+	output.Amount = testChange(t, previous.Amount, utxo.Amount{}, testQBTC(t, 1))
 	body := utxo.Body{
 		NetworkID: manifest.NetworkID(), Inputs: []utxo.Outpoint{input}, Outputs: []utxo.Output{output},
 	}

@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
+	"math/big"
 	"os"
 	"path/filepath"
 	"slices"
@@ -29,7 +30,7 @@ func fixture(t *testing.T, file string) []byte {
 
 func parseFixture(t *testing.T) *Manifest {
 	t.Helper()
-	m, err := Parse(fixture(t, "devnet-v0.1.json"))
+	m, err := Parse(fixture(t, "devnet-v2.json"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -41,7 +42,7 @@ func TestDevnetGenesisVector(t *testing.T) {
 	if !m.genesisAt.Before(time.Now()) {
 		t.Fatal("devnet fixture must start without waiting for its genesis time")
 	}
-	if !bytes.Equal(m.CanonicalJSON(), fixture(t, "devnet-v0.1.jcs.json")) {
+	if !bytes.Equal(m.CanonicalJSON(), fixture(t, "devnet-v2.jcs.json")) {
 		t.Fatal("canonical manifest differs from the independently encoded fixture")
 	}
 	var vector struct {
@@ -52,7 +53,7 @@ func TestDevnetGenesisVector(t *testing.T) {
 		InitialRecords     []string `json:"initial_records"`
 		InitialAppHash     string   `json:"initial_app_hash"`
 	}
-	if err := json.Unmarshal(fixture(t, "devnet-v0.1-vector.json"), &vector); err != nil {
+	if err := json.Unmarshal(fixture(t, "devnet-v2-vector.json"), &vector); err != nil {
 		t.Fatal(err)
 	}
 	requireHex := func(label string, raw []byte, expected string) {
@@ -102,9 +103,12 @@ func TestDevnetGenesisVector(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	const amount = 100 * utxo.AtomicUnitsPerQBTC
+	amount, err := utxo.ParseQBTC("100")
+	if err != nil {
+		t.Fatal(err)
+	}
 	if state.Height != 0 || !state.Initialized || state.NetworkID != id || state.AppHash != hash ||
-		state.BurnedFees != 0 || state.GenesisSupply != amount ||
+		!state.BurnedFees.IsZero() || state.GenesisSupply != amount ||
 		len(state.UTXOs) != 1 || len(vector.InitialRecords) != 1 {
 		t.Fatalf("unexpected initial state: %+v", state.State)
 	}
@@ -118,14 +122,18 @@ func TestDevnetGenesisVector(t *testing.T) {
 		t.Fatalf("unexpected genesis allocation: %+v, found %t", got, exists)
 	}
 	record := binary.LittleEndian.AppendUint32(slices.Clone(outpoint.TxID[:]), outpoint.Index)
-	record = binary.LittleEndian.AppendUint64(record, got.Amount)
+	encodedAmount, _ := new(big.Int).SetString(got.Amount.String(), 10)
+	var amountBytes [16]byte
+	encodedAmount.FillBytes(amountBytes[:])
+	slices.Reverse(amountBytes[:])
+	record = append(record, amountBytes[:]...)
 	record = append(record, got.ConditionType)
 	record = append(record, got.OwnerID[:]...)
 	requireHex("initial UTXO record", record, vector.InitialRecords[0])
 }
 
 func TestManifestNetworkIdentity(t *testing.T) {
-	raw := fixture(t, "devnet-v0.1.json")
+	raw := fixture(t, "devnet-v2.json")
 	original := parseFixture(t)
 	var decoded map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &decoded); err != nil {
@@ -146,7 +154,7 @@ func TestManifestNetworkIdentity(t *testing.T) {
 
 	for _, tc := range []struct{ name, old, replacement string }{
 		{"time", "2025-01-01T00:00:00Z", "2025-01-01T00:00:01Z"},
-		{"allocation", "\"10000000000\"", "\"10000000001\""},
+		{"allocation", "\"100000000000000000000\"", "\"100000000000000000001\""},
 		{"consensus", "\"100000\"", "\"100001\""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -184,7 +192,7 @@ func TestManifestNetworkIdentity(t *testing.T) {
 			if candidate == reversed {
 				firstAmount = 3
 			}
-			if len(g.Allocations) != 2 || g.Allocations[0].Amount != firstAmount || g.Allocations[1].Amount != 10-firstAmount {
+			if len(g.Allocations) != 2 || g.Allocations[0].Amount != utxo.AmountFromUint64(firstAmount) || g.Allocations[1].Amount != utxo.AmountFromUint64(10-firstAmount) {
 				t.Fatalf("allocation order changed: %+v", g.Allocations)
 			}
 		}
@@ -212,12 +220,12 @@ func replaceFixture(t *testing.T, input []byte, old, replacement string) []byte 
 }
 
 func TestRejectInvalidManifest(t *testing.T) {
-	raw := fixture(t, "devnet-v0.1.json")
+	raw := fixture(t, "devnet-v2.json")
 	m := parseFixture(t)
 	keyA := hex.EncodeToString(m.validators[0].Bytes())
 	keyB := hex.EncodeToString(m.validators[1].Bytes())
 	for _, tc := range []struct{ name, old, replacement string }{
-		{"fractional version", "\"protocol_version\": 1", "\"protocol_version\": 1.0"},
+		{"fractional version", "\"protocol_version\": 2", "\"protocol_version\": 2.0"},
 		{"duplicate root property", "\"initial_height\": 1", "\"initial_height\": 1, \"initial_height\": 1"},
 		{"network ID in manifest", "\"initial_height\": 1", "\"initial_height\": 1, \"network_id\": \"unused\""},
 		{"wrong field case", "\"initial_height\"", "\"Initial_height\""},
@@ -234,16 +242,16 @@ func TestRejectInvalidManifest(t *testing.T) {
 		{"unsorted validator key", keyA, strings.Repeat("ff", len(keyA)/2)},
 		{"wrong power", "\"power\": 1", "\"power\": 2"},
 		{"unknown validator field", "\"power\": 1", "\"power\": 1, \"address\": \"\""},
-		{"zero amount", "\"10000000000\"", "\"0\""},
-		{"amount overflow", "\"10000000000\"", "\"9223372036854775808\""},
-		{"amount with leading zero", "\"10000000000\"", "\"010000000000\""},
-		{"amount as JSON number", "\"10000000000\"", "10000000000"},
+		{"zero amount", "\"100000000000000000000\"", "\"0\""},
+		{"amount overflow", "\"100000000000000000000\"", "\"92233720368547758070000000001\""},
+		{"amount with leading zero", "\"100000000000000000000\"", "\"0100000000000000000000\""},
+		{"amount as JSON number", "\"100000000000000000000\"", "100000000000000000000"},
 		{"escaped equivalent property", "\"condition_type\": 1", "\"condition_type\": 1, \"condition_typ\\u0065\": 1"},
 		{"unknown condition", "\"condition_type\": 1", "\"condition_type\": 2"},
 		{"wrong block limit", "\"2097152\"", "\"2097151\""},
 		{"unsafe evidence limit", "\"262144\"", "\"2097152\""},
 		{"unknown engine field", "\"max_gas\": \"-1\"", "\"max_gas\": \"-1\", \"future\": true"},
-		{"numeric app version", "\"app\": \"1\"", "\"app\": 1"},
+		{"numeric app version", "\"app\": \"2\"", "\"app\": 2"},
 		{"null engine authority", "\"authority\": \"\"", "\"authority\": null"},
 		{"vote extensions enabled", "\"vote_extensions_enable_height\": \"0\"", "\"vote_extensions_enable_height\": \"1\""},
 		{"wrong key algorithm", "\"ml_dsa_65\"", "\"ed25519\""},
@@ -265,7 +273,7 @@ func TestRejectInvalidManifest(t *testing.T) {
 		if err := json.Unmarshal(fields.Allocations[0], &allocation); err != nil {
 			t.Fatal(err)
 		}
-		allocation.Amount = "9223372036854775807"
+		allocation.Amount = utxo.MaxAmount().String()
 		first, err := json.Marshal(allocation)
 		if err != nil {
 			t.Fatal(err)
@@ -321,7 +329,7 @@ func TestParseCometGenesis(t *testing.T) {
 		}
 	})
 	t.Run("changed embedded manifest", func(t *testing.T) {
-		bad := replaceFixture(t, raw, "\"10000000000\"", "\"10000000001\"")
+		bad := replaceFixture(t, raw, "\"100000000000000000000\"", "\"100000000000000000001\"")
 		if _, _, err := ParseCometGenesis(bad); err == nil {
 			t.Fatal("engine genesis with a changed manifest was accepted")
 		}
@@ -332,12 +340,12 @@ func TestManifestCopies(t *testing.T) {
 	m := parseFixture(t)
 	before := marshalEngine(t, m.CometGenesis())
 	m.CanonicalJSON()[0] = 'x'
-	m.LedgerGenesis().Allocations[0].Amount = 1
+	m.LedgerGenesis().Allocations[0].Amount = utxo.AmountFromUint64(1)
 	doc := m.CometGenesis()
 	doc.AppState[0] = 'x'
 	doc.ConsensusParams.Validator.PubKeyTypes[0] = "ed25519"
 	doc.Validators[0].Address[0] ^= 1
-	if !bytes.Equal(before, marshalEngine(t, m.CometGenesis())) || m.LedgerGenesis().Allocations[0].Amount != 100*utxo.AtomicUnitsPerQBTC {
+	if !bytes.Equal(before, marshalEngine(t, m.CometGenesis())) || m.LedgerGenesis().Allocations[0].Amount.String() != "100000000000000000000" {
 		t.Fatal("exported values mutated the validated genesis configuration")
 	}
 }
@@ -349,4 +357,10 @@ func marshalEngine(t *testing.T, doc *types.GenesisDoc) []byte {
 		t.Fatal(err)
 	}
 	return raw
+}
+
+func TestRejectWireV1Manifest(t *testing.T) {
+	if _, err := Parse(fixture(t, "devnet-v0.1.json")); err == nil || !strings.Contains(err.Error(), "requires protocol version 2") {
+		t.Fatalf("unexpected response to v1 manifest: %v", err)
+	}
 }

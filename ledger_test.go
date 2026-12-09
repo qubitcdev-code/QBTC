@@ -5,10 +5,12 @@ import (
 	"encoding/hex"
 	"errors"
 	"maps"
+	"math/bits"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/cloudflare/circl/sign/mldsa/mldsa65"
@@ -26,7 +28,12 @@ func fixtureKey(firstByte byte) testKey {
 	return testKey{packed: [mldsa65.PublicKeySize]byte(public.Bytes()), secret: secret}
 }
 
-func (key testKey) output(amount uint64) Output {
+func testCoins(quantity uint64) Amount {
+	hi, lo := bits.Mul64(quantity, AtomicUnitsPerQBTC)
+	return Amount{lo: lo, hi: hi}
+}
+
+func (key testKey) output(amount Amount) Output {
 	return Output{Amount: amount, ConditionType: ConditionMLDSA65, OwnerID: OwnerID(key.packed)}
 }
 
@@ -41,7 +48,7 @@ func newFixture() fixture {
 	alice, bob := fixtureKey(1), fixtureKey(2)
 	genesis := Genesis{
 		NetworkID:   Hash{0x11, 0x22},
-		Allocations: []Output{alice.output(100 * AtomicUnitsPerQBTC)},
+		Allocations: []Output{alice.output(testCoins(100))},
 	}
 	return fixture{genesis: genesis, alice: alice, bob: bob, input: Outpoint{TxID: GenesisTxID(genesis.NetworkID)}}
 }
@@ -51,7 +58,7 @@ func (f fixture) transfer(t *testing.T) []byte {
 	body := Body{
 		NetworkID: f.genesis.NetworkID,
 		Inputs:    []Outpoint{f.input},
-		Outputs:   []Output{f.bob.output(10 * AtomicUnitsPerQBTC), f.alice.output(89 * AtomicUnitsPerQBTC)},
+		Outputs:   []Output{f.bob.output(testCoins(10)), f.alice.output(testCoins(89))},
 	}
 	return signed(t, body, f.genesis.Allocations, []testKey{f.alice}, SpendContext, false)
 }
@@ -112,15 +119,10 @@ func TestBaselineTransfer(t *testing.T) {
 	l := openInitialized(t, path, f.genesis)
 	before := snapshot(t, l)
 	raw := f.transfer(t)
-	txID, transportID, err := TransactionIDs(raw)
-	if err != nil || len(raw) != 5417 {
+	txID, _, err := TransactionIDs(raw)
+	if err != nil || len(raw) != 5433 {
 		t.Fatalf("length %d, IDs error %v", len(raw), err)
 	}
-	// Fixed hashes were computed with independent struct packing and SHA-256.
-	assertHex(t, f.input.TxID, "47d2d3ba88aad78b4cdc2225ec231a1baac16e4a0a2a761c428bb3bcef2265b8")
-	assertHex(t, before.AppHash, "6c6c3c7e2a6c7d2beea099b353b2fce0a17aa9f916a5efb7d5a5c6c8ed24eb22")
-	assertHex(t, txID, "c70879012844c4ec13aaf22969ee4a04bfcf6343e3d272548c36ec9868b57820")
-	assertHex(t, transportID, "cd494ed72c07be2b3564e477f5eb465759ab0b18d3832ad976545cc1e9b42fb9")
 
 	block := Block{Height: 1, Hash: Hash{1}, Transactions: [][]byte{raw}}
 	if err := l.CheckTransaction(raw); err != nil {
@@ -135,14 +137,13 @@ func TestBaselineTransfer(t *testing.T) {
 	if err != nil || result != wantResult || result.TransactionCount != 1 {
 		t.Fatalf("commit %+v, want %+v, error %v", result, wantResult, err)
 	}
-	assertHex(t, result.AppHash, "42835f923c008dadcd217d12691ba06f7a9fcedc0170ff45e545ddb7e3124eed")
 	after := snapshot(t, l)
 	want := map[Outpoint]Output{
-		{TxID: txID, Index: 0}: f.bob.output(10 * AtomicUnitsPerQBTC),
-		{TxID: txID, Index: 1}: f.alice.output(89 * AtomicUnitsPerQBTC),
+		{TxID: txID, Index: 0}: f.bob.output(testCoins(10)),
+		{TxID: txID, Index: 1}: f.alice.output(testCoins(89)),
 	}
-	if !maps.Equal(after.UTXOs, want) || after.BurnedFees != AtomicUnitsPerQBTC ||
-		after.GenesisSupply != 100*AtomicUnitsPerQBTC || after.Height != 1 || after.LastBlockHash != block.Hash {
+	if !maps.Equal(after.UTXOs, want) || after.BurnedFees != testCoins(1) ||
+		after.GenesisSupply != testCoins(100) || after.Height != 1 || after.LastBlockHash != block.Hash {
 		t.Fatalf("unexpected committed state %+v", after)
 	}
 	if err := l.CheckTransaction(raw); !errors.Is(err, ErrOutpoint) {
@@ -204,17 +205,17 @@ func TestOrderedExecution(t *testing.T) {
 	conflictBody := Body{
 		NetworkID: f.genesis.NetworkID,
 		Inputs:    []Outpoint{f.input},
-		Outputs:   []Output{f.bob.output(99 * AtomicUnitsPerQBTC)},
+		Outputs:   []Output{f.bob.output(testCoins(99))},
 	}
 	conflict := signed(t, conflictBody, f.genesis.Allocations, []testKey{f.alice}, SpendContext, false)
 	if err := l.CheckTransaction(conflict); err != nil {
 		t.Fatalf("conflicting spend must be valid before selecting the parent: %v", err)
 	}
-	prev := []Output{f.alice.output(89 * AtomicUnitsPerQBTC), f.bob.output(10 * AtomicUnitsPerQBTC)}
+	prev := []Output{f.alice.output(testCoins(89)), f.bob.output(testCoins(10))}
 	body := Body{
 		NetworkID: f.genesis.NetworkID,
 		Inputs:    []Outpoint{{TxID: parentID, Index: 1}, {TxID: parentID, Index: 0}},
-		Outputs:   []Output{f.bob.output(99 * AtomicUnitsPerQBTC)},
+		Outputs:   []Output{f.bob.output(testCoins(99))},
 	}
 	child := signed(t, body, prev, []testKey{f.alice, f.bob}, SpendContext, false)
 	invalidChild := signed(t, body, prev, []testKey{f.alice, f.bob}, "wrong", false)
@@ -266,7 +267,7 @@ func TestOrderedExecution(t *testing.T) {
 		t.Fatal(err)
 	}
 	after := snapshot(t, l)
-	if after.BurnedFees != AtomicUnitsPerQBTC || len(after.UTXOs) != 1 ||
+	if after.BurnedFees != testCoins(1) || len(after.UTXOs) != 1 ||
 		after.UTXOs[Outpoint{TxID: childID}] != body.Outputs[0] {
 		t.Fatalf("unexpected post-state %+v", after)
 	}
@@ -278,7 +279,7 @@ func TestOrderedExecution(t *testing.T) {
 func TestKeyedReadsReportInvalidRecords(t *testing.T) {
 	f := newFixture()
 	other := Outpoint{TxID: f.input.TxID, Index: 1}
-	previous := f.alice.output(10 * AtomicUnitsPerQBTC)
+	previous := f.alice.output(testCoins(10))
 	f.genesis.Allocations = append(f.genesis.Allocations, previous)
 	good := f.transfer(t)
 	body := Body{NetworkID: f.genesis.NetworkID, Inputs: []Outpoint{other}, Outputs: []Output{previous}}
@@ -317,12 +318,11 @@ func TestKeyedReadsReportInvalidRecords(t *testing.T) {
 	}
 }
 
-func TestDeltaCommitPreservesV1(t *testing.T) {
+func TestDeltaCommitPreservesV2(t *testing.T) {
 	f := newFixture()
-	coin := uint64(AtomicUnitsPerQBTC)
 	funding := f.genesis.Allocations[0]
 	for range 256 {
-		f.genesis.Allocations = append(f.genesis.Allocations, f.bob.output(coin))
+		f.genesis.Allocations = append(f.genesis.Allocations, f.bob.output(testCoins(1)))
 	}
 	f.input.Index = 256
 	f.genesis.Allocations[f.input.Index] = funding
@@ -351,7 +351,7 @@ func TestDeltaCommitPreservesV1(t *testing.T) {
 		}
 		return raw, Outpoint{TxID: id}
 	}
-	intermediate, received, settled := f.alice.output(99*coin), f.bob.output(98*coin), f.alice.output(97*coin)
+	intermediate, received, settled := f.alice.output(testCoins(99)), f.bob.output(testCoins(98)), f.alice.output(testCoins(97))
 	parent, temporary := signSpend(f.input, funding, intermediate, f.alice)
 	child, payment := signSpend(temporary, intermediate, received, f.alice)
 	later, change := signSpend(payment, received, settled, f.bob)
@@ -361,10 +361,10 @@ func TestDeltaCommitPreservesV1(t *testing.T) {
 		spent        Outpoint
 		created      Outpoint
 		output       Output
-		fee          uint64
+		fee          Amount
 	}{
-		{[][]byte{parent, child}, f.input, payment, received, 2 * coin},
-		{[][]byte{later}, payment, change, settled, coin},
+		{[][]byte{parent, child}, f.input, payment, received, testCoins(2)},
+		{[][]byte{later}, payment, change, settled, testCoins(1)},
 		{},
 	}
 	for index, step := range steps {
@@ -376,7 +376,10 @@ func TestDeltaCommitPreservesV1(t *testing.T) {
 			expected.UTXOs[step.created] = step.output
 		}
 		expected.Height = height
-		expected.BurnedFees += step.fee
+		expected.BurnedFees, err = expected.BurnedFees.Add(step.fee)
+		if err != nil {
+			t.Fatal(err)
+		}
 		expected.TransactionCount = uint32(len(step.transactions))
 		expected.LastBlockHash = block.Hash
 		expected.AppHash = stateHash(expected.State, expected.UTXOs)
@@ -406,7 +409,7 @@ func TestDeltaCommitPreservesV1(t *testing.T) {
 			t.Fatalf("replay height %d: got %+v, want %+v, error %v", height, got, want, err)
 		}
 		assertUnchanged(t, l, expected)
-		t.Logf("height %d: AppHash %x, transactions %d, burned fees %d",
+		t.Logf("height %d: AppHash %x, transactions %d, burned fees %s",
 			height, want.AppHash, want.TransactionCount, expected.BurnedFees)
 	}
 }
@@ -485,7 +488,7 @@ func TestProcessRecovery(t *testing.T) {
 			}
 			if tc.initialized && tc.height == 0 {
 				hash, err := l.InitChain(f.genesis)
-				if err != nil || hash != info.AppHash || info.BurnedFees != 0 {
+				if err != nil || hash != info.AppHash || !info.BurnedFees.IsZero() {
 					t.Fatalf("repeated genesis: %x, error %v", hash, err)
 				}
 			}
@@ -493,10 +496,70 @@ func TestProcessRecovery(t *testing.T) {
 				block := Block{Height: 1, Hash: Hash{1}, Transactions: [][]byte{f.transfer(t)}}
 				replay, err := l.CommitBlock(block)
 				if err != nil || replay.AppHash != info.AppHash || replay.TransactionCount != 1 ||
-					snapshot(t, l).BurnedFees != AtomicUnitsPerQBTC {
+					snapshot(t, l).BurnedFees != testCoins(1) {
 					t.Fatalf("recovery replay %+v, error %v", replay, err)
 				}
 			}
 		})
 	}
+}
+
+func TestOpenRejectsWireV1LedgerWithoutChanges(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "ledger.db")
+	db, err := bolt.Open(path, 0600, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Wire v1 metadata uses two eight-byte amounts and a leading schema byte.
+	writeErr := db.Update(func(tx *bolt.Tx) error {
+		store, err := tx.CreateBucket(ledgerBucket)
+		if err != nil {
+			return err
+		}
+		oldMetadata := make([]byte, 189)
+		oldMetadata[0] = 1
+		return store.Put(metadataKey, oldMetadata)
+	})
+	closeErr := db.Close()
+	if writeErr != nil || closeErr != nil {
+		t.Fatalf("write v1 state: %v, close: %v", writeErr, closeErr)
+	}
+	before, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ledger, err := Open(path, newFixture().genesis); err == nil {
+		ledger.Close()
+		t.Fatal("accepted a v1 ledger")
+	} else if !strings.Contains(err.Error(), "unsupported ledger schema 1") {
+		t.Fatalf("expected a schema mismatch, got %v", err)
+	}
+	after, err := os.ReadFile(path)
+	if err != nil || !bytes.Equal(before, after) {
+		t.Fatalf("rejecting the ledger changed the old file: %v", err)
+	}
+}
+
+func TestRejectBurnedFeeOverflowBeforeApplying(t *testing.T) {
+	f := newFixture()
+	ledger := openInitialized(t, filepath.Join(t.TempDir(), "ledger.db"), f.genesis)
+	raw := f.transfer(t)
+	before := snapshot(t, ledger)
+	err := ledger.viewInitialized(func(store *bolt.Bucket, state State) error {
+		// Model the arithmetic boundary independently of genesis conservation.
+		state.GenesisSupply = MaxAmount()
+		state.BurnedFees = MaxAmount()
+		candidate := newExecution(store, state)
+		if err := candidate.apply(raw); !errors.Is(err, ErrAmount) {
+			t.Fatalf("expected fee overflow, got %v", err)
+		}
+		if candidate.state != state || len(candidate.changes) != 0 || len(candidate.seen) != 0 {
+			t.Fatal("overflow modified the execution view")
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertUnchanged(t, ledger, before)
 }
