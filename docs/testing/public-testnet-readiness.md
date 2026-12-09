@@ -1,6 +1,8 @@
 # QBTC public testnet readiness
 
-This record covers the wire v1 fixed four-validator testnet candidates. It records local and CI evidence and the requirements for an independent deployment. Status remains pending public activation.
+For the current 18-decimal candidate, use the [wire v2 readiness record](public-testnet-readiness-v2.md) for the signed package, local evidence, and pending external operator inputs.
+
+The record below preserves the wire v1 candidate evidence. Match the release record to the wire version and package you are verifying.
 
 ## Package and provenance
 
