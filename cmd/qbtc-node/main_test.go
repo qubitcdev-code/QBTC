@@ -13,8 +13,8 @@ import (
 )
 
 func TestGenesisCommand(t *testing.T) {
-	const expectedChainID = "qbtc-lAekT5pGjgCItadDwn2rfuj-NUuzqIvpV9kUy75LSYk"
-	fixture := filepath.Join("..", "..", "genesis", "testdata", "devnet-v0.1.json")
+	const expectedChainID = "qbtc-YVfld5GoiOwsO_qR9S0-kdcx6Gi-30NKiy6NAL1kQe4"
+	fixture := filepath.Join("..", "..", "genesis", "testdata", "devnet-v2.json")
 	raw, err := os.ReadFile(fixture)
 	if err != nil {
 		t.Fatal(err)
@@ -77,6 +77,24 @@ func TestHelp(t *testing.T) {
 		var output bytes.Buffer
 		if err := run(context.Background(), args, &output, io.Discard); err != nil || output.String() != usage {
 			t.Fatalf("help with %v returned %q and error %v", args, output.String(), err)
+		}
+	}
+}
+
+func TestAmountCommand(t *testing.T) {
+	for _, tc := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"--atomic", "18446744073709551616"}, "{\"atomic_units\":\"18446744073709551616\",\"qbtc\":\"18.446744073709551616\"}\n"},
+		{[]string{"--qbtc", "0.000000000000000001"}, "{\"atomic_units\":\"1\",\"qbtc\":\"0.000000000000000001\"}\n"},
+		{[]string{"--qbtc", "0.0000000000000000001"}, ""},
+		{[]string{"--atomic", "0", "--qbtc", ""}, ""},
+	} {
+		var output bytes.Buffer
+		err := run(t.Context(), append([]string{"amount"}, tc.args...), &output, io.Discard)
+		if (err != nil) != (tc.want == "") || output.String() != tc.want {
+			t.Errorf("amount %v: got %q, %v; want %q", tc.args, output.String(), err, tc.want)
 		}
 	}
 }

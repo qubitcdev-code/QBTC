@@ -17,7 +17,7 @@ import (
 type Verifier struct {
 	chainID    string
 	networkID  utxo.Hash
-	supply     uint64
+	supply     utxo.Amount
 	validators *types.ValidatorSet
 }
 
@@ -28,11 +28,7 @@ func NewVerifier(manifest *genesis.Manifest) *Verifier {
 	for i, validator := range trusted.Validators {
 		validators[i] = types.NewValidator(validator.PubKey, validator.Power)
 	}
-	var supply uint64
-	for _, allocation := range manifest.LedgerGenesis().Allocations {
-		supply += allocation.Amount
-	}
-	return &Verifier{chainID: trusted.ChainID, networkID: manifest.NetworkID(), supply: supply,
+	return &Verifier{chainID: trusted.ChainID, networkID: manifest.NetworkID(), supply: manifest.Supply(),
 		validators: types.NewValidatorSet(validators)}
 }
 

@@ -5,7 +5,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"slices"
-	"strconv"
 
 	abci "github.com/cometbft/cometbft/abci/types"
 )
@@ -48,15 +47,15 @@ func (a *Application) Query(_ context.Context, req *abci.RequestQuery) (*abci.Re
 		NetworkID:       hex.EncodeToString(state.NetworkID[:]),
 		ExecutionHeight: state.Height,
 		AppHash:         hex.EncodeToString(state.AppHash[:]),
-		GenesisSupply:   strconv.FormatUint(state.GenesisSupply, 10),
-		BurnedFees:      strconv.FormatUint(state.BurnedFees, 10),
+		GenesisSupply:   state.GenesisSupply.String(),
+		BurnedFees:      state.BurnedFees.String(),
 		UTXOs:           make([]OutputRecord, 0, len(state.UTXOs)),
 	}
 	for outpoint, output := range state.UTXOs {
 		snapshot.UTXOs = append(snapshot.UTXOs, OutputRecord{
 			TxID:          hex.EncodeToString(outpoint.TxID[:]),
 			Index:         outpoint.Index,
-			Amount:        strconv.FormatUint(output.Amount, 10),
+			Amount:        output.Amount.String(),
 			ConditionType: output.ConditionType,
 			OwnerID:       hex.EncodeToString(output.OwnerID[:]),
 		})

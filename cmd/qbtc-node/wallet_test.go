@@ -62,22 +62,31 @@ func TestSignTransfer(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	unit := utxo.AmountFromUint64
+	minus := func(a uint64) utxo.Amount {
+		t.Helper()
+		value, err := utxo.MaxAmount().Sub(unit(a))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return value
+	}
 	var publicBytes [mldsa65.PublicKeySize]byte
 	public.Pack(&publicBytes)
 	owner := utxo.OwnerID(publicBytes)
-	previous := utxo.Output{Amount: utxo.MaxMoney, ConditionType: utxo.ConditionMLDSA65, OwnerID: owner}
+	previous := utxo.Output{Amount: utxo.MaxAmount(), ConditionType: utxo.ConditionMLDSA65, OwnerID: owner}
 	network, recipient := utxo.Hash{1}, utxo.Hash{2}
 	input := utxo.Outpoint{TxID: utxo.Hash{3}, Index: 4}
 
 	for _, tc := range []struct {
 		name   string
-		amount uint64
-		fee    uint64
-		change uint64
+		amount utxo.Amount
+		fee    utxo.Amount
+		change utxo.Amount
 	}{
-		{"change", 10, 1, utxo.MaxMoney - 11},
-		{"exact spend", utxo.MaxMoney - 1, 1, 0},
-		{"zero fee", utxo.MaxMoney, 0, 0},
+		{"change", unit(10), unit(1), minus(11)},
+		{"exact spend", minus(1), unit(1), unit(0)},
+		{"zero fee", utxo.MaxAmount(), unit(0), unit(0)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			raw, err := signTransfer(network, public, private, input, previous, recipient, tc.amount, tc.fee)
@@ -96,8 +105,8 @@ func TestSignTransfer(t *testing.T) {
 				tx.Outputs[0] != (utxo.Output{Amount: tc.amount, OwnerID: recipient, ConditionType: utxo.ConditionMLDSA65}) {
 				t.Fatal("transaction does not match the specified spend")
 			}
-			if tc.change == 0 && len(tx.Outputs) != 1 ||
-				tc.change != 0 && (len(tx.Outputs) != 2 ||
+			if tc.change.IsZero() && len(tx.Outputs) != 1 ||
+				!tc.change.IsZero() && (len(tx.Outputs) != 2 ||
 					tx.Outputs[1] != (utxo.Output{Amount: tc.change, OwnerID: owner, ConditionType: utxo.ConditionMLDSA65})) {
 				t.Fatal("unexpected change output")
 			}
@@ -110,18 +119,18 @@ func TestSignTransfer(t *testing.T) {
 	}
 	for _, tc := range []struct {
 		owner  utxo.Hash
-		amount uint64
-		fee    uint64
+		amount utxo.Amount
+		fee    utxo.Amount
 	}{
-		{recipient, 10, 1},
-		{owner, 0, 1},
-		{owner, utxo.MaxMoney, 1},
-		{owner, utxo.MaxMoney - 1, ^uint64(0)},
+		{recipient, unit(10), unit(1)},
+		{owner, unit(0), unit(1)},
+		{owner, utxo.MaxAmount(), unit(1)},
+		{owner, minus(1), unit(^uint64(0))},
 	} {
 		wrong := previous
 		wrong.OwnerID = tc.owner
 		if _, err := signTransfer(network, public, private, input, wrong, recipient, tc.amount, tc.fee); err == nil {
-			t.Errorf("accepted bad spend with owner %x, amount %d and fee %d", tc.owner, tc.amount, tc.fee)
+			t.Errorf("accepted bad spend with owner %x, amount %s and fee %s", tc.owner, tc.amount, tc.fee)
 		}
 	}
 }

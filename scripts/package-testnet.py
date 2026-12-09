@@ -15,13 +15,34 @@ import tempfile
 
 TOOLCHAIN = "go1.27.4"
 TARGETS = ("linux-amd64", "darwin-arm64")
-PACKAGE_FILES = {
+LEGACY_PACKAGE_FILES = {
     "LICENSE": "LICENSE",
     "docs/testnet-package.md": "docs/testing/testnet-package.md",
     "docs/testnet-observer.md": "docs/testing/testnet-observer.md",
     "docs/testnet-transfer.md": "docs/testing/testnet-transfer.md",
     "docs/testnet-validator.md": "docs/testing/testnet-validator.md",
 }
+V2_MANIFEST = "genesis/testdata/devnet-v2.json"
+TRANSFER_COLLECTOR = "scripts/collect-testnet-transfer.py"
+GENESIS_ASSEMBLER = "scripts/assemble-testnet-genesis.py"
+GENESIS_GUIDES = (
+    "docs/testing/testnet-shared-genesis.md",
+    "docs/testing/testnet-deployment-measurements.md",
+)
+LEGACY_VERSION_PREFIX = "v0.1.0-testnet."
+
+
+def operator_files(source):
+    paths = LEGACY_PACKAGE_FILES
+    if (source / V2_MANIFEST).is_file():
+        # Preserve source-relative links in the v2 guides.
+        paths = {path: path for path in LEGACY_PACKAGE_FILES.values()}
+        paths[V2_MANIFEST] = V2_MANIFEST
+        paths[TRANSFER_COLLECTOR] = TRANSFER_COLLECTOR
+        # Earlier signed wire v2 source revisions predate shared genesis assembly.
+        if (source / GENESIS_ASSEMBLER).is_file():
+            paths.update((path, path) for path in (GENESIS_ASSEMBLER, *GENESIS_GUIDES))
+    return {relative: ((source / original).read_bytes(), 0o644) for relative, original in paths.items()}
 
 
 def export_source(root, revision, directory):
@@ -92,7 +113,7 @@ def write_archive(destination, name, files):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--version", required=True, help="package version, for example v0.1.0-testnet.1")
+    parser.add_argument("--version", required=True, help="package version, for example v0.2.0-testnet.1")
     parser.add_argument("--source", default="HEAD", help="source Git revision")
     parser.add_argument("--target", required=True, choices=TARGETS)
     parser.add_argument("--output", required=True, type=Path)
@@ -109,17 +130,18 @@ def main():
 
     name = f"qbtc-node-{options.version}-{options.target}"
     destination = options.output.resolve()
-    destination.mkdir(parents=True, exist_ok=True)
     archive = destination / f"{name}.tar"
     checksum = destination / f"{archive.name}.sha256"
     with tempfile.TemporaryDirectory(prefix="qbtc-package-") as scratch:
         temporary = Path(scratch)
         source = temporary / "source"
         export_source(root, revision, source)
+        if (source / V2_MANIFEST).is_file() and options.version.startswith(LEGACY_VERSION_PREFIX):
+            parser.error("the v0.1.0-testnet version series is reserved for wire v1")
+        destination.mkdir(parents=True, exist_ok=True)
         binary = temporary / "qbtc-node"
         files = build_node(source, options.target, options.version, revision, binary)
-        files.update({relative: ((source / original).read_bytes(), 0o644)
-                      for relative, original in PACKAGE_FILES.items()})
+        files.update(operator_files(source))
         manifest = {"version": options.version, "revision": revision, "target": options.target, "go": TOOLCHAIN}
         files["BUILD-INFO.json"] = ((json.dumps(manifest, indent=2) + "\n").encode(), 0o644)
         files["qbtc-node"] = (binary.read_bytes(), 0o755)

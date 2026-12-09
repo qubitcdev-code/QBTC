@@ -5,7 +5,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"slices"
-	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -58,8 +57,8 @@ func TestAuthenticatedSnapshot(t *testing.T) {
 	results := &ctypes.ResultBlockResults{Height: 1, AppHash: appHash[:]}
 	snapshot := abciapp.StateSnapshot{
 		NetworkID: hex.EncodeToString(verifier.networkID[:]), ExecutionHeight: 1, AppHash: hex.EncodeToString(appHash[:]),
-		GenesisSupply: strconv.FormatUint(verifier.supply, 10), BurnedFees: "0",
-		UTXOs: []abciapp.OutputRecord{{TxID: hex.EncodeToString(id[:]), Index: 0, Amount: strconv.FormatUint(verifier.supply, 10),
+		GenesisSupply: verifier.supply.String(), BurnedFees: "0",
+		UTXOs: []abciapp.OutputRecord{{TxID: hex.EncodeToString(id[:]), Index: 0, Amount: verifier.supply.String(),
 			ConditionType: utxo.ConditionMLDSA65, OwnerID: hex.EncodeToString(owner[:])}},
 	}
 	report, err := verifier.VerifySnapshot(snapshot, block, current, successor, results)
@@ -86,7 +85,7 @@ func TestAuthenticatedSnapshot(t *testing.T) {
 		{"wrong owner", func(s *abciapp.StateSnapshot) { s.UTXOs[0].OwnerID = strings.Repeat("0", 64) }},
 		{"wrong amount", func(s *abciapp.StateSnapshot) { s.UTXOs[0].Amount = "1" }},
 		{"invalid amount", func(s *abciapp.StateSnapshot) { s.UTXOs[0].Amount = "00" }},
-		{"overflow amount", func(s *abciapp.StateSnapshot) { s.UTXOs[0].Amount = "18446744073709551615" }},
+		{"overflow amount", func(s *abciapp.StateSnapshot) { s.UTXOs[0].Amount = "92233720368547758070000000001" }},
 		{"malformed outpoint", func(s *abciapp.StateSnapshot) { s.UTXOs[0].TxID = "00" }},
 		{"unknown condition", func(s *abciapp.StateSnapshot) { s.UTXOs[0].ConditionType = 0 }},
 		{"self-consistent substitute", func(s *abciapp.StateSnapshot) {

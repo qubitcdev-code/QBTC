@@ -12,7 +12,8 @@ import time
 from urllib.parse import urlsplit
 
 
-MAX_MONEY = (1 << 63) - 1
+MAX_HEIGHT = (1 << 63) - 1
+MAX_MONEY = {1: MAX_HEIGHT, 2: 92_233_720_368_547_758_070_000_000_000}
 ANCHOR_FIELDS = ("chain_id", "execution_height", "block_hash", "app_hash", "results_hash", "burned_fees")
 TRANSFER_FIELDS = ANCHOR_FIELDS + ("transaction_id", "transaction_hash", "transaction_count")
 
@@ -28,11 +29,11 @@ def hash_text(value):
     return value
 
 
-def atomic_units(value):
-    require(isinstance(value, str) and re.fullmatch("0|[1-9][0-9]{0,18}", value),
+def atomic_units(value, bound):
+    require(isinstance(value, str) and re.fullmatch("0|[1-9][0-9]{0,28}", value),
             "expected an atomic-unit amount in canonical decimal")
     amount = int(value)
-    require(amount <= MAX_MONEY, "amount exceeds the monetary bound")
+    require(amount <= bound, "amount exceeds the monetary bound")
     return amount
 
 
@@ -65,10 +66,14 @@ def collect(args):
     require(delimiter and re.fullmatch("0|[1-9][0-9]{0,9}", raw_index), "expected --input TXID:INDEX")
     original = hash_text(original_id), int(raw_index)
     require(original[1] < 1 << 32, "input index exceeds the wire bound")
-    amount, fee = atomic_units(args.amount), atomic_units(args.fee)
-    require(amount > 0 and 2 <= args.height < MAX_MONEY, "amount must be positive and height must allow H-1 and H+1")
+    manifest = args.manifest.read_bytes()
+    protocol_version = json.loads(manifest)["protocol_version"]
+    require(type(protocol_version) is int and protocol_version in MAX_MONEY, "unsupported manifest protocol version")
+    bound = MAX_MONEY[protocol_version]
+    amount, fee = atomic_units(args.amount, bound), atomic_units(args.fee, bound)
+    require(amount > 0 and 2 <= args.height < MAX_HEIGHT, "amount must be positive and height must allow H-1 and H+1")
     version = node_json(args.node, ["version"], args.timeout)
-    manifest_before = hashlib.sha256(args.manifest.read_bytes()).hexdigest()
+    manifest_before = hashlib.sha256(manifest).hexdigest()
     elapsed = {}
 
     def verify(label, endpoint, height, owner=None, transfer=False):
@@ -94,7 +99,7 @@ def collect(args):
             "verified transaction does not match the submission receipt")
     require(reference["transaction_count"] == 1, "isolate the rehearsal transfer in a one-transaction block")
     require(before["chain_id"] == paid["chain_id"], "funding proof belongs to a different network")
-    require(atomic_units(paid["burned_fees"]) - atomic_units(before["burned_fees"]) == fee,
+    require(atomic_units(paid["burned_fees"], bound) - atomic_units(before["burned_fees"], bound) == fee,
             "verified fee delta does not match the expected fee")
 
     def outpoint(output):
@@ -112,11 +117,11 @@ def collect(args):
                 "verified transfer outputs do not match the expected indexes")
         for output in found:
             require(output["owner_id"] == owner and output["condition_type"] == 1
-                    and atomic_units(output["amount"]) == expected[output["index"]],
+                    and atomic_units(output["amount"], bound) == expected[output["index"]],
                     "verified transfer output does not match the expected owner or amount")
         return found
 
-    change_amount = atomic_units(funding[0]["amount"]) - amount - fee
+    change_amount = atomic_units(funding[0]["amount"], bound) - amount - fee
     require(change_amount >= 0, "transfer amount and fee exceed the authenticated funding")
     outputs = transfer_outputs(paid, recipient, {0: amount})
     outputs += transfer_outputs(change, sender, {1: change_amount} if change_amount else {})

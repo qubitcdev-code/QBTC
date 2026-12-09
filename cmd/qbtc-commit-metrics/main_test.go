@@ -21,7 +21,7 @@ import (
 )
 
 func TestCommitReportAuthenticatesBeforeMeasuring(t *testing.T) {
-	path := filepath.Join("..", "..", "genesis", "testdata", "devnet-v0.1.json")
+	path := filepath.Join("..", "..", "genesis", "testdata", "devnet-v2.json")
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatal(err)

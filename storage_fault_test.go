@@ -208,7 +208,7 @@ func TestUncertainCommitRequiresReopen(t *testing.T) {
 			}
 			after := snapshot(t, reopened)
 			replay, err := reopened.CommitBlock(block)
-			if err != nil || replay != first || after.BurnedFees != AtomicUnitsPerQBTC {
+			if err != nil || replay != first || after.BurnedFees != testCoins(1) {
 				t.Fatalf("replay after reopen: %+v, state %+v, error %v", replay, after.State, err)
 			}
 			assertUnchanged(t, reopened, after)

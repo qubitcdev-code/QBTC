@@ -74,8 +74,8 @@ func TestValidatorBinaryNetwork(t *testing.T) {
 		waitHeight(t, n, 4)
 	}
 	peer := nodes[0]
-	coin := uint64(utxo.AtomicUnitsPerQBTC)
-	raw, _, _, change := signedDevnetTransfer(t, manifest, 10*coin)
+
+	raw, _, _, change := signedDevnetTransfer(t, manifest, testQBTC(t, 10))
 	height, txID, first := confirmTransfer(t, peer, manifest, verifier, raw)
 	observer := newObserver(t, manifest, peer)
 	observer.startCommand(t, exec.Command(binary, "start", "--home", observer.home, "--peers", observer.settings.Peers,
@@ -87,7 +87,7 @@ func TestValidatorBinaryNetwork(t *testing.T) {
 		t.Fatal(err)
 	}
 	verifyObserverCommand(t, binary, observer, manifestFile, raw, first, firstHash)
-	checkObserver(t, observer, manifest, first, coin)
+	checkObserver(t, observer, manifest, first, testQBTC(t, 1))
 
 	waitHeight(t, restarting, height+1)
 	restarting.stop(t)
@@ -122,7 +122,7 @@ func TestValidatorBinaryNetwork(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	checkObserver(t, observer, manifest, second, 2*coin)
+	checkObserver(t, observer, manifest, second, testQBTC(t, 2))
 	verifyObserverCommand(t, binary, observer, manifestFile, nextRaw, second, secondHash)
 	t.Logf("validator retained signing height %d and contributed an authenticated vote at height %d after restart",
 		priorState.Height, rejoinedHeight)
@@ -174,7 +174,7 @@ func provisionBinaryValidators(t *testing.T, binary string, allocations []binary
 	}
 	sorted := slices.Clone(entries)
 	slices.SortFunc(sorted, func(a, b binaryValidatorEntry) int { return strings.Compare(a.PublicKey, b.PublicKey) })
-	raw, err := os.ReadFile("../genesis/testdata/devnet-v0.1.json")
+	raw, err := os.ReadFile("../genesis/testdata/devnet-v2.json")
 	if err != nil {
 		t.Fatal(err)
 	}

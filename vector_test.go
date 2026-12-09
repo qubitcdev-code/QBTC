@@ -3,14 +3,14 @@ package utxo
 import (
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
-	"strconv"
 	"testing"
 )
 
 func TestPublishedTransferVector(t *testing.T) {
-	data, err := os.ReadFile("testdata/transfer-v1.json")
+	data, err := os.ReadFile("testdata/transfer-v2.json")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -85,7 +85,25 @@ func TestPublishedTransferVector(t *testing.T) {
 		records = appendOutput(appendOutpoint(records, outpoint), after.UTXOs[outpoint])
 	}
 	check("final_records", records)
-	if strconv.FormatUint(after.BurnedFees, 10) != vector["burned_atomic_units"] {
+	if after.BurnedFees.String() != vector["burned_atomic_units"] {
 		t.Fatal("burned fees mismatch")
+	}
+}
+
+func TestRejectPublishedV1Transfer(t *testing.T) {
+	raw, err := os.ReadFile("testdata/transfer-v1.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var vector map[string]string
+	if err := json.Unmarshal(raw, &vector); err != nil {
+		t.Fatal(err)
+	}
+	legacy, err := hex.DecodeString(vector["transaction"])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := DecodeTransaction(legacy); !errors.Is(err, ErrEncoding) {
+		t.Fatalf("expected wire version rejection, got %v", err)
 	}
 }

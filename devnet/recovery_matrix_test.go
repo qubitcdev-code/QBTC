@@ -49,7 +49,7 @@ func startMatrixNetwork(t *testing.T) (*genesis.Manifest, *Verifier, []*localNod
 		waitHeight(t, validator, 5)
 	}
 	verifier := NewVerifier(manifest)
-	raw, _, _, _ := signedDevnetTransfer(t, manifest, 10*utxo.AtomicUnitsPerQBTC)
+	raw, _, _, _ := signedDevnetTransfer(t, manifest, testQBTC(t, 10))
 	_, txID, baseline := confirmTransfer(t, validators[0], manifest, verifier, raw)
 	for _, validator := range validators {
 		verifyAnchor(t, validator, verifier, baseline)
@@ -68,10 +68,10 @@ func testOneValidatorOffline(t *testing.T, offline int) {
 			active = append(active, validator)
 		}
 	}
-	coin := uint64(utxo.AtomicUnitsPerQBTC)
+
 	input := utxo.Outpoint{TxID: funding, Index: 1}
-	raw := matrixSpend(t, manifest.NetworkID(), input, baseline.UTXOs[input], 1, 2, 7*coin, coin)
-	confirmed := confirmMatrixTransfer(t, manifest, verifier, active, baseline, raw, coin, stopped, 60*time.Second)
+	raw := matrixSpend(t, manifest.NetworkID(), input, baseline.UTXOs[input], 1, 2, testQBTC(t, 7), testQBTC(t, 1))
+	confirmed := confirmMatrixTransfer(t, manifest, verifier, active, baseline, raw, testQBTC(t, 1), stopped, 60*time.Second)
 	restarted := time.Now()
 	validators[offline].start(t)
 	verifyMatrixAgreement(t, manifest, verifier, validators, confirmed)
@@ -95,16 +95,16 @@ func testQuorumLossPair(t *testing.T, first, second int) {
 	}
 
 	bobInput := utxo.Outpoint{TxID: funding}
-	pending := matrixSpend(t, manifest.NetworkID(), bobInput, baseline.UTXOs[bobInput], 2, 1, 2*utxo.AtomicUnitsPerQBTC, 0)
+	pending := matrixSpend(t, manifest.NetworkID(), bobInput, baseline.UTXOs[bobInput], 2, 1, testQBTC(t, 2), utxo.Amount{})
 	assertMatrixStall(t, verifier, active, pending)
 	restored := time.Now()
 	validators[first].start(t)
 	active = append(active, validators[first])
-	queued := confirmMatrixTransfer(t, manifest, verifier, active, baseline, pending, 0, restored, 120*time.Second)
+	queued := confirmMatrixTransfer(t, manifest, verifier, active, baseline, pending, utxo.Amount{}, restored, 120*time.Second)
 
 	input := utxo.Outpoint{TxID: funding, Index: 1}
-	raw := matrixSpend(t, manifest.NetworkID(), input, queued.UTXOs[input], 1, 2, 3*utxo.AtomicUnitsPerQBTC, utxo.AtomicUnitsPerQBTC)
-	confirmed := confirmMatrixTransfer(t, manifest, verifier, active, queued, raw, utxo.AtomicUnitsPerQBTC, restored, 120*time.Second)
+	raw := matrixSpend(t, manifest.NetworkID(), input, queued.UTXOs[input], 1, 2, testQBTC(t, 3), testQBTC(t, 1))
+	confirmed := confirmMatrixTransfer(t, manifest, verifier, active, queued, raw, testQBTC(t, 1), restored, 120*time.Second)
 	caughtUp := time.Now()
 	validators[second].start(t)
 	verifyMatrixAgreement(t, manifest, verifier, validators, confirmed)
@@ -176,13 +176,14 @@ func assertMatrixStall(t *testing.T, verifier *Verifier, nodes []*localNode, pen
 }
 
 func matrixSpend(t *testing.T, network utxo.Hash, input utxo.Outpoint, output utxo.Output,
-	senderSeed, recipientSeed byte, amount, fee uint64,
+	senderSeed, recipientSeed byte, amount, fee utxo.Amount,
 ) []byte {
 	t.Helper()
 	sender, key := circl.NewKeyFromSeed(&[circl.SeedSize]byte{senderSeed})
 	recipient, _ := circl.NewKeyFromSeed(&[circl.SeedSize]byte{recipientSeed})
+	change := testChange(t, output.Amount, amount, fee)
 	if output.OwnerID != utxo.OwnerID([circl.PublicKeySize]byte(sender.Bytes())) ||
-		amount == 0 || amount >= output.Amount || fee >= output.Amount-amount {
+		amount.IsZero() || change.IsZero() {
 		t.Fatal("test spend requires an owned input and positive recipient and change amounts")
 	}
 	body := utxo.Body{
@@ -190,7 +191,7 @@ func matrixSpend(t *testing.T, network utxo.Hash, input utxo.Outpoint, output ut
 		Inputs:    []utxo.Outpoint{input},
 		Outputs: []utxo.Output{
 			{Amount: amount, ConditionType: utxo.ConditionMLDSA65, OwnerID: utxo.OwnerID([circl.PublicKeySize]byte(recipient.Bytes()))},
-			{Amount: output.Amount - amount - fee, ConditionType: output.ConditionType, OwnerID: output.OwnerID},
+			{Amount: change, ConditionType: output.ConditionType, OwnerID: output.OwnerID},
 		},
 	}
 	message, err := utxo.SpendMessage(body, 0, output)
@@ -209,7 +210,7 @@ func matrixSpend(t *testing.T, network utxo.Hash, input utxo.Outpoint, output ut
 }
 
 func confirmMatrixTransfer(t *testing.T, manifest *genesis.Manifest, verifier *Verifier, nodes []*localNode,
-	prior utxo.Snapshot, raw []byte, fee uint64, start time.Time, limit time.Duration,
+	prior utxo.Snapshot, raw []byte, fee utxo.Amount, start time.Time, limit time.Duration,
 ) utxo.Snapshot {
 	t.Helper()
 	height, id, state := confirmTransfer(t, nodes[0], manifest, verifier, raw)
@@ -222,7 +223,8 @@ func confirmMatrixTransfer(t *testing.T, manifest *genesis.Manifest, verifier *V
 	for i, output := range tx.Outputs {
 		expected[utxo.Outpoint{TxID: id, Index: uint32(i)}] = output
 	}
-	if state.Height <= prior.Height || state.BurnedFees != prior.BurnedFees+fee || !maps.Equal(state.UTXOs, expected) {
+	fees, err := prior.BurnedFees.Add(fee)
+	if err != nil || state.Height <= prior.Height || state.BurnedFees != fees || !maps.Equal(state.UTXOs, expected) {
 		t.Fatal("authenticated execution changed the wrong inputs, outputs, or burned fee total")
 	}
 	for _, n := range nodes {
@@ -235,7 +237,7 @@ func confirmMatrixTransfer(t *testing.T, manifest *genesis.Manifest, verifier *V
 	for _, n := range nodes {
 		verifyAnchor(t, n, verifier, state)
 	}
-	t.Logf("network %x, exact transport hash %x, body ID %x, height %d, block hash %x, AppHash %x, burned fees %d, durable within %s, successor checks completed after %s",
+	t.Logf("network %x, exact transport hash %x, body ID %x, height %d, block hash %x, AppHash %x, burned fees %s, durable within %s, successor checks completed after %s",
 		manifest.NetworkID(), types.Tx(raw).Hash(), id, height, state.LastBlockHash, state.AppHash, state.BurnedFees,
 		durable.Round(time.Millisecond), time.Since(start).Round(time.Millisecond))
 	return state

@@ -79,6 +79,9 @@ func startNode(ctx context.Context, args []string, stdout, stderr io.Writer) err
 	if err != nil {
 		return fmt.Errorf("validate node genesis: %w", err)
 	}
+	if err := cometnode.CheckStoredGenesis(config.DBDir(), doc); err != nil {
+		return fmt.Errorf("validate stored consensus genesis: %w", err)
+	}
 	logger := log.NewFilter(log.NewTMLogger(log.NewSyncWriter(stderr)), filter)
 	if delay := time.Until(doc.GenesisTime); delay > 0 {
 		logger.Info("Waiting for testnet genesis time", "time", doc.GenesisTime)

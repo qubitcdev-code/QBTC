@@ -2,7 +2,7 @@
 
 The initial testnet uses four equal-weight ML-DSA-65 validators. Each operator provisions one dedicated node home. Keep the private signer, its last signing state, and the independent P2P key in that home. Run one active signer per consensus key.
 
-Use the unpacked candidate binary or build from source.
+Use a node binary that matches the shared manifest protocol. This guide uses wire version 2.
 
 ## Provision identities
 
@@ -18,7 +18,7 @@ go build -trimpath -o qbtc-node ./cmd/qbtc-node
 
 The command creates `validator/config/node_key.json`, `validator/validator/key.json`, and `validator/validator/state.json`. It publishes only a P2P node ID and a `validator` object containing the consensus public key and voting power. The command refuses to provision over an existing signer directory. An incomplete signer directory requires investigation and recovery from the original files.
 
-Exchange the public JSON and reachable P2P endpoints among operators. Prepare one shared QBTC manifest with the four `validator` objects ordered by lowercase `public_key` and the agreed genesis time, allocations, and consensus parameters. The [repository devnet fixture](https://github.com/qubitcdev-code/QBTC/blob/main/genesis/testdata/devnet-v0.1.json) shows the format. It uses disposable keys and allocations. For a shared testnet, agree on fresh allocation owners and the exact manifest digest before startup.
+Exchange the public JSON and reachable P2P endpoints among operators. Prepare one shared QBTC manifest with the four `validator` objects ordered by lowercase `public_key` and the agreed genesis time, allocations, and consensus parameters. The [repository devnet fixture](../../genesis/testdata/devnet-v2.json) shows the format. It uses disposable keys and allocations. For a shared testnet, agree on fresh allocation owners and the exact manifest digest before startup.
 
 ## Start and restart
 

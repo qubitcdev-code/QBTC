@@ -165,16 +165,16 @@ func TestFourValidators(t *testing.T) {
 	bob, _ := circl.NewKeyFromSeed(&[circl.SeedSize]byte{2})
 	aliceOwner := utxo.OwnerID([circl.PublicKeySize]byte(alice.Bytes()))
 	bobOwner := utxo.OwnerID([circl.PublicKeySize]byte(bob.Bytes()))
-	coin := uint64(utxo.AtomicUnitsPerQBTC)
+
 	previous := ledgerGenesis.Allocations[0]
 	input := utxo.Outpoint{TxID: utxo.GenesisTxID(ledgerGenesis.NetworkID)}
 	if previous.OwnerID != aliceOwner {
 		t.Fatal("devnet allocation does not match Alice's disposable signing key")
 	}
 
-	transfer := func(n *localNode, recipient, burn uint64) (abciapp.StateSnapshot, utxo.Snapshot) {
+	transfer := func(n *localNode, recipient, burn utxo.Amount) (abciapp.StateSnapshot, utxo.Snapshot) {
 		t.Helper()
-		change := utxo.Output{Amount: previous.Amount - recipient - burn, ConditionType: utxo.ConditionMLDSA65, OwnerID: aliceOwner}
+		change := utxo.Output{Amount: testChange(t, previous.Amount, recipient, burn), ConditionType: utxo.ConditionMLDSA65, OwnerID: aliceOwner}
 		payment := utxo.Output{Amount: recipient, ConditionType: utxo.ConditionMLDSA65, OwnerID: bobOwner}
 		tx := utxo.Transaction{
 			Body: utxo.Body{NetworkID: ledgerGenesis.NetworkID, Inputs: []utxo.Outpoint{input},
@@ -206,14 +206,14 @@ func TestFourValidators(t *testing.T) {
 		return snapshot, expected
 	}
 
-	baselineState, baseline := transfer(validators[0], 10*coin, coin)
-	requireFees(t, baselineState, coin)
+	baselineState, baseline := transfer(validators[0], testQBTC(t, 10), testQBTC(t, 1))
+	requireFees(t, baselineState, testQBTC(t, 1))
 	validators[3].stop(t)
-	degradedState, degraded := transfer(validators[0], 7*coin, coin)
+	degradedState, degraded := transfer(validators[0], testQBTC(t, 7), testQBTC(t, 1))
 	if degraded.Height <= baseline.Height {
 		t.Fatal("offline transfer did not finalize at a new height")
 	}
-	requireFees(t, degradedState, 2*coin)
+	requireFees(t, degradedState, testQBTC(t, 2))
 	for _, n := range validators[:3] {
 		compareOutputs(t, waitState(t, n, int64(degraded.Height)), degradedState)
 		verifyAnchor(t, n, verifier, degraded)
@@ -222,8 +222,8 @@ func TestFourValidators(t *testing.T) {
 	validators[2].stop(t)
 	assertQuorumStalls(t, validators[:2], verifier)
 	validators[2].start(t)
-	restoredState, restored := transfer(validators[0], 3*coin, 0)
-	requireFees(t, restoredState, 2*coin)
+	restoredState, restored := transfer(validators[0], testQBTC(t, 3), utxo.Amount{})
+	requireFees(t, restoredState, testQBTC(t, 2))
 	if restored.Height <= degraded.Height {
 		t.Fatal("restored quorum did not finalize a new transfer")
 	}
@@ -239,11 +239,11 @@ func TestFourValidators(t *testing.T) {
 	for _, n := range validators {
 		n.start(t)
 	}
-	restartedState, restarted := transfer(validators[0], 2*coin, coin)
+	restartedState, restarted := transfer(validators[0], testQBTC(t, 2), testQBTC(t, 1))
 	if restarted.Height <= restored.Height {
 		t.Fatal("whole-network restart did not finalize a new transfer")
 	}
-	requireFees(t, restartedState, 3*coin)
+	requireFees(t, restartedState, testQBTC(t, 3))
 	for _, n := range validators {
 		compareOutputs(t, waitState(t, n, int64(restarted.Height)), restartedState)
 		verifyAnchor(t, n, verifier, restarted)
@@ -253,7 +253,7 @@ func TestFourValidators(t *testing.T) {
 
 func makeNetwork(t *testing.T) (*genesis.Manifest, []*localNode) {
 	t.Helper()
-	raw, err := os.ReadFile("../genesis/testdata/devnet-v0.1.json")
+	raw, err := os.ReadFile("../genesis/testdata/devnet-v2.json")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -571,8 +571,8 @@ func verifyAnchor(t *testing.T, n *localNode, verifier *Verifier, expected utxo.
 func checkState(t *testing.T, got abciapp.StateSnapshot, expected utxo.Snapshot) {
 	t.Helper()
 	if got.ExecutionHeight < expected.Height || got.NetworkID != hex.EncodeToString(expected.NetworkID[:]) ||
-		got.GenesisSupply != strconv.FormatUint(expected.GenesisSupply, 10) ||
-		got.BurnedFees != strconv.FormatUint(expected.BurnedFees, 10) || len(got.UTXOs) != len(expected.UTXOs) {
+		got.GenesisSupply != expected.GenesisSupply.String() ||
+		got.BurnedFees != expected.BurnedFees.String() || len(got.UTXOs) != len(expected.UTXOs) {
 		t.Fatalf("reported durable state disagrees with authenticated replay at height %d", expected.Height)
 	}
 	if got.ExecutionHeight == expected.Height && got.AppHash != hex.EncodeToString(expected.AppHash[:]) {
@@ -590,7 +590,7 @@ func checkState(t *testing.T, got abciapp.StateSnapshot, expected utxo.Snapshot)
 		}
 		seen[outpoint] = struct{}{}
 		output, exists := expected.UTXOs[outpoint]
-		if !exists || record.Amount != strconv.FormatUint(output.Amount, 10) ||
+		if !exists || record.Amount != output.Amount.String() ||
 			record.OwnerID != hex.EncodeToString(output.OwnerID[:]) || record.ConditionType != output.ConditionType {
 			t.Fatalf("reported output does not match authenticated replay: %+v", record)
 		}
@@ -605,9 +605,31 @@ func compareOutputs(t *testing.T, got, expected abciapp.StateSnapshot) {
 	}
 }
 
-func requireFees(t *testing.T, state abciapp.StateSnapshot, amount uint64) {
+func requireFees(t *testing.T, state abciapp.StateSnapshot, amount utxo.Amount) {
 	t.Helper()
-	if state.BurnedFees != strconv.FormatUint(amount, 10) {
-		t.Fatalf("burned fees: %s, want %d", state.BurnedFees, amount)
+	if state.BurnedFees != amount.String() {
+		t.Fatalf("burned fees: %s, want %s", state.BurnedFees, amount)
 	}
+}
+
+func testQBTC(t *testing.T, coins uint64) utxo.Amount {
+	t.Helper()
+	amount, err := utxo.ParseQBTC(strconv.FormatUint(coins, 10))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return amount
+}
+
+func testChange(t *testing.T, input, payment, fee utxo.Amount) utxo.Amount {
+	t.Helper()
+	cost, err := payment.Add(fee)
+	if err != nil {
+		t.Fatal(err)
+	}
+	change, err := input.Sub(cost)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return change
 }

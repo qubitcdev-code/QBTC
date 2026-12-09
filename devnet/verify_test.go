@@ -61,7 +61,7 @@ func TestFullCommitVerification(t *testing.T) {
 
 func verifierFixture(t *testing.T) (*Verifier, map[string]cometml.PrivKey) {
 	t.Helper()
-	raw, err := os.ReadFile("../genesis/testdata/devnet-v0.1.json")
+	raw, err := os.ReadFile("../genesis/testdata/devnet-v2.json")
 	if err != nil {
 		t.Fatal(err)
 	}
