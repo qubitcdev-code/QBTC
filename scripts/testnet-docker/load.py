@@ -194,6 +194,34 @@ def audit(binary, manifest, nodes, chain_id, confirmed, baseline, inputs, out):
     return data
 
 
+def verify_outage_confirmations(nodes, confirmed, restarts):
+    for restart in restarts:
+        online = [node for node in nodes if node["name"] != restart["node"]]
+        expected_signers = sorted(node["validator_address"] for node in online)
+        successors = defaultdict(int)
+        for tx in confirmed:
+            height = tx["height"] + 1
+            if (restart["stopped_at"] <= tx["confirmed_at"] < restart["start_requested_at"]
+                    and height > restart["height_at_stop"]):
+                successors[height] += 1
+
+        proofs = []
+        for height, count in sorted(successors.items()):
+            commit = load.rpc(online[0], "commit", height=height)["signed_header"]["commit"]
+            assert int(commit["height"]) == height
+            signers = sorted(signature["validator_address"].lower() for signature in commit["signatures"]
+                             if int(signature["block_id_flag"]) == 2)
+            if signers == expected_signers:
+                proofs.append({"height": height, "block_hash": commit["block_id"]["hash"].lower(),
+                               "signers": signers, "confirmed_transfers": count})
+        restart["offline_successors"] = proofs
+        restart["confirmed_while_offline"] = sum(proof["confirmed_transfers"] for proof in proofs)
+        if not proofs:
+            raise RuntimeError(f'{restart["node"]}: no transfer confirmed by the three validators during the outage')
+        assert restart["new_pid"] != restart["old_pid"]
+        assert restart["height_after"] >= restart["restart_height"]
+
+
 @contextmanager
 def lock(chain):
     with (chain / ".load.lock").open("a") as handle:
@@ -248,12 +276,15 @@ def rehearse(chain, archive, planner, quick):
         assert row["rpc"] == f'http://{networks[network]["IPAddress"]}:26657'
         status = load.rpc(row, "status")
         assert status["node_info"]["network"] == chain_id
+        validator_address = status["validator_info"]["address"].lower()
+        assert validator_address == row["validator_address"]
         node = {"name": f"validator-{index}", "id": status["node_info"]["id"], "container": row["name"],
                 "container_id": row["id"], "home": Path(row["home"]), "rpc": row["rpc"],
-                "active": True, "log_path": current["LogPath"]}
+                "active": True, "log_path": current["LogPath"], "validator_address": validator_address}
         node["process"] = DockerProcess(node)
         nodes.append(node)
     assert len({node["id"] for node in nodes}) == 4
+    assert len({node["validator_address"] for node in nodes}) == 4
     out = Path(tempfile.mkdtemp(prefix="load-", dir=chain))
     print(f"DOCKER_LOAD_DIR={out}", flush=True)
     records = {"status": "FAIL", "candidate": origin["build"], "chain_id": chain_id, "archive_sha256": origin["archive_sha256"],
@@ -271,11 +302,7 @@ def rehearse(chain, archive, planner, quick):
                                       read_log_sizes=read_log_sizes)
         load.summarize(out, records, confirmed, schedule)
         records["audit"] = audit(binary, manifest, nodes, chain_id, confirmed, baseline, inputs, out)
-        for restart in records["restarts"]:
-            stop = restart["stopped_at"]
-            start = restart["start_requested_at"]
-            restart["confirmed_while_offline"] = sum(stop <= tx["confirmed_at"] < start for tx in confirmed)
-            assert restart["confirmed_while_offline"] > 0 and restart["new_pid"] != restart["old_pid"]
+        verify_outage_confirmations(nodes, confirmed, records["restarts"])
         assert all(value >= 0 for value in records["log_growth_bytes"].values())
         records["status"] = "PASS"
     except (Exception, KeyboardInterrupt) as error:

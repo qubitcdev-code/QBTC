@@ -123,23 +123,27 @@ def run_workload(nodes, lanes, out, chain_id, records, schedule, *,
                 node['active'] = False
                 node['process'].terminate()
                 recovering['stop'] = time.monotonic() - started
+                recovering['height_at_stop'] = max(status(peer, chain_id)[0] for peer in nodes if peer['active'])
                 append(restart_log, {'event':'stopped','node':node['name'],
-                                     'elapsed_seconds':round(recovering['stop'],3),'pid':recovering['old_pid']})
+                                     'elapsed_seconds':round(recovering['stop'],3),'pid':recovering['old_pid'],
+                                     'height_at_stop':recovering['height_at_stop']})
             if recovering:
                 node = recovering['node']
                 if 'start' not in recovering and elapsed >= recovering['stop'] + DOWNTIME:
                     assert node['process'].poll() == 0, f'{node["name"]} failed to stop cleanly'
+                    recovering['restart_height'] = max(status(peer, chain_id)[0] for peer in nodes if peer['active'])
                     recovering['start'] = time.monotonic() - started
                     start_process(node)
                     node['active'] = False
                     append(restart_log, {'event':'restarting','node':node['name'],
                                          'elapsed_seconds':round(recovering['start'],3),'pid':node['process'].pid})
-                if 'start' in recovering and synced(node, chain_id, tip_scanned):
+                if 'start' in recovering and synced(node, chain_id, recovering['restart_height']):
                     elapsed = time.monotonic() - started
                     node['active'] = True
                     height, _ = status(node, chain_id)
                     event = {'event':'recovered','node':node['name'],'elapsed_seconds':round(elapsed,3),'old_pid':recovering['old_pid'],
                              'new_pid':node['process'].pid,'height_before':recovering['height_before'],'height_after':height,
+                             'height_at_stop':recovering['height_at_stop'],'restart_height':recovering['restart_height'],
                              'stopped_at':round(recovering['stop'],4),'start_requested_at':round(recovering['start'],4),
                              'offline_seconds':round(recovering['start']-recovering['stop'],3),
                              'catch_up_seconds':round(elapsed-recovering['start'],3)}
