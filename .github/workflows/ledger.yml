@@ -26,6 +26,10 @@ jobs:
       - run: go test -race -count=1 ./...
       - run: python3 scripts/check-transaction-vector.py
       - run: python3 scripts/check-genesis-vector.py
+      - name: Check testnet genesis handoff
+        run: |
+          go build -o "$RUNNER_TEMP/qbtc-node-handoff" ./cmd/qbtc-node
+          python3 scripts/check-testnet-handoff.py --bin "$RUNNER_TEMP/qbtc-node-handoff"
       - run: sh scripts/test-storage-faults.sh
       - run: go test -tags='devnet_integration devnet_fault_matrix' -run '^$' ./devnet
       - run: go test -race -tags=devnet_integration -run '^(TestFourValidators|TestCommitCrashRecovery|TestGenesisCrashRecovery|TestObserverStartSyncAndRestart|TestValidatorBinaryNetwork|TestTransferBinaryNetwork)$' -count=1 -timeout=6m -v ./devnet

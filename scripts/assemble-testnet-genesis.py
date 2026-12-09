@@ -42,19 +42,19 @@ def endpoint(value):
     require(1 <= port <= 65535, "endpoint port must be between 1 and 65535")
     if host.startswith("["):
         address = ipaddress.IPv6Address(host[1:-1])
-        require(not (address.is_unspecified or address.is_multicast), "endpoint must be a unicast address")
-        return f"[{address.compressed}]:{port}"
-    host = host.lower().removesuffix(".")
-    try:
-        address = ipaddress.IPv4Address(host)
-    except ipaddress.AddressValueError:
-        require(len(host) <= 253 and not re.fullmatch(r"[0-9.]+", host) and all(
-            re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", label) for label in host.split(".")
-        ), "endpoint must use a valid DNS name or IP address")
+        address = address.ipv4_mapped or address
     else:
-        require(not (address.is_unspecified or address.is_multicast or int(address) == 0xFFFFFFFF),
-                "endpoint must be a unicast address")
-    return f"{host}:{port}"
+        host = host.lower().removesuffix(".")
+        try:
+            address = ipaddress.IPv4Address(host)
+        except ipaddress.AddressValueError:
+            require(len(host) <= 253 and not re.fullmatch(r"[0-9.]+", host) and all(
+                re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", label) for label in host.split(".")
+            ), "endpoint must use a valid DNS name or IP address")
+            return f"{host}:{port}"
+    require(not (address.is_unspecified or address.is_multicast or address == ipaddress.IPv4Address("255.255.255.255")),
+            "endpoint must be a unicast address")
+    return f"[{address.compressed}]:{port}" if address.version == 6 else f"{address}:{port}"
 
 
 def public_operators(entries):

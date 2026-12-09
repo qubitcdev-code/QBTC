@@ -4,7 +4,7 @@ Use the [signed wire v2 candidate](public-testnet-readiness-v2.md) and a checkou
 
 ## Collect the public inputs
 
-Obtain one `validator-public.json` from each of the four operators and confirm their peer endpoints separately. Use a DNS name, IPv4 address, or bracketed IPv6 address with an explicit TCP port. Confirm that each endpoint is reachable from the other operators before the shared launch. The assembly command validates the format and checks for duplicates without connecting to the endpoints.
+Obtain one `validator-public.json` from each of the four operators and confirm their peer endpoints separately. Use a DNS name, IPv4 address, or bracketed IPv6 address with an explicit TCP port. Confirm that each endpoint is reachable from the other operators before the shared launch. The assembly command validates the format and checks for duplicates without connecting to the endpoints. IPv4-mapped IPv6 addresses are normalized to their IPv4 form.
 
 Agree on the UTC genesis time, in whole seconds, and the test wallet allocations. Save allocations as a JSON array with `owner_id`, `condition_type`, and `amount` fields. Use condition type `1` and atomic-unit amounts as decimal strings. Obtain each owner ID from its independently provisioned wallet. Allocation order is part of genesis and must remain the same.
 
