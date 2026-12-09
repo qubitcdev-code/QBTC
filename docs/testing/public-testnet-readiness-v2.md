@@ -62,7 +62,7 @@ Compare the replay and snapshot receipts for chain ID, height, block hash, AppHa
 
 ## v0.2.0-testnet.5 rehearsal
 
-The v0.2.0-testnet.5 archives include the [shared-genesis assembler and operator guide](testnet-shared-genesis.md). The reviewed source was `e4e30fd4034f3cf9ed61ecd11097b4caa1139498`. The [Ledger workflow](https://github.com/qubitcdev-code/QBTC/actions/runs/48324389957) and [hosted Linux package job](https://github.com/qubitcdev-code/QBTC/actions/runs/48324851002/job/148377039932) passed. In both recorded [release attempts](https://github.com/qubitcdev-code/QBTC/actions/runs/48324851002), the macOS task timed out before runner assignment and the two-archive provenance job was skipped.
+The v0.2.0-testnet.5 archives include the [shared-genesis assembler and operator guide](testnet-shared-genesis.md). The reviewed source was `e4e30fd4034f3cf9ed61ecd11097b4caa1139498`. The [Ledger workflow](https://github.com/qubitcdev-code/QBTC/actions/runs/48324389957) and [hosted Linux package job](https://github.com/qubitcdev-code/QBTC/actions/runs/48324851002/job/148377039932) passed. In the first three [release attempts](https://github.com/qubitcdev-code/QBTC/actions/runs/48324851002/attempts/3), the macOS task timed out before runner assignment and the two-archive provenance job was skipped.
 
 | Target | SHA-256 of the tested archive | Evidence |
 | --- | --- | --- |
