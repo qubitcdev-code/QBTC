@@ -1,0 +1,118 @@
+name: Frozen testnet.5 provenance recovery
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/testnet-5-provenance.yml'
+      - 'docs/testing/testnet-5-provenance.md'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CANDIDATE_VERSION: v0.2.0-testnet.5
+  CANDIDATE_SOURCE: e4e30fd4034f3cf9ed61ecd11097b4caa1139498
+  LINUX_SHA256: f6cf1de47853ebabac2f41a7929a5c4d4234994cd36a5902e9dbc0cd5c7f891d
+  DARWIN_SHA256: 1aedfc602310ee054ac9ded8807fbe1a2ae1bf3ac50fbd106abfae764c599efb
+
+jobs:
+  rebuild:
+    name: Rebuild and verify the frozen archive pair
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ env.CANDIDATE_SOURCE }}
+          persist-credentials: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+        with:
+          go-version: '1.27.4'
+          cache: false
+      - name: Rebuild both archives twice and check their pinned digests
+        shell: bash
+        run: |
+          test "$(git rev-parse HEAD)" = "$CANDIDATE_SOURCE"
+          for target in linux-amd64 darwin-arm64; do
+            archive="qbtc-node-$CANDIDATE_VERSION-$target.tar"
+            python3 scripts/package-testnet.py --version "$CANDIDATE_VERSION" --source "$CANDIDATE_SOURCE" \
+              --target "$target" --output "$RUNNER_TEMP/package"
+            python3 scripts/package-testnet.py --version "$CANDIDATE_VERSION" --source "$CANDIDATE_SOURCE" \
+              --target "$target" --output "$RUNNER_TEMP/rebuild"
+            cmp "$RUNNER_TEMP/package/$archive" "$RUNNER_TEMP/rebuild/$archive"
+            cmp "$RUNNER_TEMP/package/$archive.sha256" "$RUNNER_TEMP/rebuild/$archive.sha256"
+          done
+          cd "$RUNNER_TEMP/package"
+          sha256sum --check --strict ./*.tar.sha256
+          printf '%s  %s\n' "$LINUX_SHA256" "qbtc-node-$CANDIDATE_VERSION-linux-amd64.tar" \
+            "$DARWIN_SHA256" "qbtc-node-$CANDIDATE_VERSION-darwin-arm64.tar" | sha256sum --check --strict
+      - name: Exercise the verified Linux archive
+        shell: bash
+        run: |
+          name="qbtc-node-$CANDIDATE_VERSION-linux-amd64"
+          mkdir "$RUNNER_TEMP/unpacked"
+          tar -xf "$RUNNER_TEMP/package/$name.tar" -C "$RUNNER_TEMP/unpacked"
+          unpacked="$RUNNER_TEMP/unpacked/$name"
+          binary="$unpacked/qbtc-node"
+          "$binary" version | jq -e --arg version "$CANDIDATE_VERSION" --arg source "$CANDIDATE_SOURCE" \
+            '.version == $version and .revision == $source'
+          python3 scripts/check-testnet-handoff.py --bin "$binary" --operator-root "$unpacked"
+          QBTC_TEST_NODE_BINARY="$binary" QBTC_TEST_TRANSFER_COLLECTOR="$unpacked/scripts/collect-testnet-transfer.py" \
+            go test -tags=devnet_integration -run '^TestTransferBinaryNetwork$' -count=1 -timeout=4m -v ./devnet
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: testnet.5-rebuilt-archives
+          path: ${{ runner.temp }}/package/
+          if-no-files-found: error
+          retention-days: 30
+
+  attest:
+    name: Attest the verified archives and build input record
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+    needs: rebuild
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
+      attestations: write
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: testnet.5-rebuilt-archives
+          path: candidate
+      - name: Check the archive pair and record the exact build inputs
+        shell: bash
+        run: |
+          cd candidate
+          linux="qbtc-node-$CANDIDATE_VERSION-linux-amd64.tar"
+          darwin="qbtc-node-$CANDIDATE_VERSION-darwin-arm64.tar"
+          printf '%s  %s\n' "$LINUX_SHA256" "$linux" "$DARWIN_SHA256" "$darwin" | sha256sum --check --strict
+          jq -n --arg version "$CANDIDATE_VERSION" --arg source "$CANDIDATE_SOURCE" \
+            --arg workflow "$GITHUB_SHA" --arg linux "$linux" --arg linux_sha "$LINUX_SHA256" \
+            --arg darwin "$darwin" --arg darwin_sha "$DARWIN_SHA256" \
+            '{version: $version, package_source_revision: $source, workflow_revision: $workflow,
+              build_runner: "GitHub-hosted Ubuntu 24.04",
+              archive_sha256: {($linux): $linux_sha, ($darwin): $darwin_sha}}' > build-inputs.json
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        id: provenance
+        with:
+          subject-path: |
+            candidate/qbtc-node-v0.2.0-testnet.5-linux-amd64.tar
+            candidate/qbtc-node-v0.2.0-testnet.5-darwin-arm64.tar
+            candidate/build-inputs.json
+      - name: Retain the signed build record
+        shell: bash
+        env:
+          BUNDLE_PATH: ${{ steps.provenance.outputs.bundle-path }}
+        run: cp "$BUNDLE_PATH" candidate/candidate.attestations.jsonl
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: testnet.5-build-provenance
+          path: |
+            candidate/build-inputs.json
+            candidate/candidate.attestations.jsonl
+          if-no-files-found: error
+          retention-days: 30
