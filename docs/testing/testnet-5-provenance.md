@@ -4,13 +4,26 @@ The [original packaging workflow](https://github.com/qubitcdev-code/QBTC/actions
 
 ## Verify the pair
 
-Use a successful manual run of the [recovery workflow on main](https://github.com/qubitcdev-code/QBTC/actions/workflows/testnet-5-provenance.yml). Obtain the two archives and their sidecars from `testnet.5-rebuilt-archives`, and `build-inputs.json` and `candidate.attestations.jsonl` from `testnet.5-build-provenance`. Set `workflow_revision` to the reviewed main commit shown in that run. This identifies the signing workflow revision. The frozen archive source revision is recorded in the signed build inputs.
+### Verify and extract the archives
 
-Run the checks in the directory containing the downloaded files.
+Sign in to GitHub and download the archives and build provenance from [run 48356625624, attempt 1](https://github.com/qubitcdev-code/QBTC/actions/runs/48356625624/attempts/1). If you already have the archives and proof files from the maintainer, run the verification commands below in that directory. Keep both archives, their checksum sidecars, `build-inputs.json`, and `candidate.attestations.jsonl` together.
 
 ```sh
 set -eu
-test -n "${workflow_revision:?set the reviewed workflow commit}"
+run_id=48356625624
+download_dir=$(mktemp -d)
+gh run download "$run_id" --repo qubitcdev-code/QBTC \
+  --name testnet.5-rebuilt-archives --dir "$download_dir"
+gh run download "$run_id" --repo qubitcdev-code/QBTC \
+  --name testnet.5-build-provenance --dir "$download_dir"
+cd "$download_dir"
+```
+
+The workflow commit below identifies the GitHub signer. The signed build inputs identify the frozen archive source commit.
+
+```sh
+set -eu
+workflow_revision=4e690ae3987756e577c2dcf324a3cefc5a111a2c
 shasum -a 256 -c qbtc-node-v0.2.0-testnet.5-linux-amd64.tar.sha256
 shasum -a 256 -c qbtc-node-v0.2.0-testnet.5-darwin-arm64.tar.sha256
 for file in qbtc-node-v0.2.0-testnet.5-linux-amd64.tar \
@@ -31,6 +44,21 @@ jq -e --arg workflow "$workflow_revision" '
       "1aedfc602310ee054ac9ded8807fbe1a2ae1bf3ac50fbd106abfae764c599efb"
   }
 ' build-inputs.json
+```
+
+Choose your platform after verification. The example selects Apple Silicon. Use `linux-amd64` for Linux x86-64.
+
+```sh
+set -eu
+target=darwin-arm64
+name="qbtc-node-v0.2.0-testnet.5-$target"
+tar -xf "$name.tar"
+jq -e --arg target "$target" '
+  .version == "v0.2.0-testnet.5"
+  and .revision == "e4e30fd4034f3cf9ed61ecd11097b4caa1139498"
+  and .target == $target
+' "$name/BUILD-INFO.json"
+"./$name/qbtc-node" version
 ```
 
 The release gate for independent operators remains tracked in [Issue #24](https://github.com/qubitcdev-code/QBTC/issues/24).
