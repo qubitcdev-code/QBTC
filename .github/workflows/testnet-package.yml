@@ -24,7 +24,7 @@ jobs:
           - target: linux-amd64
             runner: ubuntu-24.04
           - target: darwin-arm64
-            runner: macos-15
+            runner: xcode-27
     env:
       PACKAGE_VERSION: ${{ github.event_name == 'pull_request' && format('v0.2.0-testnet.{0}', github.run_id) || inputs.version }}
       PACKAGE_TARGET: ${{ matrix.target }}
