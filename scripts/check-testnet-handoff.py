@@ -17,9 +17,11 @@ def write(path, data):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bin", type=Path, required=True)
+    parser.add_argument("--operator-root", type=Path, default=Path(__file__).resolve().parents[1],
+                        help="source checkout or extracted operator archive")
     args = parser.parse_args()
-    script = Path(__file__).resolve().with_name("assemble-testnet-genesis.py")
-    template = script.parent.parent / "genesis/testdata/devnet-v2.json"
+    script = args.operator_root / "scripts/assemble-testnet-genesis.py"
+    template = args.operator_root / "genesis/testdata/devnet-v2.json"
     manifest = json.loads(template.read_text())
     roster = {
         "genesis_time": manifest["genesis_time"],
