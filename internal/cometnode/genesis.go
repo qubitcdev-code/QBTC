@@ -4,7 +4,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"path/filepath"
 
 	dbm "github.com/cometbft/cometbft-db"
 	cmtjson "github.com/cometbft/cometbft/libs/json"
@@ -16,15 +15,12 @@ import (
 // CheckStoredGenesis checks the node CLI's GoLevelDB state before opening its
 // application for writes or loading signing material. A fresh home has no state DB.
 func CheckStoredGenesis(dir string, expected *types.GenesisDoc) error {
-	if _, err := os.Stat(filepath.Join(dir, "state.db")); err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil
-		}
-		return err
-	}
-	db, err := dbm.NewGoLevelDBWithOpts("state", dir, &opt.Options{ReadOnly: true, ErrorIfMissing: true})
+	db, err := openStoredDB("state", dir)
 	if err != nil {
 		return err
+	}
+	if db == nil {
+		return requireEmptyBlockStore(dir)
 	}
 	defer db.Close()
 
@@ -47,9 +43,43 @@ func CheckStoredGenesis(dir string, expected *types.GenesisDoc) error {
 	if err != nil {
 		return err
 	}
-	if !current.IsEmpty() && (current.ChainID != expected.ChainID ||
-		current.ConsensusParams.Version.App != expected.ConsensusParams.Version.App) {
+	if current.IsEmpty() {
+		return requireEmptyBlockStore(dir)
+	}
+	if current.ChainID != expected.ChainID ||
+		current.ConsensusParams.Version.App != expected.ConsensusParams.Version.App {
 		return errors.New("stored consensus state has a different network or application version")
 	}
 	return nil
+}
+
+func openStoredDB(name, dir string) (*dbm.GoLevelDB, error) {
+	db, err := dbm.NewGoLevelDBWithOpts(name, dir, &opt.Options{ReadOnly: true, ErrorIfMissing: true})
+	// LevelDB distinguishes an incomplete empty bootstrap from missing metadata
+	// for an existing database, which it reports as corruption.
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("open stored %s: %w", name, err)
+	}
+	return db, nil
+}
+
+// Retained block data needs initialized consensus state to identify its chain.
+func requireEmptyBlockStore(dir string) error {
+	db, err := openStoredDB("blockstore", dir)
+	if err != nil || db == nil {
+		return err
+	}
+	defer db.Close()
+	entries, err := db.Iterator(nil, nil)
+	if err != nil {
+		return err
+	}
+	defer entries.Close()
+	if entries.Valid() {
+		return errors.New("stored block data has no initialized consensus state")
+	}
+	return entries.Error()
 }
