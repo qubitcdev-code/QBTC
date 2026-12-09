@@ -1,8 +1,10 @@
 # QBTC wire v2 candidate readiness
 
-The current signed wire v2 candidate is `v0.2.0-testnet.3`. The candidate implements 18-decimal amounts and starts from a fresh wire v2 genesis. Use a dedicated data directory. The compatibility boundary is specified in [Devnet v2](../protocol/devnet-v2.md). See the [v0.2.0-testnet.5 rehearsal](#v020-testnet5-rehearsal) for the packaged shared-genesis tools and the pending release checks.
+The current signed wire v2 candidate is [`v0.2.0-testnet.5`](#v020-testnet5-rehearsal). It implements 18-decimal amounts, starts from a fresh wire v2 genesis, and includes shared-genesis tooling. Use a dedicated data directory. The compatibility boundary is specified in [Devnet v2](../protocol/devnet-v2.md). The preceding signed candidate, `v0.2.0-testnet.3`, remains documented below.
 
 ## Package identity
+
+The table below identifies the earlier `v0.2.0-testnet.3` package. Use the [current package record](#v020-testnet5-rehearsal) for `v0.2.0-testnet.5`.
 
 | Field | Value |
 | --- | --- |
@@ -22,7 +24,7 @@ Follow the [package guide](testnet-package.md#verify-and-extract-a-candidate) wi
 
 | Gate | Status | Evidence or required input |
 | --- | --- | --- |
-| Package and provenance | Pass | The two native jobs reproduced their target archives and exercised the packaged binary. The attestation job signed both archive digests for the reviewed main revision. |
+| Package and provenance | Pass | For `v0.2.0-testnet.5`, GitHub-hosted Ubuntu rebuilt both exact archives and signed their digests and build input record. Apple Silicon exercised the matching macOS archive locally. The earlier `v0.2.0-testnet.3` archives passed both hosted native rehearsals and paired provenance. |
 | Wire v2 amounts and compatibility | Pass for the candidate | Use the [precision acceptance procedure](devnet-v2-precision.md) and the [wire v2 specification](../protocol/devnet-v2.md). The native package exercise includes a 25 QBTC transfer and a one-atomic-unit transfer, with exact fees and balances. |
 | Local startup, availability, and recovery | Pass | A single Mac exercised the signed macOS build on loopback and the signed Linux build in Docker. For the Docker procedure and the 30-minute run, see [PR #41](https://github.com/qubitcdev-code/QBTC/pull/41). Use the [quorum matrix](devnet-quorum-matrix.md) for the additional outage cases and the [Ledger CI run](https://github.com/qubitcdev-code/QBTC/actions/runs/48239171203) for crash recovery. |
 | Local observer sync, finality, and state | Pass | A fresh non-signing observer verified the two original transfers on the macOS fixture. The separate Docker observer rehearsal below covers a longer signed history. |
@@ -69,7 +71,11 @@ The v0.2.0-testnet.5 archives include the [shared-genesis assembler and operator
 | Linux amd64 | `f6cf1de47853ebabac2f41a7929a5c4d4234994cd36a5902e9dbc0cd5c7f891d` | The [GitHub Actions archive](https://github.com/qubitcdev-code/QBTC/actions/runs/48324851002/artifacts/16294901975) matched an independent rebuild byte for byte. |
 | macOS arm64 | `1aedfc602310ee054ac9ded8807fbe1a2ae1bf3ac50fbd106abfae764c599efb` | The independent rebuild passed the package handoff and transfer checks on Apple Silicon. |
 
-Local macOS and Linux validators generated matching shared genesis and peer plans. A fresh observer synced from genesis and independently verified the transfer, finality, and AppHash after quorum recovered. The hosted package and paired provenance gates remain pending for this version.
+The [provenance recovery run](https://github.com/qubitcdev-code/QBTC/actions/runs/48356625624/attempts/1) rebuilt both archives on GitHub-hosted Ubuntu and verified that they matched the digests above. The [signing job](https://github.com/qubitcdev-code/QBTC/actions/runs/48356625624/job/148493481416) attested both exact archives and the signed build input record. The signing workflow ran from main revision `4e690ae3987756e577c2dcf324a3cefc5a111a2c`. The archive source revision remains `e4e30fd4034f3cf9ed61ecd11097b4caa1139498`.
+
+Download the [two rebuilt archives and checksum files](https://github.com/qubitcdev-code/QBTC/actions/runs/48356625624/artifacts/16311780986) and the [attestation bundle and build inputs](https://github.com/qubitcdev-code/QBTC/actions/runs/48356625624/artifacts/16311900766). The Actions artifacts are scheduled to expire on January 8, 2027 UTC. Follow the [provenance verification guide](testnet-5-provenance.md#verify-the-pair) using the signing workflow revision above. Both hosted archives matched the originally tested files byte for byte. Offline verification authenticated both archives and the build input record against the GitHub-hosted workflow.
+
+Local macOS and Linux validators generated matching shared genesis and peer plans. A fresh observer synced from genesis and independently verified the transfer, finality, and AppHash after quorum recovered. The macOS archive was exercised on a local Apple Silicon host. The GitHub attestation covers the hosted reproducible build and artifact bytes.
 
 In a private Docker regression using the Linux archive above, all 1,018 scheduled transfers finalized with zero missed slots. The four validators restarted one at a time. During each outage the remaining three validators signed a successor that confirmed pending transfers. After recovery, all four validators independently verified the same state at execution height 1362.
 
