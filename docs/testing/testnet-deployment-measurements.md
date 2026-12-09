@@ -22,6 +22,20 @@ Run the command from the reviewed source checkout. It checks the commit using th
 
 ## Resource samples
 
-During those same windows, periodically record CPU use and resident memory for each running node process. Use the same interval and sampling method across comparable runs. For example, record a timestamp and the output of `ps -p "$pid" -o pid=,pcpu=,rss=,etime=` on the operator's host. Record RSS in KiB and retain the original samples. Keep startup and catch-up samples with their corresponding event times.
+Sample each node during the confirmation and catch-up windows. Record readings at the beginning and end of each window and at a fixed interval in between. Keep the UTC timestamps with the monotonic event times, target execution height, and proof for that window. Use the same sampling interval and method across comparable runs.
+
+For a node that writes to an append-only log file, set `pid` to the node process ID, `node_home` to the directory passed to `--home`, and `node_log` to the file receiving the node logs. Run the sample commands on the node host.
+
+```sh
+date -u '+time_utc=%Y-%m-%dT%H:%M:%SZ'
+LC_ALL=C ps -p "$pid" -o pid=,pcpu=,rss=,etime=
+wc -c < "$node_log"
+du -sk "$node_home/data"
+```
+
+Retain the raw samples. Read the process fields as PID, CPU percentage reported by the host's `ps`, resident memory in KiB, and elapsed process time. Record the host or container sampling method and its CPU denominator. If the host's `ps` lacks these fields, use the local process monitor or, on Linux, sample process CPU time and RSS from `/proc`. If the process restarts, record the old and new PIDs and the restart times, and keep samples from both runs. For a fresh home where the data directory or log file does not yet exist, record an absent file or directory as a zero baseline. Mark unreadable or missing samples during operation as incomplete.
+
+- For logs, report the start and end byte counts and their difference. If logs rotate, include bytes added to each segment before compression or deletion. If a log collector replaces the file, measure the bytes it records for this node during the window and document the method. If bytes from some segments are unavailable, mark the result incomplete.
+- For chain data, report the start and end allocated KiB and their difference from `du -sk`. This covers the ledger and consensus data under `data`. Record any pruning or compaction during the window because it affects the net change. If the log file is stored under `data`, record that overlap.
 
 Record a failed or unfinished measurement as FAIL or PENDING in [Issue #24](https://github.com/qubitcdev-code/QBTC/issues/24). Measurements from disposable local fixtures establish the procedure. Use deployment results for the public testnet gate.
