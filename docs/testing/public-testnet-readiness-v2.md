@@ -157,3 +157,24 @@ All four testnet.6 instances authenticated identical snapshots at execution heig
 After the timed load, a fresh native Apple Silicon observer using the signed testnet.6 macOS archive synced from genesis to height 1454 in 56.633 seconds. The observer had voting power zero. Its independent execution through the audit height took 18.038 seconds. It authenticated the same AppHash, results hash, and fee state, and matched all 1,018 transport hashes at their recorded heights.
 
 To reproduce the local run, follow the [Docker workload procedure](devnet-v2-docker.md#run-the-regression). In a disposable copy of the harness, set the bootstrap candidate version, source, archive digest, and image version label to the values above. Start a fresh [observer](testnet-observer.md#start-and-verify) against the fixture, then verify the retained checkpoint at the recorded test height using both genesis replay and snapshot authentication. Use loopback tunnels for the local observer RPC and peer connection when crossing the guest boundary. Record the manifest digest, timing, four receipts, and accounting before stopping the fixture.
+
+### Signed candidate quorum recovery
+
+The [full-duration validator matrix](devnet-quorum-matrix.md#run) passed all ten scenarios with the signed testnet.6 Apple Silicon binary selected through `QBTC_TEST_NODE_BINARY`. The matrix used the archive and source revision above. It initialized and restarted the same candidate binary through its normal command line on one Mac, using a fresh isolated four-validator network for every case.
+
+| Case | Survivor height observation, seconds | First confirmed and anchored transfer, seconds | Agreed final execution height | Final validator catch-up and verification, seconds |
+| --- | ---: | ---: | ---: | ---: |
+| `offline-1` | Single outage | 6.821 | 8 | 3.034 |
+| `offline-2` | Single outage | 6.847 | 8 | 2.866 |
+| `offline-3` | Single outage | 2.586 | 8 | 2.313 |
+| `offline-4` | Single outage | 6.751 | 8 | 1.806 |
+| `pair-1-2` | 60.019 | 10.151 | 11 | 3.147 |
+| `pair-1-3` | 60.017 | 9.290 | 11 | 2.706 |
+| `pair-1-4` | 60.021 | 7.448 | 10 | 2.138 |
+| `pair-2-3` | 60.026 | 5.424 | 10 | 2.506 |
+| `pair-2-4` | 60.017 | 4.714 | 11 | 2.584 |
+| `pair-3-4` | 60.024 | 4.980 | 11 | 2.232 |
+
+All six two-validator pairs held both surviving endpoints at their authenticated heights during the 60-second observation after a 10-second drain. The fresh transfer entered a survivor's mempool during the stall. Restoring the third validator with its existing signer and ledger files finalized that exact queued transfer at zero fee, then finalized a fresh fee-bearing transfer. Restoring the fourth produced agreeing block hashes, AppHash, results commitments, UTXOs, and burned fees across all four local validators. For single outages, the first-transfer interval starts after shutdown. For pair outages, it starts before restarting the third validator. The intervals include observing the signed successor.
+
+The source integration fixture also passed its single-outage and quorum-loss smoke cases with the override unset. Keep the JSON event log with the archive identity, per-case transport hashes, and authenticated state commitments. See [Issue #65](https://github.com/qubitcdev-code/QBTC/issues/65).
