@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"maps"
 	"math/bits"
 	"os"
@@ -215,7 +216,7 @@ func TestOrderedExecution(t *testing.T) {
 	body := Body{
 		NetworkID: f.genesis.NetworkID,
 		Inputs:    []Outpoint{{TxID: parentID, Index: 1}, {TxID: parentID, Index: 0}},
-		Outputs:   []Output{f.bob.output(testCoins(99))},
+		Outputs:   []Output{f.bob.output(testCoins(98)), f.alice.output(testCoins(1))},
 	}
 	child := signed(t, body, prev, []testKey{f.alice, f.bob}, SpendContext, false)
 	invalidChild := signed(t, body, prev, []testKey{f.alice, f.bob}, "wrong", false)
@@ -267,12 +268,57 @@ func TestOrderedExecution(t *testing.T) {
 		t.Fatal(err)
 	}
 	after := snapshot(t, l)
-	if after.BurnedFees != testCoins(1) || len(after.UTXOs) != 1 ||
-		after.UTXOs[Outpoint{TxID: childID}] != body.Outputs[0] {
+	want := map[Outpoint]Output{
+		{TxID: childID, Index: 0}: body.Outputs[0],
+		{TxID: childID, Index: 1}: body.Outputs[1],
+	}
+	if after.BurnedFees != testCoins(1) || !maps.Equal(after.UTXOs, want) {
 		t.Fatalf("unexpected post-state %+v", after)
 	}
 	if err := l.CheckTransaction(parent); !errors.Is(err, ErrInput) {
 		t.Fatalf("rebroadcast of spent output: %v", err)
+	}
+}
+
+func TestAppHashIndependentOfOutputInsertionOrder(t *testing.T) {
+	f := newFixture()
+	f.genesis.Allocations = []Output{f.alice.output(testCoins(6)), f.bob.output(testCoins(9))}
+	paymentA := f.bob.output(testCoins(5))
+	paymentB := f.alice.output(testCoins(7))
+	a := signed(t, Body{
+		NetworkID: f.genesis.NetworkID, Inputs: []Outpoint{f.input}, Outputs: []Output{paymentA},
+	}, f.genesis.Allocations[:1], []testKey{f.alice}, SpendContext, false)
+	b := signed(t, Body{
+		NetworkID: f.genesis.NetworkID, Inputs: []Outpoint{{TxID: f.input.TxID, Index: 1}}, Outputs: []Output{paymentB},
+	}, f.genesis.Allocations[1:], []testKey{f.bob}, SpendContext, false)
+	dir := t.TempDir()
+	states := make([]Snapshot, 0, 2)
+	for i, transactions := range [][][]byte{{a, b}, {b, a}} {
+		path := filepath.Join(dir, fmt.Sprintf("ledger-%d.db", i))
+		l := openInitialized(t, path, f.genesis)
+		block := Block{Height: 1, Hash: Hash{byte(i + 1)}, Transactions: transactions}
+		commit, err := l.CommitBlock(block)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := l.Close(); err != nil {
+			t.Fatal(err)
+		}
+		reopened, err := Open(path, f.genesis)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { reopened.Close() })
+		saved := snapshot(t, reopened)
+		if saved.AppHash != commit.AppHash || saved.Height != 1 || saved.GenesisSupply != testCoins(15) ||
+			saved.BurnedFees != testCoins(3) || saved.TransactionCount != 2 || saved.LastBlockHash != block.Hash {
+			t.Fatalf("unexpected reopened ledger state: %+v", saved.State)
+		}
+		states = append(states, saved)
+	}
+
+	if states[0].AppHash != states[1].AppHash || !maps.Equal(states[0].UTXOs, states[1].UTXOs) || len(states[0].UTXOs) != 2 {
+		t.Fatal("reversing independent transaction order changed the committed state")
 	}
 }
 
