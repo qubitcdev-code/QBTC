@@ -21,6 +21,23 @@ The test output identifies each scenario, observation time, transfer body and tr
 
 The full matrix uses loopback processes. The public testnet also requires an independent rehearsal from an approved candidate binary and agreed genesis across operator hosts.
 
+## Retain checkpoints for offline verification
+
+Set `QBTC_MATRIX_EVIDENCE_DIR` to an absolute path to a new, empty directory outside the checkout before running the matrix. Each completed case writes one JSON file after the final four-way agreement check. The harness refuses to overwrite an existing case file.
+
+Each record contains its canonical public genesis manifest and the authenticated baseline transfer. A single-validator record also contains the transfer finalized with three running validators. A two-validator record includes the queued transfer and the fresh transfer finalized after quorum returned. Each checkpoint includes the submitted bytes, the full block and its commit, the signed successor, ordered ABCI results, and a complete UTXO snapshot. The files contain public chain data. Keep the package and harness revisions, the archive SHA-256, and the original JSON test log alongside them.
+
+With the fixture nodes stopped, run the verifier from the same reviewed harness checkout. Go and its pinned dependencies must already be available locally.
+
+```sh
+go_bin="$(go env GOROOT)/bin/go"
+QBTC_MATRIX_EVIDENCE_DIR="$evidence_dir" GOTOOLCHAIN=local GOPROXY=off GOSUMDB=off \
+  "$go_bin" test -tags='devnet_integration devnet_fault_matrix' \
+  -run '^TestVerifyRetainedMatrixEvidence$' -count=1 -v ./devnet
+```
+
+The verifier requires all ten case files with distinct authenticated network IDs. It checks commit signatures, the exact transaction bytes and inclusion, the signed successor's AppHash and results hash, each checkpoint's complete UTXO transition, and cumulative burned fees. It uses the embedded manifest as the validator trust anchor. Keep the original evidence file digests through a trusted channel to identify the same local test networks when verifying elsewhere. Use the matrix log for the observed timing and node availability evidence.
+
 ## P2P partitions
 
 The [partition rehearsal](../../scripts/testnet-partition.py) keeps four signed candidate validators running on loopback and switches the TCP relays between their P2P listeners. Each validator retains its original process, data, and signer identity through both partitions. Run it from the repository root with Python 3.9 or newer on a host that permits loopback listeners.

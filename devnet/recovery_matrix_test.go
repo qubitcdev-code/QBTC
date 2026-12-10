@@ -48,7 +48,7 @@ func TestFourValidatorRecoveryMatrix(t *testing.T) {
 	}
 }
 
-func startMatrixNetwork(t *testing.T, binary string) (*genesis.Manifest, *Verifier, []*localNode, utxo.Hash, utxo.Snapshot) {
+func startMatrixNetwork(t *testing.T, binary string) (*genesis.Manifest, *Verifier, []*localNode, utxo.Hash, matrixTransfer) {
 	t.Helper()
 	var manifest *genesis.Manifest
 	var validators []*localNode
@@ -69,7 +69,7 @@ func startMatrixNetwork(t *testing.T, binary string) (*genesis.Manifest, *Verifi
 	for _, validator := range validators {
 		verifyAnchor(t, validator, verifier, baseline)
 	}
-	return manifest, verifier, validators, txID, baseline
+	return manifest, verifier, validators, txID, matrixTransfer{raw, baseline}
 }
 
 func startMatrixValidator(t *testing.T, binary string, validator *localNode) {
@@ -94,8 +94,8 @@ func testOneValidatorOffline(t *testing.T, binary string, offline int) {
 	}
 
 	input := utxo.Outpoint{TxID: funding, Index: 1}
-	raw := matrixSpend(t, manifest.NetworkID(), input, baseline.UTXOs[input], 1, 2, testQBTC(t, 7), testQBTC(t, 1))
-	confirmed := confirmMatrixTransfer(t, manifest, verifier, active, baseline, raw, testQBTC(t, 1), stopped, 60*time.Second)
+	raw := matrixSpend(t, manifest.NetworkID(), input, baseline.state.UTXOs[input], 1, 2, testQBTC(t, 7), testQBTC(t, 1))
+	confirmed := confirmMatrixTransfer(t, manifest, verifier, active, baseline.state, raw, testQBTC(t, 1), stopped, 60*time.Second)
 	restarted := time.Now()
 	startMatrixValidator(t, binary, validators[offline])
 	verifyMatrixAgreement(t, manifest, verifier, validators, confirmed)
@@ -104,6 +104,7 @@ func testOneValidatorOffline(t *testing.T, binary string, offline int) {
 	}
 	t.Logf("validator %d restarted and matched the signed state at height %d after %s",
 		offline+1, confirmed.Height, time.Since(restarted).Round(time.Millisecond))
+	saveMatrixEvidence(t, manifest, validators[0], baseline, matrixTransfer{raw, confirmed})
 }
 
 func testQuorumLossPair(t *testing.T, binary string, first, second int) {
@@ -119,12 +120,12 @@ func testQuorumLossPair(t *testing.T, binary string, first, second int) {
 	}
 
 	bobInput := utxo.Outpoint{TxID: funding}
-	pending := matrixSpend(t, manifest.NetworkID(), bobInput, baseline.UTXOs[bobInput], 2, 1, testQBTC(t, 2), utxo.Amount{})
+	pending := matrixSpend(t, manifest.NetworkID(), bobInput, baseline.state.UTXOs[bobInput], 2, 1, testQBTC(t, 2), utxo.Amount{})
 	assertMatrixStall(t, verifier, active, pending)
 	restored := time.Now()
 	startMatrixValidator(t, binary, validators[first])
 	active = append(active, validators[first])
-	queued := confirmMatrixTransfer(t, manifest, verifier, active, baseline, pending, utxo.Amount{}, restored, 120*time.Second)
+	queued := confirmMatrixTransfer(t, manifest, verifier, active, baseline.state, pending, utxo.Amount{}, restored, 120*time.Second)
 
 	input := utxo.Outpoint{TxID: funding, Index: 1}
 	raw := matrixSpend(t, manifest.NetworkID(), input, queued.UTXOs[input], 1, 2, testQBTC(t, 3), testQBTC(t, 1))
@@ -137,6 +138,7 @@ func testQuorumLossPair(t *testing.T, binary string, first, second int) {
 	}
 	t.Logf("validators %d and %d recovered and matched state at height %d after %s",
 		first+1, second+1, confirmed.Height, time.Since(caughtUp).Round(time.Millisecond))
+	saveMatrixEvidence(t, manifest, validators[0], baseline, matrixTransfer{pending, queued}, matrixTransfer{raw, confirmed})
 }
 
 func assertMatrixStall(t *testing.T, verifier *Verifier, nodes []*localNode, pending []byte) {
