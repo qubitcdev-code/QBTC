@@ -8,7 +8,7 @@ For `v0.2.0-testnet.5`, use the [testnet.5 verification and extraction procedure
 
 ### Candidates built by the standard package workflow
 
-Use the version, full source revision, and GitHub Actions run ID from the [candidate readiness record](https://github.com/qubitcdev-code/QBTC/blob/main/docs/testing/public-testnet-readiness.md). Sign in to GitHub to download the workflow artifact. Read access to the repository is sufficient. The example selects macOS on Apple Silicon. Use `linux-amd64` for Linux on x86-64.
+Use the version, full source revision, and GitHub Actions run ID from the [wire v2 readiness record](https://github.com/qubitcdev-code/QBTC/blob/main/docs/testing/public-testnet-readiness-v2.md) or the [wire v1 record](https://github.com/qubitcdev-code/QBTC/blob/main/docs/testing/public-testnet-readiness.md). Sign in to GitHub to download the workflow artifact. Read access to the repository is sufficient. The example selects macOS on Apple Silicon. Use `linux-amd64` for Linux on x86-64.
 
 ```sh
 version=RECORDED_CANDIDATE_VERSION

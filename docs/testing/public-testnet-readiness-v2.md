@@ -1,6 +1,6 @@
 # QBTC wire v2 candidate readiness
 
-The latest signed wire v2 package is [`v0.2.0-testnet.6`](#v020-testnet6-rehearsal). It includes the opt-in signed-snapshot sender from [PR #60](https://github.com/qubitcdev-code/QBTC/pull/60). Wire v2 implements 18-decimal amounts and uses its own genesis and dedicated data directory. For compatibility rules, see [Devnet v2](../protocol/devnet-v2.md). Use the record for the archive under test. Earlier signed packages include [`v0.2.0-testnet.5`](#v020-testnet5-rehearsal) and [`v0.2.0-testnet.3`](#package-identity).
+The signed wire v2 baseline for the sustained workload, quorum, and partition rehearsals is [`v0.2.0-testnet.6`](#v020-testnet6-rehearsal). The newer [`v0.2.0-testnet.7` validation package](#v020-testnet7-validation) adds packaged commit measurements. Testnet.6 includes the opt-in signed-snapshot sender from [PR #60](https://github.com/qubitcdev-code/QBTC/pull/60). Wire v2 implements 18-decimal amounts and uses its own genesis and dedicated data directory. For compatibility rules, see [Devnet v2](../protocol/devnet-v2.md). Use the record for the archive under test. Earlier signed packages include [`v0.2.0-testnet.5`](#v020-testnet5-rehearsal) and [`v0.2.0-testnet.3`](#package-identity).
 
 ## Package identity
 
@@ -24,7 +24,7 @@ Follow the [package guide](testnet-package.md#verify-and-extract-a-candidate) wi
 
 | Gate | Status | Evidence or required input |
 | --- | --- | --- |
-| Package and provenance | Pass | For `v0.2.0-testnet.6`, both native package jobs and the paired GitHub attestation passed, and offline verification tied the archives to the reviewed main commit. For `v0.2.0-testnet.5`, GitHub-hosted Ubuntu rebuilt both exact archives and signed their digests and build input record. Apple Silicon exercised the matching macOS archive locally. The earlier `v0.2.0-testnet.3` archives passed both hosted native rehearsals and paired provenance. |
+| Package and provenance | Pass | For `v0.2.0-testnet.7` and `v0.2.0-testnet.6`, both native package jobs and the paired GitHub attestation passed. Offline verification tied each archive pair to its reviewed main commit. For `v0.2.0-testnet.5`, GitHub-hosted Ubuntu rebuilt both exact archives and signed their digests and build input record. Apple Silicon exercised the matching macOS archive locally. The earlier `v0.2.0-testnet.3` archives passed both hosted native rehearsals and paired provenance. |
 | Wire v2 amounts and compatibility | Pass for the candidate | Use the [precision acceptance procedure](devnet-v2-precision.md) and the [wire v2 specification](../protocol/devnet-v2.md). The native package exercise includes a 25 QBTC transfer and a one-atomic-unit transfer, with exact fees and balances. |
 | Local startup, availability, and recovery | Pass | The signed testnet.6 archives passed fresh startup and retained-chain recovery on Apple Silicon and the 30-minute four-validator Docker regression below. For the Docker procedure and the 30-minute run, see [PR #41](https://github.com/qubitcdev-code/QBTC/pull/41). Use the [quorum matrix](devnet-quorum-matrix.md) for the additional outage cases and the [abrupt restart rehearsal](#local-abrupt-restart-with-testnet6) for crash recovery. |
 | Local observer sync, finality, and state | Pass | A fresh non-signing observer independently replayed both testnet.6 transfers from genesis. The separate Docker observer rehearsal below covers a longer wire v2 history. |
@@ -213,3 +213,34 @@ The package workflow runs the same recovery test against the archive it builds o
 go test -race -tags=devnet_integration \
   -run '^(TestCommitCrashRecovery|TestGenesisCrashRecovery)$' -count=1 -timeout=6m -v ./devnet
 ```
+
+## v0.2.0-testnet.7 validation
+
+The standard package workflow built both signed archives from main revision `d56d5244ae21433541e9779d6576d994f7957edc`. [PR #72](https://github.com/qubitcdev-code/QBTC/pull/72) adds `qbtc-node commit-metrics` and updates the bundled [deployment measurement guide](testnet-deployment-measurements.md). The older testnet.6 results above cover its own archive and remain the sustained workload, quorum, and partition baseline.
+
+| Field | Verified value |
+| --- | --- |
+| Main Ledger run | [48478588565](https://github.com/qubitcdev-code/QBTC/actions/runs/48478588565) |
+| Native package rehearsals | [48478694449, attempt 1](https://github.com/qubitcdev-code/QBTC/actions/runs/48478694449/attempts/1) |
+| Paired build attestation | [Job 148921451028](https://github.com/qubitcdev-code/QBTC/actions/runs/48478694449/job/148921451028) |
+| Apple Silicon archive SHA-256 | `2aea683fe0a4d5f5b48dca9776ce33fd444a6bb3fce2410186b6dfab8322035c` ([artifact](https://github.com/qubitcdev-code/QBTC/actions/runs/48478694449/artifacts/16369326976)) |
+| Linux amd64 archive SHA-256 | `d98750692083e9c4c33ca55dc151141844144a49a9c23379aa97b9f20eefb99c` ([artifact](https://github.com/qubitcdev-code/QBTC/actions/runs/48478694449/artifacts/16369147094)) |
+
+Independent builds on the local Mac matched both downloaded archives and checksum sidecars byte for byte. Offline attestation verification checked the repository identity, main ref, source revision, GitHub-hosted signer workflow, and run attempt. It required both measured archive digests as subjects of the same signed statement. Follow the [standard package procedure](testnet-package.md#candidates-built-by-the-standard-package-workflow) with the archive identities above. The Actions artifacts expire on January 9, 2027 UTC. Retain the archive, checksum sidecar, and attestation bundle for each target.
+
+Both hosted jobs used the built archive to authenticate a captured commit, confirm a transfer from genesis through a separate observer, and recover all four validators after SIGKILL. The exact signed Apple Silicon archive passed the same three tests in separate disposable four-validator fixtures on one Mac.
+
+- The measurement fixture authenticated a commit with four block votes at height 3 and measured 13,488 serialized protobuf bytes. A request with the wrong height produced no report.
+- The transfer fixture finalized 25 QBTC at execution height 5. A one-atomic-unit transfer finalized at height 12 with three validators online. After recovery the four validators and observer agreed on AppHash `72eb865ed55e7d6fc68a61ef429885ed6d9f1777f9411b20ac9047f6f0ebf14e` and results hash `6e340b9cffb37a989ca544e6bb780a2c78901d3fb33738768511a30617afa01d`. The sender and recipient balances were 73999999999999999997 and 25000000000000000001 atomic units, with 1000000000000000002 atomic units burned in fees.
+- The abrupt restart fixture retained its original transfer at height 5 across all four SIGKILL exits. Every validator rejected the repeated transaction. A fresh change spend finalized at height 8 with AppHash `beaa062661ea36280050bae904b2187b84a402ea21530ce47f5710ca5c60de24` and 2 QBTC in cumulative burned fees.
+
+Reproduce the three checks from the exact reviewed source revision with `package_dir` set to the absolute path of the verified extraction:
+
+```sh
+QBTC_TEST_NODE_BINARY="$package_dir/qbtc-node" \
+  QBTC_TEST_TRANSFER_COLLECTOR="$package_dir/scripts/collect-testnet-transfer.py" \
+  go test -tags=devnet_integration \
+  -run '^(TestCommitMetricsBinary|TestPackagedHardKillRecovery|TestTransferBinaryNetwork)$' -count=1 -timeout=4m -v ./devnet
+```
+
+[Issue #73](https://github.com/qubitcdev-code/QBTC/issues/73) tracks candidate validation. [Issue #24](https://github.com/qubitcdev-code/QBTC/issues/24) tracks the outstanding independent operator evidence and public activation decision.
