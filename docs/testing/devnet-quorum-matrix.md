@@ -20,3 +20,19 @@ After restoring a third validator from its original home, the test confirms the 
 The test output identifies each scenario, observation time, transfer body and transport IDs, block and application hashes, result hash, and recovery time. The reported durable deadline is an upper bound because the confirmation helper also obtains the signed successor before returning. Keep the source revision, command output, and per-case outcomes together when reporting evidence.
 
 The full matrix uses loopback processes. The public testnet also requires an independent rehearsal from an approved candidate binary and agreed genesis across operator hosts.
+
+## P2P partitions
+
+The [partition rehearsal](../../scripts/testnet-partition.py) keeps four signed candidate validators running on loopback and switches the TCP relays between their P2P listeners. Each validator retains its original process, data, and signer identity through both partitions. Run it from the repository root with Python 3.9 or newer on a host that permits loopback listeners.
+
+First [verify the candidate archive](testnet-package.md#verify-and-extract-a-candidate) and obtain its published SHA-256. The digest and archive must match a wire v2 build that can run on the local host. Prepare a private output directory outside the checkout. The evidence directory contains disposable test signing keys, so keep it private.
+
+```sh
+workspace=$(mktemp -d)
+python3 scripts/testnet-partition.py \
+  --archive "$verified_archive" --sha256 "$verified_sha256" --workspace "$workspace"
+```
+
+In the 3:1 case, the three connected validators confirm a new transfer, the isolated validator stays at its observed height, and restoring the links lets all four authenticate the transfer and its results. In the 2:2 case, the rehearsal drains prior votes for 10 seconds, submits a minimum-unit transfer, and observes the two groups for 60 seconds. Both sides must stay at their recorded heights and the admitted transfer must remain unconfirmed. Restoring the links must finalize that exact transfer and bring all four endpoints into agreement on the block hash, AppHash, results hash, recipient and change outputs, and burned fees.
+
+The script prints `PARTITION_RUN_DIR`. Save `result.json` and `two-two-observations.jsonl` with the verified archive identity to reproduce the report. The harness exercises local network behavior. Independent operator acceptance remains tracked in [Issue #24](https://github.com/qubitcdev-code/QBTC/issues/24).
