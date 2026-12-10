@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cloudflare/circl/sign/mldsa/mldsa65"
 	abci "github.com/cometbft/cometbft/abci/types"
 	cometml "github.com/cometbft/cometbft/crypto/mldsa65"
 	cmtversion "github.com/cometbft/cometbft/proto/tendermint/version"
@@ -31,6 +32,29 @@ func TestFullCommitVerification(t *testing.T) {
 		{name: "three block votes and absent", flags: [4]types.BlockIDFlag{block, block, block, absent}, want: true},
 		{name: "three block votes and signed nil", flags: threeBlocksNil, want: true},
 		{name: "insufficient quorum", flags: [4]types.BlockIDFlag{block, block, absent, nilVote}},
+		{name: "two block votes and two absences", flags: [4]types.BlockIDFlag{block, block, absent, absent}},
+		{name: "unknown validator address", flags: fourBlocks, change: func(c *types.Commit) {
+			c.Signatures[3].ValidatorAddress = bytes.Repeat([]byte{0xff}, len(c.Signatures[3].ValidatorAddress))
+		}},
+		{name: "reordered valid signatures", flags: fourBlocks, change: func(c *types.Commit) {
+			c.Signatures[0], c.Signatures[3] = c.Signatures[3], c.Signatures[0]
+		}},
+		{name: "invalid vote flag", flags: fourBlocks, change: func(c *types.Commit) {
+			c.Signatures[3].BlockIDFlag = types.BlockIDFlag(255)
+		}},
+		{name: "malformed absent timestamp", flags: [4]types.BlockIDFlag{block, block, block, absent}, change: func(c *types.Commit) {
+			c.Signatures[3].Timestamp = time.Unix(1, 0).UTC()
+		}},
+		{name: "changed commit height", flags: fourBlocks, change: func(c *types.Commit) { c.Height++ }},
+		{name: "changed commit round", flags: fourBlocks, change: func(c *types.Commit) { c.Round++ }},
+		{name: "changed block hash", flags: fourBlocks, change: func(c *types.Commit) {
+			c.BlockID.Hash = bytes.Clone(c.BlockID.Hash)
+			c.BlockID.Hash[0] ^= 1
+		}},
+		{name: "changed block part set hash", flags: fourBlocks, change: func(c *types.Commit) {
+			c.BlockID.PartSetHeader.Hash = bytes.Clone(c.BlockID.PartSetHeader.Hash)
+			c.BlockID.PartSetHeader.Hash[0] ^= 1
+		}},
 		{name: "compact", flags: fourBlocks, change: func(c *types.Commit) { c.Signatures = c.Signatures[:3] }},
 		{name: "invalid fourth block signature", flags: fourBlocks, change: corruptFourthSignature},
 		{name: "invalid fourth nil signature", flags: threeBlocksNil, change: corruptFourthSignature},
@@ -54,6 +78,109 @@ func TestFullCommitVerification(t *testing.T) {
 			}
 			if err := verifier.VerifyCommit(1, signed); (err == nil) != tc.want {
 				t.Fatalf("verify returned %v, want valid=%t", err, tc.want)
+			}
+		})
+	}
+}
+
+func TestRejectCommitOutsideTrustedContext(t *testing.T) {
+	verifier, keys := verifierFixture(t)
+	vote := types.BlockIDFlagCommit
+	flags := [4]types.BlockIDFlag{vote, vote, vote, vote}
+	baseline := signFixture(t, verifier, keys, flags)
+
+	for _, tc := range []struct {
+		name   string
+		change func(*types.Header)
+	}{
+		{"different chain", func(header *types.Header) { header.ChainID = "qbtc-other-test-chain" }},
+		{"different height", func(header *types.Header) { header.Height++ }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			header := *baseline.Header
+			tc.change(&header)
+			signed := signFixtureHeader(t, verifier, keys, flags, &header, baseline.Commit.BlockID.PartSetHeader)
+			local := *verifier
+			local.chainID = header.ChainID
+			if err := local.VerifyCommit(header.Height, signed); err != nil {
+				t.Fatalf("fixture is not valid in its own context: %v", err)
+			}
+			if err := verifier.VerifyCommit(baseline.Height, signed); err == nil {
+				t.Fatal("accepted a valid commit outside the requested chain or height")
+			}
+		})
+	}
+}
+
+func TestVerifyTransactionBindsCommittedData(t *testing.T) {
+	verifier, keys := verifierFixture(t)
+	vote := types.BlockIDFlagCommit
+	flags := [4]types.BlockIDFlag{vote, vote, vote, vote}
+	baseline := signFixture(t, verifier, keys, flags)
+	signedFor := func(txs types.Txs) *types.SignedHeader {
+		header := *baseline.Header
+		header.DataHash = txs.Hash()
+		return signFixtureHeader(t, verifier, keys, flags, &header, baseline.Commit.BlockID.PartSetHeader)
+	}
+
+	key, secret := mldsa65.NewKeyFromSeed(&[mldsa65.SeedSize]byte{1})
+	var witness utxo.Witness
+	key.Pack(&witness.PublicKey)
+	previous := utxo.Output{Amount: verifier.supply, ConditionType: utxo.ConditionMLDSA65, OwnerID: utxo.OwnerID(witness.PublicKey)}
+	makeSpend := func(units uint64) []byte {
+		output := previous
+		output.Amount = utxo.AmountFromUint64(units)
+		body := utxo.Body{
+			NetworkID: verifier.networkID,
+			Inputs:    []utxo.Outpoint{{TxID: utxo.GenesisTxID(verifier.networkID)}},
+			Outputs:   []utxo.Output{output},
+		}
+		message, err := utxo.SpendMessage(body, 0, previous)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := mldsa65.SignTo(secret, message, []byte(utxo.SpendContext), false, witness.Signature[:]); err != nil {
+			t.Fatal(err)
+		}
+		raw, err := utxo.EncodeTransaction(utxo.Transaction{Body: body, Witnesses: []utxo.Witness{witness}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return raw
+	}
+	raw := makeSpend(1)
+	other := makeSpend(2)
+	included := types.Txs{raw}
+	unrelated := types.Txs{other}
+	signed := signedFor(included)
+	proof := included.Proof(0)
+	wantID, _, err := utxo.TransactionIDs(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bodyID, transportID, err := verifier.VerifyTransaction(signed.Height, signed, raw, proof)
+	if err != nil || bodyID != wantID || transportID != sha256.Sum256(raw) {
+		t.Fatalf("exact transfer evidence returned %x, %x and %v", bodyID, transportID, err)
+	}
+
+	for _, tc := range []struct {
+		name   string
+		signed *types.SignedHeader
+		raw    []byte
+		proof  types.TxProof
+	}{
+		{"substituted broadcast bytes", signed, other, proof},
+		{"signed empty block", signedFor(nil), raw, proof},
+		{"signed unrelated block", signedFor(unrelated), raw, proof},
+		{"mismatched proof", signed, raw, unrelated.Proof(0)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := verifier.VerifyCommit(tc.signed.Height, tc.signed); err != nil {
+				t.Fatalf("fixture commit must authenticate: %v", err)
+			}
+			bodyID, transportID, err := verifier.VerifyTransaction(tc.signed.Height, tc.signed, tc.raw, tc.proof)
+			if err == nil || bodyID != (utxo.Hash{}) || transportID != (utxo.Hash{}) {
+				t.Fatalf("invalid transfer evidence returned %x, %x and %v", bodyID, transportID, err)
 			}
 		})
 	}
