@@ -2,13 +2,9 @@
 
 The observer uses a dedicated node home and a trusted QBTC genesis manifest. It connects to explicit peers and replays blocks from genesis. Its P2P identity and ledger persist across restart. It never loads a validator key or signs consensus votes and proposals.
 
-## Build and configure
+## Configure the observer
 
-Use the unpacked candidate binary or build from the repository root with Go 1.25 or later. Run the configuration commands from the directory containing the binary.
-
-```sh
-go build -trimpath -o qbtc-node ./cmd/qbtc-node
-```
+Run the commands from the verified archive root using its `qbtc-node` executable. From a source checkout, run `go build -trimpath -o qbtc-node ./cmd/qbtc-node` at the repository root before following the same commands.
 
 ```sh
 mkdir -p observer/config

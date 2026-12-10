@@ -4,11 +4,7 @@ This workflow uses two disposable ML-DSA-65 wallets, a running four-validator te
 
 ## Create the two wallet identities
 
-Use a wire v2 build for this guide. Build from the repository root or use the candidate that matches the manifest. Use a fresh directory for the two wallets. These examples use `jq` to extract values from JSON.
-
-```sh
-go build -trimpath -o qbtc-node ./cmd/qbtc-node
-```
+Run these commands from the verified wire v2 archive root with its bundled executable. From a source checkout, run `go build -trimpath -o qbtc-node ./cmd/qbtc-node` at the repository root before following the same commands. Use a fresh directory for the wallets. These examples use `jq` to extract values from JSON.
 
 ```sh
 work=$(mktemp -d)
@@ -30,13 +26,14 @@ For an existing network, request test funds for the sender's public owner ID and
 
 ## Find the funded output and submit a transfer
 
-Start an [observer](testnet-observer.md) with its own home and RPC listener. The examples use the observer RPC on loopback. The observer must have synced through the signed successor of the funding height. For a fresh local genesis allocation, use height 1 once height 2 is available.
+Start an [observer](testnet-observer.md) with its own home and RPC listener. The examples use separate loopback endpoints for the reference node and the observer. For a local rehearsal, start the observer with `--rpc-listen 127.0.0.1:27657`. For a cross-host rehearsal, use separate authenticated tunnels or trusted listeners. The observer must have synced through the signed successor of the funding height. For a fresh local genesis allocation, use height 1 once height 2 is available.
 
 ```sh
-rpc=http://127.0.0.1:26657
+reference_rpc=http://127.0.0.1:26657
+observer_rpc=http://127.0.0.1:27657
 manifest=testnet-manifest.json
 funding_height=1
-./qbtc-node verify --manifest "$manifest" --rpc "$rpc" \
+./qbtc-node verify --manifest "$manifest" --rpc "$observer_rpc" \
   --height "$funding_height" --owner-id "$sender" > "$work/funding.json"
 jq .unspent_outputs "$work/funding.json"
 ```
@@ -45,7 +42,7 @@ Identify the desired outpoint using its `tx_id` and zero-based `index`. The foll
 
 ```sh
 input=$(jq -er '.unspent_outputs | select(length == 1) | .[0] | "\(.tx_id):\(.index)"' "$work/funding.json")
-./qbtc-node send --manifest "$manifest" --rpc "$rpc" \
+./qbtc-node send --manifest "$manifest" --rpc "$reference_rpc" \
   --wallet "$work/sender.key" --input "$input" --to "$recipient" \
   --amount 10000000000000000000 --fee 1000000000000000000 > "$work/submission.json"
 hash=$(jq -er .transaction_hash "$work/submission.json")
@@ -66,13 +63,15 @@ The snapshot path checks the block, signed successor, results hash, and complete
 Use the same trusted manifest and an observer with full block history. The transaction index provides a candidate inclusion height. The verifier authenticates the transaction bytes and replayed state against the signed chain through the successor. Retry once the transaction is indexed and the signed successor is available. If the RPC has indexing disabled, supply the reported inclusion height using `--height`.
 
 ```sh
-./qbtc-node verify --manifest "$manifest" --rpc "$rpc" --tx-hash "$hash" --owner-id "$recipient"
-./qbtc-node verify --manifest "$manifest" --rpc "$rpc" --tx-hash "$hash" --owner-id "$sender"
+./qbtc-node verify --manifest "$manifest" --rpc "$observer_rpc" --tx-hash "$hash" --owner-id "$recipient"
+./qbtc-node verify --manifest "$manifest" --rpc "$observer_rpc" --tx-hash "$hash" --owner-id "$sender"
 ```
 
 For the local 100-QBTC allocation, verify that both receipts report the same execution height, transaction hash, AppHash, and results hash. Output index 0 should have 10 QBTC under the recipient owner ID. Output index 1 should have 89 QBTC under the sender owner ID. The sender's original outpoint should be absent and cumulative burned fees should equal 1 QBTC in a fresh rehearsal chain. On an active shared testnet, cumulative fees also include other confirmed transactions.
 
 ## Reproduce the binary rehearsal
+
+Run this integration test from the repository root of a source checkout.
 
 ```sh
 go test -race -tags=devnet_integration -run '^TestTransferBinaryNetwork$' -count=1 -timeout=4m -v ./devnet
@@ -87,7 +86,7 @@ After a transfer is confirmed, run the bundled collector from the wire v2 archiv
 ```sh
 python3 scripts/collect-testnet-transfer.py --node ./qbtc-node \
   --manifest testnet-manifest.json \
-  --reference-rpc http://127.0.0.1:26657 --observer-rpc http://127.0.0.1:27657 \
+  --reference-rpc "$reference_rpc" --observer-rpc "$observer_rpc" \
   --receipt "$work/submission.json" --height "$height" --input "$input" \
   --sender "$sender" --recipient "$recipient" --amount 10000000000000000000 --fee 1000000000000000000 \
   > transfer-evidence.json
