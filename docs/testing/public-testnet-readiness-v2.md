@@ -315,3 +315,25 @@ At height 19 the five endpoints agreed on AppHash `87b725e68d7e6eff08f534694ff91
 To reproduce locally, verify both archives and use the [shared genesis procedure](testnet-shared-genesis.md#verify-and-rehearse) in each environment. Use SSH local forwards for the guest validators' loopback P2P and RPC listeners and remote forwards for the Mac validators' advertised loopback P2P endpoints. Assign each Mac validator a separate native P2P listen port behind a persistent local relay. This keeps its advertised port occupied while the validator restarts and avoids conflicts with the VM's automatic forwarding. Use the same peer plan on both sides. Provision a separate [observer](testnet-observer.md#start-and-verify), collect the [authenticated transfer](testnet-transfer.md#record-the-independent-rehearsal-evidence), and compare receipts at the same execution height after each restart.
 
 This rehearsal used one physical Mac. [Issue #81](https://github.com/qubitcdev-code/QBTC/issues/81) tracks its results. [Issue #24](https://github.com/qubitcdev-code/QBTC/issues/24) tracks independent operator acceptance and public activation.
+
+### Validator data-loss recovery with testnet.7
+
+A disposable four-validator network on Apple Silicon used the signed testnet.7 archive to rehearse the [validator recovery procedure](testnet-validator.md#recover-lost-chain-data-with-an-intact-signer). The original validator stopped with its latest durable signing state. Its replacement started with a new home containing only the verified engine genesis and original P2P key. The remaining three validators confirmed another transfer while the original stayed offline. The replacement authenticated that transfer after replaying from genesis as an observer. It then stopped, restored the latest signer files, and resumed under the original P2P and validator identities.
+
+In one run the saved signing height was 6, the observer authenticated the missed transfer at height 8, and the recovered validator contributed a verified vote at height 16. With a different validator offline, the recovered validator signed both the new transfer at height 18 and its successor at height 19.
+
+| Field | Authenticated value |
+| --- | --- |
+| Transfer SHA-256 | `4c09e9c41435b535f62eead3db8a9b22676ebf0866fee6d2a1b968f1c4dea12e` |
+| Block hash | `62f202f1aeabc7461f973a185f7f15c198d12c01cba87665640dcbecbeed0876` |
+| AppHash | `fef43834a78932acb75efda4aad35ef8f8be5e1e11d76fd6364d750fc8e782fd` |
+| Results hash | `6e340b9cffb37a989ca544e6bb780a2c78901d3fb33738768511a30617afa01d` |
+
+All four validators matched that checkpoint after the fourth returned. The sender retained 87 QBTC, the recipient held 10 QBTC, and 3 QBTC in cumulative fees reconciled the original 100 QBTC supply. The original stopped signer's state stayed byte-identical. [Issue #85](https://github.com/qubitcdev-code/QBTC/issues/85)
+
+Verify the signed archive, extract it, and run the test from the repository root with `package_dir` set to the absolute extraction directory. The test creates a fresh isolated network on each run.
+
+```sh
+QBTC_TEST_NODE_BINARY="$package_dir/qbtc-node" \
+  go test -tags=devnet_integration -run '^TestPackagedValidatorDataLossRecovery$' -count=1 -timeout=3m -v ./devnet
+```
