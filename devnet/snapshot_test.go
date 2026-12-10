@@ -110,6 +110,11 @@ func TestAuthenticatedSnapshot(t *testing.T) {
 		})
 	}
 
+	if _, err := verifier.VerifySnapshot(snapshot, block, current, nil, results); err == nil ||
+		!strings.Contains(err.Error(), "missing signed header") {
+		t.Fatalf("accepted a snapshot without its signed successor: %v", err)
+	}
+
 	wrongLink := successorHeader
 	wrongLink.LastBlockID.PartSetHeader.Hash = bytes.Repeat([]byte{1}, 32)
 	if _, err := verifier.VerifySnapshot(snapshot, block, current,

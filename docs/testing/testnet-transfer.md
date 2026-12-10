@@ -51,9 +51,15 @@ input=$(jq -er '.unspent_outputs | select(length == 1) | .[0] | "\(.tx_id):\(.in
 hash=$(jq -er .transaction_hash "$work/submission.json")
 ```
 
-The sender independently replays the chain through the newest height with a signed successor before signing. The command signs the specified outpoint with the supplied wallet and returns any remaining amount to the sender. A zero fee must be supplied explicitly with `--fee 0`.
+By default, the sender independently replays the chain through the newest height with a signed successor before signing. The command signs the specified outpoint with the supplied wallet and returns any remaining amount to the sender. A zero fee must be supplied explicitly with `--fee 0`.
 
 The response records the QBTC transaction body ID, the CometBFT transport hash, and the height of the verified input state. Successful submission means the RPC accepted the transaction into its mempool. The input may still be spent by a competing transaction before inclusion. If the submission outcome is uncertain, retain the hash in the diagnostic and check inclusion before retrying.
+
+## Use an authenticated snapshot on a long testnet history
+
+To avoid client-side replay before signing, [capture a recent complete state snapshot](testnet-observer.md#verify-a-complete-state-snapshot). Wait until its signed successor is available and add `--snapshot snapshot.json` to the same `send` command. Select the outpoint from the snapshot. The command authenticates the file before using the selected output to sign. Snapshots must be at most 8 MiB.
+
+The snapshot path checks the block, signed successor, results hash, and complete UTXO commitment using the validator set fixed in the trusted manifest. This path relies on that set to attest the executed history. Use the default replay path to independently execute the blocks from genesis before signing. An authentic snapshot represents its recorded height, which the submission receipt reports. If the input was spent later, the current ledger can reject it even when snapshot verification succeeds.
 
 ## Verify finality, outputs, and fee
 
@@ -72,7 +78,7 @@ For the local 100-QBTC allocation, verify that both receipts report the same exe
 go test -race -tags=devnet_integration -run '^TestTransferBinaryNetwork$' -count=1 -timeout=4m -v ./devnet
 ```
 
-The test builds the node binary, creates temporary wallet and validator keys, starts four validators and a separate observer, and verifies the exact submitted transfer. It checks the recipient and change amounts, input consumption, a single fee burn, and rejection of invalid or repeated spends.
+The test builds the node binary, creates temporary wallet and validator keys, starts four validators and a separate observer, and verifies the exact submitted transfer. It checks the recipient and change amounts, input consumption, fee accounting, and rejection of invalid or repeated spends. It also submits a minimum-unit transfer using a signed snapshot and independently verifies the result from genesis.
 
 ## Record the independent rehearsal evidence
 
