@@ -10,6 +10,7 @@ import ipaddress
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import tarfile
 import tempfile
@@ -18,10 +19,29 @@ from urllib.parse import urlencode
 from urllib.request import urlopen
 
 
-VERSION = "v0.2.0-testnet.3"
-REVISION = "62e582e8a5c83ef46c3c2b30e4bc63fd5da81d78"
-SIGNED_SHA256 = "f04d3c432f336a1e92b8eaf7922edda3faa9abd0766c6af35048cd397031e8c1"
+DEFAULT_ARCHIVE_SHA256 = "f04d3c432f336a1e92b8eaf7922edda3faa9abd0766c6af35048cd397031e8c1"
 QBTC = 10**18
+
+
+def sha256_argument(value):
+    if not re.fullmatch(r"[0-9a-fA-F]{64}", value):
+        raise argparse.ArgumentTypeError("expected a 64-digit hexadecimal SHA-256")
+    return value.lower()
+
+
+def verified_archive_digest(archive, expected):
+    digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+    if digest != expected:
+        raise ValueError(f"archive SHA-256 differs from the trusted digest: {digest}")
+    sidecar = archive.with_suffix(".tar.sha256").read_text().split()
+    if sidecar != [digest, archive.name]:
+        raise ValueError("archive SHA-256 sidecar does not match the verified file")
+    return digest
+
+
+def use_direct_rpc():
+    # The harness and its child processes only contact the private Docker bridge.
+    os.environ["no_proxy"] = os.environ["NO_PROXY"] = "*"
 
 
 def run(args, *, timeout=60):
@@ -65,39 +85,47 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("archive", type=Path)
     parser.add_argument("--workspace", type=Path, required=True)
+    parser.add_argument("--archive-sha256", type=sha256_argument, default=DEFAULT_ARCHIVE_SHA256,
+                        help="trusted archive digest from the candidate readiness record")
     args = parser.parse_args()
     if not __debug__:
         parser.error("run without Python optimization so verification assertions remain enabled")
     os.umask(0o077)
+    use_direct_rpc()
     root = Path(tempfile.mkdtemp(prefix="run-", dir=args.workspace.resolve()))
     print(f"DOCKER_RUN_DIR={root}", flush=True)
-    rehearse(args.archive.resolve(), root)
+    rehearse(args.archive.resolve(), root, args.archive_sha256)
 
 
-def rehearse(archive, root):
-    digest = hashlib.sha256(archive.read_bytes()).hexdigest()
-    assert digest == SIGNED_SHA256 == archive.with_suffix(".tar.sha256").read_text().split()[0]
+def rehearse(archive, root, expected_digest):
+    digest = verified_archive_digest(archive, expected_digest)
     context = root / "image"
     context.mkdir()
     binary = context / "qbtc-node"
     with tarfile.open(archive) as package:
+        build_info = json.load(package.extractfile(f"{archive.stem}/BUILD-INFO.json"))
+        version, revision = build_info["version"], build_info["revision"]
+        assert build_info["target"] == "linux-amd64"
+        assert re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+-testnet\.[0-9]+", version)
+        assert re.fullmatch(r"[0-9a-f]{40}", revision)
+        assert archive.stem == f"qbtc-node-{version}-linux-amd64"
         binary.write_bytes(package.extractfile(f"{archive.stem}/qbtc-node").read())
         manifest = json.load(package.extractfile(f"{archive.stem}/genesis/testdata/devnet-v2.json"))
     binary.chmod(0o755)
     build = json.loads(run([binary, "version"]))
-    assert build == {"version": VERSION, "revision": REVISION}
+    assert build == {"version": version, "revision": revision}
     assert manifest["protocol_version"] == 2
     uid_gid = f"{os.getuid()}:{os.getgid()}"
     suffix = root.name.removeprefix("run-")
     network = f"qbtc-v2-{suffix}"
-    image = f"qbtc-local:v0.2.0-testnet.3-{suffix}"
+    image = f"qbtc-local:{version}-{suffix}"
     with tempfile.TemporaryDirectory(prefix="qbtc-docker-rootfs-") as temp:
         rootfs = Path(temp) / "rootfs.tar"
         with tarfile.open(rootfs, "w") as filesystem:
             filesystem.add(binary, arcname="qbtc-node")
         docker("import", "--platform", "linux/amd64", "--change", 'ENTRYPOINT ["/qbtc-node"]',
-               "--change", f"LABEL org.opencontainers.image.version={VERSION}",
-               "--change", f"LABEL org.opencontainers.image.revision={REVISION}", rootfs, image, timeout=180)
+               "--change", f"LABEL org.opencontainers.image.version={version}",
+               "--change", f"LABEL org.opencontainers.image.revision={revision}", rootfs, image, timeout=180)
     info = json.loads(docker("image", "inspect", image))[0]
     assert (info["Os"], info["Architecture"]) == ("linux", "amd64")
     assert json.loads(docker("run", "--rm", "--network", "none", "--platform", "linux/amd64", image, "version")) == build
