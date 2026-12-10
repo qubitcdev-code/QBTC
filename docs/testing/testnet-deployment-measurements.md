@@ -1,6 +1,6 @@
 # Testnet deployment measurements
 
-Record measurements on the same independently operated network used for the [release rehearsal](https://github.com/qubitcdev-code/QBTC/blob/main/docs/testing/public-testnet-readiness.md). Include the candidate version and source revision, archive SHA-256, manifest digest, chain ID, node roles, OS, architecture, CPU model, core count, memory, and storage type. Describe the transaction counts, test window, and whether the network was otherwise idle.
+Record measurements on the same independently operated network used for the [release rehearsal](https://github.com/qubitcdev-code/QBTC/blob/main/docs/testing/public-testnet-readiness-v2.md). Include the candidate version and source revision, archive SHA-256, manifest digest, chain ID, node roles, OS, architecture, CPU model, core count, memory, and storage type. Describe the transaction counts, test window, and whether the network was otherwise idle.
 
 ## Commit size and verification
 
@@ -9,11 +9,13 @@ After the transfer is authenticated, use its recorded execution height. The foll
 ```sh
 curl --fail --silent --show-error --get --data-urlencode "height=$height" \
   "$reference_rpc/commit" > commit.json
-go run ./cmd/qbtc-commit-metrics --manifest testnet-manifest.json \
+./qbtc-node commit-metrics --manifest testnet-manifest.json \
   --height "$height" --samples 100 < commit.json > commit-metrics.json
 ```
 
-Run the command from the reviewed source checkout. It checks the commit using the manifest-derived validator set and QBTC's full verifier. Compare the reported chain ID, height, and block hash with the transfer evidence. The size is the serialized protobuf commit in bytes. The timing statistics measure repeated full commit verification with the manifest and response already in memory. Median and p95 use nearest ranks. Retain vote counts because absent signatures change the work and size.
+Run the command from the verified archive root. The measurement works offline against the captured response. For earlier candidates without `qbtc-node commit-metrics`, run `go run ./cmd/qbtc-commit-metrics` with the same arguments and input from the matching reviewed source checkout.
+
+The command checks the commit using the manifest-derived validator set and QBTC's full verifier. Compare the reported chain ID, height, and block hash with the transfer evidence. The size is the serialized protobuf commit in bytes. The timing statistics measure repeated full commit verification with the manifest and response already in memory. Median and p95 use nearest ranks. Retain vote counts because absent signatures change the work and size.
 
 ## Confirmation and catch-up
 

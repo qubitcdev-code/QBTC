@@ -21,7 +21,7 @@ func testValidator(t *testing.T) (string, *types.GenesisDoc) {
 	t.Helper()
 	home := t.TempDir()
 	var output bytes.Buffer
-	if err := run(t.Context(), []string{"validator-init", "--home", home}, &output, io.Discard); err != nil {
+	if err := run(t.Context(), []string{"validator-init", "--home", home}, nil, &output, io.Discard); err != nil {
 		t.Fatal(err)
 	}
 	var published struct {
@@ -65,7 +65,7 @@ func TestValidatorProvisioningNeverOverwrites(t *testing.T) {
 		}
 	}
 	args := []string{"validator-init", "--home", home}
-	if err := run(t.Context(), args, io.Discard, io.Discard); err == nil {
+	if err := run(t.Context(), args, nil, io.Discard, io.Discard); err == nil {
 		t.Fatal("validator initialization replaced a provisioned identity")
 	}
 	if raw, err := readPrivateFile(statePath); err != nil || !bytes.Equal(raw, state) {
@@ -74,7 +74,7 @@ func TestValidatorProvisioningNeverOverwrites(t *testing.T) {
 	if err := os.Remove(statePath); err != nil {
 		t.Fatal(err)
 	}
-	if err := run(t.Context(), args, io.Discard, io.Discard); err == nil {
+	if err := run(t.Context(), args, nil, io.Discard, io.Discard); err == nil {
 		t.Fatal("validator initialization recreated a missing signing state")
 	}
 	if raw, err := readPrivateFile(keyPath); err != nil || !bytes.Equal(raw, key) {

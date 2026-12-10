@@ -41,7 +41,7 @@ func TestStartRejectsInvalidConfiguration(t *testing.T) {
 			}
 			args := append([]string{"start", "--home", home}, test.args...)
 			var output bytes.Buffer
-			err := run(t.Context(), args, &output, io.Discard)
+			err := run(t.Context(), args, nil, &output, io.Discard)
 			if err == nil || !strings.Contains(err.Error(), test.notice) || output.Len() != 0 {
 				t.Fatalf("unexpected start output %q and error %v", output.String(), err)
 			}
@@ -128,7 +128,7 @@ func TestStartRejectsLegacyConsensusBeforeOpeningLedgerOrSigner(t *testing.T) {
 		t.Fatalf("write legacy consensus DB: %v, close: %v", updateErr, closeErr)
 	}
 	args := []string{"start", "--home", home, "--peers", testPeer, "--validator"}
-	if err := run(t.Context(), args, io.Discard, io.Discard); err == nil ||
+	if err := run(t.Context(), args, nil, io.Discard, io.Discard); err == nil ||
 		!strings.Contains(err.Error(), "different network or application version") {
 		t.Fatalf("unexpected response to legacy consensus state: %v", err)
 	}

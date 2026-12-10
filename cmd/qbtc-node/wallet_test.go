@@ -18,7 +18,7 @@ func TestWalletProvisioning(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "wallet.key")
 	args := []string{"wallet-init", "--wallet", path}
 	var output bytes.Buffer
-	if err := run(t.Context(), args, &output, io.Discard); err != nil {
+	if err := run(t.Context(), args, nil, &output, io.Discard); err != nil {
 		t.Fatal(err)
 	}
 	var wallet struct {
@@ -42,7 +42,7 @@ func TestWalletProvisioning(t *testing.T) {
 		t.Fatal(err)
 	}
 	output.Reset()
-	if err := run(t.Context(), args, &output, io.Discard); err == nil || output.Len() != 0 {
+	if err := run(t.Context(), args, nil, &output, io.Discard); err == nil || output.Len() != 0 {
 		t.Fatalf("reprovisioning returned %q and %v", output.Bytes(), err)
 	}
 	after, err := os.ReadFile(path)
