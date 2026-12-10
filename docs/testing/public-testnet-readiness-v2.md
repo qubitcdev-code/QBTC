@@ -91,3 +91,19 @@ In a private Docker regression using the Linux archive above, all 1,018 schedule
 | Total unspent balance plus cumulative burned fees | 98.618249999999999998 + 1.381750000000000002 = 100 QBTC |
 
 To reproduce the private workload, follow the [Docker regression procedure](devnet-v2-docker.md#run-the-regression) from the reviewed source above. Use the v0.2.0-testnet.5 Linux archive with its checksum sidecar. In a disposable copy of the harness, set the bootstrap's archive version, source revision, and pinned digest to the values in this section. The harness generates fresh keys and a fresh genesis, so heights, hashes, and timings change between runs. Independent operator rehearsal and public activation remain tracked in [Issue #24](https://github.com/qubitcdev-code/QBTC/issues/24).
+
+### Cold recovery of a retained wire v2 chain
+
+A private Apple Silicon rehearsal used the attested `v0.2.0-testnet.5` binary to reopen four offline node homes retained from the signed `v0.2.0-testnet.3` network. The copies reused the same genesis, validator and P2P identities, and latest durable signing state. They advanced past saved signing height 43945 and authenticated the original transfer receipts and a shared state snapshot. After recovery, a new one-atomic-unit transfer with a three-atomic-unit fee finalized at execution height 44478. All four nodes authenticated the same post-transfer balance and fee state.
+
+| Verified or measured item | Local result |
+| --- | --- |
+| Input verification height reported by the packaged sender | 43973 |
+| Invocation of `send` through mempool admission, including full-history replay | 672.674 seconds |
+| Saved admission receipt to the reference node's signed-successor commit log | Approximately 2.643 seconds |
+| Post-transfer AppHash | `15b936ea21277704f3a95211c8c347b53fc2d0d24ec9177a688598f87a5414fe` |
+| Post-transfer burned fees | 1000000000000000005 atomic units |
+
+To reproduce the exercise, stop the disposable wire v2 fixture and retain its matching manifest, current signer state, and node homes. Copy the complete homes into a private rehearsal directory and keep the original signers offline throughout. Start the verified `v0.2.0-testnet.5` binary with distinct loopback listeners and the retained peer identities. Verify a saved snapshot and transfer receipt, confirm block production passes the saved signing heights, and submit a new funded transfer with the [transfer guide](testnet-transfer.md). Authenticate the same post-transfer snapshot from all four endpoints after its signed successor is available. Use the [measurement guide](testnet-deployment-measurements.md#confirmation-and-catch-up) when collecting timing evidence. Heights, hashes, and timings depend on the fixture and host.
+
+This run measured a long local history on one Mac. Independent operator rehearsal and public activation remain deferred under [Issue #24](https://github.com/qubitcdev-code/QBTC/issues/24).
