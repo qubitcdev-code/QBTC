@@ -6,11 +6,7 @@ Use a node binary that matches the shared manifest protocol. This guide uses wir
 
 ## Provision identities
 
-Use the same reviewed QBTC node build for all operators.
-
-```sh
-go build -trimpath -o qbtc-node ./cmd/qbtc-node
-```
+Use the same verified candidate on all validators. Run the commands from the unpacked archive root, which contains `qbtc-node`. From a source checkout, run `go build -trimpath -o qbtc-node ./cmd/qbtc-node` at the repository root before following the same commands.
 
 ```sh
 ./qbtc-node validator-init --home validator > validator-public.json

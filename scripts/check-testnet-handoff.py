@@ -1,17 +1,38 @@
 #!/usr/bin/env python3
-"""Exercise shared genesis assembly through its operator CLI."""
+"""Check the packaged operator guides and exercise shared genesis assembly."""
 
 import argparse
 import copy
 import json
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
+from urllib.parse import unquote, urlsplit
 
 
 def write(path, data):
     path.write_text(json.dumps(data))
+
+
+def check_package_links(operator_root):
+    root = operator_root.resolve()
+    guides = sorted((root / "docs/testing").glob("*.md"))
+    if not guides:
+        raise SystemExit("No operator guides found in the extracted package.")
+
+    for guide in guides:
+        for link in re.findall(r"\[[^\]\n]+\]\(([^)\s]+)\)", guide.read_text()):
+            url = urlsplit(link)
+            if url.scheme or url.netloc or not url.path:
+                continue
+            destination = Path(unquote(url.path))
+            target = (guide.parent / destination).resolve()
+            if destination.is_absolute() or not target.is_relative_to(root) or not target.is_file():
+                raise SystemExit(f"{guide.relative_to(root)}: link missing from package: {link}")
+
+    print("Packaged operator guide links passed.")
 
 
 def main():
@@ -19,7 +40,10 @@ def main():
     parser.add_argument("--bin", type=Path, required=True)
     parser.add_argument("--operator-root", type=Path, default=Path(__file__).resolve().parents[1],
                         help="source checkout or extracted operator archive")
+    parser.add_argument("--check-package-links", action="store_true")
     args = parser.parse_args()
+    if args.check_package_links:
+        check_package_links(args.operator_root)
     script = args.operator_root / "scripts/assemble-testnet-genesis.py"
     template = args.operator_root / "genesis/testdata/devnet-v2.json"
     manifest = json.loads(template.read_text())
