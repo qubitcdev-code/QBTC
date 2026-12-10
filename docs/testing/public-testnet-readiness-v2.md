@@ -1,6 +1,35 @@
 # QBTC wire v2 candidate readiness
 
-The signed wire v2 [`v0.2.0-testnet.7` validation package](#v020-testnet7-validation) adds packaged commit measurements and passed the [sustained Docker rehearsal](#sustained-docker-regression-with-testnet7) and the [local network fault rehearsal](#local-network-partitions-and-recovery-with-testnet7). The earlier [`v0.2.0-testnet.6`](#v020-testnet6-rehearsal) provides the comparison run and its own local fault evidence. Testnet.6 includes the opt-in signed-snapshot sender from [PR #60](https://github.com/qubitcdev-code/QBTC/pull/60). Wire v2 implements 18-decimal amounts and uses its own genesis and dedicated data directory. For compatibility rules, see [Devnet v2](../protocol/devnet-v2.md). Use the record for the archive under test. Earlier signed packages include [`v0.2.0-testnet.5`](#v020-testnet5-rehearsal) and [`v0.2.0-testnet.3`](#package-identity).
+The signed wire v2 [`v0.2.0-testnet.10` candidate](#v020-testnet10-validation) includes corrected archive operator guides and a paired GitHub attestation. The [testnet.8 record](#v020-testnet8-validation) contains the prior local load and fault evidence. The signed wire v2 [`v0.2.0-testnet.7` validation package](#v020-testnet7-validation) adds packaged commit measurements and passed the [sustained Docker rehearsal](#sustained-docker-regression-with-testnet7) and the [local network fault rehearsal](#local-network-partitions-and-recovery-with-testnet7). The earlier [`v0.2.0-testnet.6`](#v020-testnet6-rehearsal) provides the comparison run and its own local fault evidence. Testnet.6 includes the opt-in signed-snapshot sender from [PR #60](https://github.com/qubitcdev-code/QBTC/pull/60). Wire v2 implements 18-decimal amounts and uses its own genesis and dedicated data directory. For compatibility rules, see [Devnet v2](../protocol/devnet-v2.md). Use the record for the archive under test. Earlier signed packages include [`v0.2.0-testnet.5`](#v020-testnet5-rehearsal) and [`v0.2.0-testnet.3`](#package-identity).
+
+## v0.2.0-testnet.10 validation
+
+The signed testnet.10 packages include the corrected archive operator guides from [PR #96](https://github.com/qubitcdev-code/QBTC/pull/96). The [standard package workflow](testnet-package.md#sign-a-locally-rehearsed-apple-silicon-archive) used the local Apple Silicon rehearsal mode from [PR #99](https://github.com/qubitcdev-code/QBTC/pull/99). The hosted macOS jobs for both [testnet.9 attempts](https://github.com/qubitcdev-code/QBTC/actions/runs/48511444241) ended before runner assignment and the paired attestation was skipped. The ledger and node source are unchanged since testnet.8.
+
+| Field | Verified value |
+| --- | --- |
+| Reviewed main revision | `3ff38ed38a6bb5539adb5e25ff1394daa69a92ec` |
+| Main Ledger CI | [Main-branch run 48517005156](https://github.com/qubitcdev-code/QBTC/actions/runs/48517005156) |
+| Package workflow | [Exact run attempt](https://github.com/qubitcdev-code/QBTC/actions/runs/48517908607/attempts/1) |
+| Linux native rehearsal | [Hosted Linux job](https://github.com/qubitcdev-code/QBTC/actions/runs/48517908607/job/149052710445) |
+| Apple Silicon archive | [Hosted Linux cross-build](https://github.com/qubitcdev-code/QBTC/actions/runs/48517908607/job/149052709783) with matching local Apple Silicon rehearsal |
+| Paired build attestation | [Provenance job](https://github.com/qubitcdev-code/QBTC/actions/runs/48517908607/job/149053652516) |
+| Apple Silicon archive SHA-256 | `6b7a6aa304a6a6797b3b0583e41d4cbc1e481477ab12c0073057bc4a1528a07b` ([artifact](https://github.com/qubitcdev-code/QBTC/actions/runs/48517908607/artifacts/16390971912)) |
+| Linux amd64 archive SHA-256 | `0e4d4199c17a937357abb3e99ee7e4f5ed322043131faf5e3ee29bff64323bd4` ([artifact](https://github.com/qubitcdev-code/QBTC/actions/runs/48517908607/artifacts/16390583117)) |
+
+The downloaded archives and sidecars matched independent local rebuilds byte for byte. The hosted cross-build matched the digest of the Apple Silicon archive that passed the four native integration tests. [Offline verification](testnet-package.md#verify-retained-archives-offline) authenticated both archives against the same signed statement, exact run attempt, and full source revision. A different source revision was rejected. The Actions artifacts expire on 2027-01-09 UTC.
+
+A clean local Apple Silicon extraction followed the bundled startup and transfer guides on four loopback validators and a separate observer. The observer synced from genesis and independently authenticated the transfer at its execution height using the signed successor. Both paths agreed on the following record.
+
+| Checkpoint | Verified value |
+| --- | --- |
+| Execution height | 3 |
+| Transaction hash | `6df0040902636f6b041a10b8983075e97a9b04b3db8f91910447d4d10525cd8d` |
+| AppHash | `7d6ac85d6f7194eb6e770617c03c4cad69da44a09b2eb893f05c50398295aac8` |
+| Results hash | `6e340b9cffb37a989ca544e6bb780a2c78901d3fb33738768511a30617afa01d` |
+| Funds | 100 QBTC at genesis, 10 QBTC to the recipient, 89 QBTC change, and a single 1 QBTC fee burn |
+
+Reproduce the tests with the [exact-package commands](#v020-testnet8-validation) and the [bundled test transfer procedure](testnet-transfer.md). The separate deployment and independent-operator gates remain pending in [Issue #24](https://github.com/qubitcdev-code/QBTC/issues/24). Candidate validation is tracked in [Issue #100](https://github.com/qubitcdev-code/QBTC/issues/100).
 
 ## Package identity
 
@@ -24,7 +53,7 @@ Follow the [package guide](testnet-package.md#verify-and-extract-a-candidate) wi
 
 | Gate | Status | Evidence or required input |
 | --- | --- | --- |
-| Package and provenance | Pass | For `v0.2.0-testnet.8`, `v0.2.0-testnet.7`, and `v0.2.0-testnet.6`, both native package jobs and the paired GitHub attestation passed. Offline verification tied each archive pair to its reviewed main commit. For `v0.2.0-testnet.5`, GitHub-hosted Ubuntu rebuilt both exact archives and signed their digests and build input record. Apple Silicon exercised the matching macOS archive locally. The earlier `v0.2.0-testnet.3` archives passed both hosted native rehearsals and paired provenance. |
+| Package and provenance | Pass | The [testnet.10 archives](#v020-testnet10-validation) passed paired provenance, Apple Silicon local rehearsal, and native Linux rehearsal. For `v0.2.0-testnet.8`, `v0.2.0-testnet.7`, and `v0.2.0-testnet.6`, both native package jobs and the paired GitHub attestation passed. Offline verification tied each archive pair to its reviewed main commit. For `v0.2.0-testnet.5`, GitHub-hosted Ubuntu rebuilt both exact archives and signed their digests and build input record. Apple Silicon exercised the matching macOS archive locally. The earlier `v0.2.0-testnet.3` archives passed both hosted native rehearsals and paired provenance. |
 | Wire v2 amounts and compatibility | Pass for the candidate | Use the [precision acceptance procedure](devnet-v2-precision.md) and the [wire v2 specification](../protocol/devnet-v2.md). The native package exercise includes a 25 QBTC transfer and a one-atomic-unit transfer, with exact fees and balances. |
 | Local startup, availability, and recovery | Pass | The signed testnet.6, testnet.7, and testnet.8 packages passed fresh startup, recovery, and separate 30-minute four-validator Docker regressions. The retained-chain test uses testnet.6. The [testnet.8 mixed-platform rehearsal](#mixed-platform-shared-genesis-with-testnet8) confirms shared genesis and recovery across both signed targets. For the Docker procedure and the 30-minute run, see [PR #41](https://github.com/qubitcdev-code/QBTC/pull/41). The [testnet.8 fault rehearsal](#quorum-recovery-and-p2p-partitions-with-testnet8) covers all ten validator outages and both network partitions. The [testnet.7 fault rehearsal](#local-network-partitions-and-recovery-with-testnet7) includes the instrumented source crash cases. The [abrupt restart rehearsal](#local-abrupt-restart-with-testnet6) records the earlier testnet.6 crash results. |
 | Local observer sync, finality, and state | Pass | Fresh non-signing observers independently replayed the testnet.6, testnet.7, and testnet.8 Docker workload checkpoints from genesis. The testnet.7 and testnet.8 observers also verified all 1,018 workload transfers in each fixture at their recorded heights. |
