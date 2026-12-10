@@ -4,7 +4,7 @@ The signed wire v2 [`v0.2.0-testnet.11` candidate](#v020-testnet11-validation) a
 
 ## v0.2.0-testnet.11 validation
 
-The signed testnet.11 candidate includes [explicit multi-input wallet transfers](https://github.com/qubitcdev-code/QBTC/pull/113). The packaged node signs each selected input at its transaction position, and the packaged collector verifies the ordered consumed outputs and fee against authenticated receipts from separate endpoints. See the [transfer guide](testnet-transfer.md#spend-multiple-outputs-from-one-wallet).
+The signed testnet.11 candidate includes [explicit multi-input wallet transfers](https://github.com/qubitcdev-code/QBTC/pull/113). The packaged node signs each selected input at its transaction position, and the packaged collector verifies the ordered consumed outputs and fee against authenticated receipts from separate endpoints. See the [transfer guide](testnet-transfer.md#spend-multiple-outputs-from-one-wallet). The [case-by-case acceptance report](testnet11-acceptance-report.md) records the wire v2 verdicts and the full signed-archive outage matrix.
 
 | Field | Verified value |
 | --- | --- |

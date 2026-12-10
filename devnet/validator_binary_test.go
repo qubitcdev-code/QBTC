@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"net"
 	"os"
 	"os/exec"
@@ -43,7 +44,12 @@ func binaryValidatorStartArgs(n *localNode) []string {
 }
 
 func TestValidatorBinaryNetwork(t *testing.T) {
-	binary := buildNodeBinary(t)
+	binary := os.Getenv("QBTC_TEST_NODE_BINARY")
+	if binary == "" {
+		binary = buildNodeBinary(t)
+	} else if !filepath.IsAbs(binary) {
+		t.Fatal("QBTC_TEST_NODE_BINARY must be an absolute path")
+	}
 	manifest, manifestFile, nodes, entries := provisionBinaryValidators(t, binary, nil)
 	verifier := NewVerifier(manifest)
 
@@ -70,9 +76,40 @@ func TestValidatorBinaryNetwork(t *testing.T) {
 	for _, n := range nodes {
 		n.startCommand(t, exec.Command(binary, binaryValidatorStartArgs(n)...))
 	}
-	for _, n := range nodes {
-		waitHeight(t, n, 4)
+	genesisTx := utxo.GenesisTxID(manifest.NetworkID())
+	initialOutputs := make(map[utxo.Outpoint]utxo.Output)
+	for index, output := range manifest.LedgerGenesis().Allocations {
+		initialOutputs[utxo.Outpoint{TxID: genesisTx, Index: uint32(index)}] = output
 	}
+	var initialAppHash utxo.Hash
+	for i, n := range nodes {
+		waitHeight(t, n, 4)
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		t.Cleanup(cancel)
+		startup := replayThrough(t, ctx, n, manifest, 1)
+		status, err := n.client.Status(ctx)
+		cancel()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if status.NodeInfo.Network != manifest.ChainID() || status.ValidatorInfo.VotingPower != 1 ||
+			!bytes.Equal(status.ValidatorInfo.Address, signerAddress(t, manifest, entries[i])) {
+			t.Fatalf("validator %d started with unexpected network identity or voting power", i+1)
+		}
+		if startup.Height != 1 || startup.TransactionCount != 0 || startup.GenesisSupply != manifest.Supply() ||
+			startup.BurnedFees != (utxo.Amount{}) || !maps.Equal(startup.UTXOs, initialOutputs) {
+			t.Fatalf("validator %d does not agree with the initial allocations and supply", i+1)
+		}
+		if i == 0 {
+			initialAppHash = startup.AppHash
+		}
+		if startup.AppHash != initialAppHash {
+			t.Fatalf("validator %d reports a different height-1 AppHash", i+1)
+		}
+		checkState(t, waitState(t, n, 1), startup)
+	}
+	t.Logf("four equal-power validators on %s agree at height 1: AppHash %x, supply %s atomic units",
+		manifest.ChainID(), initialAppHash, manifest.Supply())
 	peer := nodes[0]
 
 	raw, _, _, change := signedDevnetTransfer(t, manifest, testQBTC(t, 10))

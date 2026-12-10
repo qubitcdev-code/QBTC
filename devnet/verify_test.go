@@ -11,6 +11,7 @@ import (
 	abci "github.com/cometbft/cometbft/abci/types"
 	cometml "github.com/cometbft/cometbft/crypto/mldsa65"
 	cmtversion "github.com/cometbft/cometbft/proto/tendermint/version"
+	"github.com/cometbft/cometbft/state"
 	"github.com/cometbft/cometbft/types"
 	"github.com/cometbft/cometbft/version"
 	utxo "github.com/qubitcdev-code/QBTC"
@@ -260,7 +261,15 @@ func TestResultCommitment(t *testing.T) {
 	if err != nil || bytes.Equal(valid, empty) {
 		t.Fatalf("single result commitment: %x, %v", valid, err)
 	}
-	for _, result := range []*abci.ExecTxResult{nil, {Code: 1}, {Data: []byte{1}}, {GasUsed: 1}, {Log: "unexpected"}} {
+	// Change only a committed result field. The associated application state is unchanged.
+	changed := []*abci.ExecTxResult{{Data: []byte{1}}}
+	if bytes.Equal(state.TxResultsHash(changed), valid) {
+		t.Fatal("the changed result data did not change the results hash")
+	}
+	if _, err := ResultCommitment(1, changed); err == nil {
+		t.Fatal("accepted result data inconsistent with the QBTC success format")
+	}
+	for _, result := range []*abci.ExecTxResult{nil, {Code: 1}, {GasUsed: 1}, {Log: "unexpected"}} {
 		if _, err := ResultCommitment(1, []*abci.ExecTxResult{result}); err == nil {
 			t.Fatalf("accepted unexpected result: %+v", result)
 		}
