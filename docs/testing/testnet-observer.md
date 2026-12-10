@@ -15,11 +15,11 @@ Use the manifest distributed by the testnet organizers. Verify its identity agai
 
 ## Start and verify
 
-Replace the example peer with an operator-supplied P2P node ID and address. The observer dials the supplied peers and serves RPC on `127.0.0.1:26657` by default.
+Replace the example peer with an operator-supplied P2P node ID and address. The observer dials the supplied peers. These examples set its RPC listener to `127.0.0.1:27657` so it can run beside a reference node on the default RPC port, `26657`.
 
 ```sh
-./qbtc-node start --home observer --peers NODE_ID@HOST:26656
-curl --fail http://127.0.0.1:26657/status
+./qbtc-node start --home observer --peers NODE_ID@HOST:26656 --rpc-listen 127.0.0.1:27657
+curl --fail http://127.0.0.1:27657/status
 ```
 
 Status reports the P2P identity, network, latest block height, and whether the node is catching up. Use `--rpc-listen` or `--p2p-listen` to choose alternate IP addresses and ports. Keep RPC on loopback unless the listener is intentionally managed for remote access.
@@ -28,7 +28,7 @@ To verify execution at height H, wait until the observer has the signed block at
 
 ```sh
 ./qbtc-node verify --manifest testnet-manifest.json \
-  --rpc http://127.0.0.1:26657 --height 12 --tx-hash TRANSACTION_HASH
+  --rpc http://127.0.0.1:27657 --height 12 --tx-hash TRANSACTION_HASH
 ```
 
 The verifier checks the signed headers against the fixed validator set, replays the ordered transactions in an independent temporary ledger, and checks the state and result hashes against the signed successor. It reports the authenticated execution height, block hash, application hash, results hash, and matching transaction hash when requested. The RPC endpoint supplies data. The trusted manifest determines which validator signatures the verifier accepts.
@@ -44,7 +44,7 @@ The snapshot verifier authenticates a diagnostic state export using block H, its
 Capture the latest snapshot once, preserving the execution height in the record. This example uses Python and `jq`.
 
 ```sh
-rpc=http://127.0.0.1:26657
+rpc=http://127.0.0.1:27657
 curl --fail --silent --show-error "$rpc/abci_query?path=%22%2Fstate%22" |
   jq -er 'select(.result.response.code == null or .result.response.code == 0) | .result.response.value' |
   python3 -c 'import base64,sys; sys.stdout.buffer.write(base64.b64decode(sys.stdin.read()))' > snapshot.json
