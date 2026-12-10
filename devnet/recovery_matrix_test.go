@@ -7,6 +7,8 @@ import (
 	"context"
 	"fmt"
 	"maps"
+	"os"
+	"os/exec"
 	"path/filepath"
 	"testing"
 	"time"
@@ -23,27 +25,40 @@ const (
 )
 
 func TestFourValidatorRecoveryMatrix(t *testing.T) {
+	binary := os.Getenv("QBTC_TEST_NODE_BINARY")
+	if binary != "" {
+		if !filepath.IsAbs(binary) {
+			t.Fatal("QBTC_TEST_NODE_BINARY must be an absolute path")
+		}
+		t.Logf("running validator matrix with %s", filepath.Base(binary))
+	}
 	for i := range 4 {
 		t.Run(fmt.Sprintf("offline-%d", i+1), func(t *testing.T) {
 			t.Parallel()
-			testOneValidatorOffline(t, i)
+			testOneValidatorOffline(t, binary, i)
 		})
 	}
 	for i := range 4 {
 		for j := i + 1; j < 4; j++ {
 			t.Run(fmt.Sprintf("pair-%d-%d", i+1, j+1), func(t *testing.T) {
 				t.Parallel()
-				testQuorumLossPair(t, i, j)
+				testQuorumLossPair(t, binary, i, j)
 			})
 		}
 	}
 }
 
-func startMatrixNetwork(t *testing.T) (*genesis.Manifest, *Verifier, []*localNode, utxo.Hash, utxo.Snapshot) {
+func startMatrixNetwork(t *testing.T, binary string) (*genesis.Manifest, *Verifier, []*localNode, utxo.Hash, utxo.Snapshot) {
 	t.Helper()
-	manifest, validators := makeNetwork(t)
+	var manifest *genesis.Manifest
+	var validators []*localNode
+	if binary == "" {
+		manifest, validators = makeNetwork(t)
+	} else {
+		manifest, _, validators, _ = provisionBinaryValidators(t, binary, nil)
+	}
 	for _, validator := range validators {
-		validator.start(t)
+		startMatrixValidator(t, binary, validator)
 	}
 	for _, validator := range validators {
 		waitHeight(t, validator, 5)
@@ -57,9 +72,18 @@ func startMatrixNetwork(t *testing.T) (*genesis.Manifest, *Verifier, []*localNod
 	return manifest, verifier, validators, txID, baseline
 }
 
-func testOneValidatorOffline(t *testing.T, offline int) {
+func startMatrixValidator(t *testing.T, binary string, validator *localNode) {
 	t.Helper()
-	manifest, verifier, validators, funding, baseline := startMatrixNetwork(t)
+	if binary == "" {
+		validator.start(t)
+		return
+	}
+	validator.startCommand(t, exec.Command(binary, binaryValidatorStartArgs(validator)...))
+}
+
+func testOneValidatorOffline(t *testing.T, binary string, offline int) {
+	t.Helper()
+	manifest, verifier, validators, funding, baseline := startMatrixNetwork(t, binary)
 	validators[offline].stop(t)
 	stopped := time.Now()
 	active := make([]*localNode, 0, 3)
@@ -73,7 +97,7 @@ func testOneValidatorOffline(t *testing.T, offline int) {
 	raw := matrixSpend(t, manifest.NetworkID(), input, baseline.UTXOs[input], 1, 2, testQBTC(t, 7), testQBTC(t, 1))
 	confirmed := confirmMatrixTransfer(t, manifest, verifier, active, baseline, raw, testQBTC(t, 1), stopped, 60*time.Second)
 	restarted := time.Now()
-	validators[offline].start(t)
+	startMatrixValidator(t, binary, validators[offline])
 	verifyMatrixAgreement(t, manifest, verifier, validators, confirmed)
 	if elapsed := time.Since(restarted); elapsed > 120*time.Second {
 		t.Fatalf("validator catch-up and authentication took %s", elapsed)
@@ -82,9 +106,9 @@ func testOneValidatorOffline(t *testing.T, offline int) {
 		offline+1, confirmed.Height, time.Since(restarted).Round(time.Millisecond))
 }
 
-func testQuorumLossPair(t *testing.T, first, second int) {
+func testQuorumLossPair(t *testing.T, binary string, first, second int) {
 	t.Helper()
-	manifest, verifier, validators, funding, baseline := startMatrixNetwork(t)
+	manifest, verifier, validators, funding, baseline := startMatrixNetwork(t, binary)
 	validators[first].stop(t)
 	validators[second].stop(t)
 	active := make([]*localNode, 0, 3)
@@ -98,7 +122,7 @@ func testQuorumLossPair(t *testing.T, first, second int) {
 	pending := matrixSpend(t, manifest.NetworkID(), bobInput, baseline.UTXOs[bobInput], 2, 1, testQBTC(t, 2), utxo.Amount{})
 	assertMatrixStall(t, verifier, active, pending)
 	restored := time.Now()
-	validators[first].start(t)
+	startMatrixValidator(t, binary, validators[first])
 	active = append(active, validators[first])
 	queued := confirmMatrixTransfer(t, manifest, verifier, active, baseline, pending, utxo.Amount{}, restored, 120*time.Second)
 
@@ -106,7 +130,7 @@ func testQuorumLossPair(t *testing.T, first, second int) {
 	raw := matrixSpend(t, manifest.NetworkID(), input, queued.UTXOs[input], 1, 2, testQBTC(t, 3), testQBTC(t, 1))
 	confirmed := confirmMatrixTransfer(t, manifest, verifier, active, queued, raw, testQBTC(t, 1), restored, 120*time.Second)
 	caughtUp := time.Now()
-	validators[second].start(t)
+	startMatrixValidator(t, binary, validators[second])
 	verifyMatrixAgreement(t, manifest, verifier, validators, confirmed)
 	if elapsed := time.Since(caughtUp); elapsed > 120*time.Second {
 		t.Fatalf("fourth validator catch-up and authentication took %s", elapsed)
@@ -246,6 +270,7 @@ func confirmMatrixTransfer(t *testing.T, manifest *genesis.Manifest, verifier *V
 func verifyMatrixAgreement(t *testing.T, manifest *genesis.Manifest, verifier *Verifier, validators []*localNode, state utxo.Snapshot) {
 	t.Helper()
 	height := int64(state.Height)
+	var resultsHash []byte
 	for _, validator := range validators {
 		verifyAnchor(t, validator, verifier, state)
 		ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
@@ -255,6 +280,10 @@ func verifyMatrixAgreement(t *testing.T, manifest *genesis.Manifest, verifier *V
 			report.State.BurnedFees != state.BurnedFees || !maps.Equal(report.State.UTXOs, state.UTXOs) {
 			t.Fatalf("validator %s differs at agreed height %d: %v", filepath.Base(validator.home), height, err)
 		}
+		if resultsHash != nil && !bytes.Equal(report.ResultsHash, resultsHash) {
+			t.Fatalf("validator %s differs on results hash at agreed height %d", filepath.Base(validator.home), height)
+		}
+		resultsHash = report.ResultsHash
 		checkState(t, waitState(t, validator, height), state)
 		t.Logf("validator %s confirmed block %x, AppHash %x, and result hash %x at height %d",
 			filepath.Base(validator.home), report.State.LastBlockHash, report.State.AppHash, report.ResultsHash, height)
