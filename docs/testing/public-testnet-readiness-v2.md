@@ -178,3 +178,13 @@ The [full-duration validator matrix](devnet-quorum-matrix.md#run) passed all ten
 All six two-validator pairs held both surviving endpoints at their authenticated heights during the 60-second observation after a 10-second drain. The fresh transfer entered a survivor's mempool during the stall. Restoring the third validator with its existing signer and ledger files finalized that exact queued transfer at zero fee, then finalized a fresh fee-bearing transfer. Restoring the fourth produced agreeing block hashes, AppHash, results commitments, UTXOs, and burned fees across all four local validators. For single outages, the first-transfer interval starts after shutdown. For pair outages, it starts before restarting the third validator. The intervals include observing the signed successor.
 
 The source integration fixture also passed its single-outage and quorum-loss smoke cases with the override unset. Keep the JSON event log with the archive identity, per-case transport hashes, and authenticated state commitments. See [Issue #65](https://github.com/qubitcdev-code/QBTC/issues/65).
+
+### Local P2P partitions with testnet.6
+
+The [local partition rehearsal](devnet-quorum-matrix.md#p2p-partitions) exercised the signed Apple Silicon testnet.6 package. It held the four loopback validator processes and their signer identities constant and changed only the TCP relays between the peers.
+
+- In the 3:1 partition, exactly the three connected validators signed the fresh transfer at height 13. The isolated validator held height 7. After reconnecting, all four authenticated the same transfer, UTXO state, and results.
+- In the 2:2 partition, each group held its recorded heights after a 10-second drain. The four recorded heights were 17, 17, 17, 17. The minimum-unit transfer entered a mempool and remained unconfirmed throughout 60.248 seconds across 74 observations.
+- After healing the 2:2 partition, the queued transfer finalized at execution height 18. All four endpoints completed the same-height verification in 7.754 seconds from healing. The AppHash was `50eb175be0173402eedd7b373df7b87ae98791fbf8d9658e096159799dd7f68a` and the results hash was `6e340b9cffb37a989ca544e6bb780a2c78901d3fb33738768511a30617afa01d`. The sender and recipient held 98996999999999999999 and 1000000000000000001 atomic units, respectively. Their balances plus the 3000000000000000 atomic units burned reconciled to the 100 QBTC genesis supply.
+
+Both tests ran in one physical failure domain on the local Mac. [Issue #67](https://github.com/qubitcdev-code/QBTC/issues/67) records the scope. [Issue #24](https://github.com/qubitcdev-code/QBTC/issues/24) tracks independent deployment and public activation.
