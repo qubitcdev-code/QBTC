@@ -37,13 +37,17 @@ def check_package_links(operator_root):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--bin", type=Path, required=True)
+    parser.add_argument("--bin", type=Path)
     parser.add_argument("--operator-root", type=Path, default=Path(__file__).resolve().parents[1],
                         help="source checkout or extracted operator archive")
     parser.add_argument("--check-package-links", action="store_true")
     args = parser.parse_args()
+    if args.bin is None and not args.check_package_links:
+        parser.error("provide --bin or --check-package-links")
     if args.check_package_links:
         check_package_links(args.operator_root)
+    if args.bin is None:
+        return
     script = args.operator_root / "scripts/assemble-testnet-genesis.py"
     template = args.operator_root / "genesis/testdata/devnet-v2.json"
     manifest = json.loads(template.read_text())

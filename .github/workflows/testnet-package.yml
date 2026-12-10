@@ -8,14 +8,25 @@ on:
         description: Testnet candidate version
         required: true
         type: string
+      darwin_build:
+        description: Apple Silicon build and rehearsal mode
+        default: hosted-native
+        type: choice
+        options:
+          - hosted-native
+          - cross-build-with-local-rehearsal
+      local_darwin_sha256:
+        description: SHA-256 of the Apple Silicon archive already rehearsed locally
+        required: false
+        type: string
 
 permissions:
   contents: read
 
 jobs:
   package:
-    name: Rehearse ${{ matrix.target }} package
-    runs-on: ${{ matrix.runner }}
+    name: ${{ matrix.target == 'darwin-arm64' && inputs.darwin_build == 'cross-build-with-local-rehearsal' && 'Cross-build darwin-arm64 package' || format('Rehearse {0} package', matrix.target) }}
+    runs-on: ${{ matrix.target == 'darwin-arm64' && inputs.darwin_build == 'cross-build-with-local-rehearsal' && 'ubuntu-24.04' || matrix.runner }}
     timeout-minutes: 15
     strategy:
       fail-fast: false
@@ -44,7 +55,26 @@ jobs:
           cmp "$RUNNER_TEMP/package/$archive" "$RUNNER_TEMP/rebuild/$archive"
           cmp "$RUNNER_TEMP/package/$archive.sha256" "$RUNNER_TEMP/rebuild/$archive.sha256"
           ( cd "$RUNNER_TEMP/package" && shasum -a 256 -c "$archive.sha256" )
+      - name: Match the locally rehearsed Apple Silicon archive
+        if: matrix.target == 'darwin-arm64' && inputs.darwin_build == 'cross-build-with-local-rehearsal'
+        shell: bash
+        env:
+          LOCAL_DARWIN_SHA256: ${{ inputs.local_darwin_sha256 }}
+        run: |
+          if [[ ! "$LOCAL_DARWIN_SHA256" =~ ^[0-9a-f]{64}$ ]]; then
+            printf 'Provide the SHA-256 of the locally rehearsed Apple Silicon archive.\n' >&2
+            exit 1
+          fi
+          name="qbtc-node-${PACKAGE_VERSION}-${PACKAGE_TARGET}"
+          cd "$RUNNER_TEMP/package"
+          printf '%s  %s.tar\n' "$LOCAL_DARWIN_SHA256" "$name" | shasum -a 256 -c -
+          mkdir "$RUNNER_TEMP/cross-unpacked"
+          tar -xf "$name.tar" -C "$RUNNER_TEMP/cross-unpacked"
+          python3 "$GITHUB_WORKSPACE/scripts/check-testnet-handoff.py" \
+            --operator-root "$RUNNER_TEMP/cross-unpacked/$name" --check-package-links
+          printf 'The hosted cross-build matches the supplied native rehearsal digest. Retain the local test evidence separately.\n' >> "$GITHUB_STEP_SUMMARY"
       - name: Verify and exercise the packaged node
+        if: matrix.target == 'linux-amd64' || runner.os == 'macOS'
         shell: bash
         run: |
           name="qbtc-node-${PACKAGE_VERSION}-${PACKAGE_TARGET}"
