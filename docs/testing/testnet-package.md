@@ -44,6 +44,21 @@ Use the validator, observer, and transfer guides from the verified archive. Thei
 
 In a wire v2 archive the [validator guide](testnet-validator.md), [observer guide](testnet-observer.md), and [transfer guide](testnet-transfer.md) are under `docs/testing/`. Run the operator commands from the archive root. To inspect the example engine genesis, run `./qbtc-node genesis --manifest genesis/testdata/devnet-v2.json`. Use the example only to check the manifest format. Use the manifest agreed by the operators when joining a shared network.
 
+### Verify retained archives offline
+
+For wire v2 candidates from the standard workflow with a paired attestation, retain both original archives, both checksum sidecars, and the paired attestation as `candidate.attestations.jsonl`. While online, run `gh attestation download "$archive" --repo qubitcdev-code/QBTC` against one original archive. Save its output bundle under that name. The same signed statement must cover both archives.
+
+Obtain the candidate version, source SHA, exact Actions run attempt URL, and SHA-256 values from the [candidate record](public-testnet-readiness-v2.md) through a trusted channel. From a trusted online environment, fetch the Sigstore trust roots with `gh attestation trusted-root > trusted-root.jsonl` and transfer that file separately from the archives. Use a trusted checkout or copy of the verifier. [GitHub offline attestation documentation](https://docs.github.com/en/actions/how-tos/secure-your-work/use-artifact-attestations/verify-attestations-offline)
+
+From the repository root, or with the path to a trusted copy of the script, verify the retained pair using Bash, GitHub CLI, jq, shasum, and tar. The verification uses an empty GitHub CLI configuration and runs without network access.
+
+```sh
+bash scripts/verify-testnet-candidate.sh "$archive_dir" "$trusted_root" \
+  "$version" "$revision" "$run_attempt_url" "$linux_sha256" "$darwin_sha256"
+```
+
+The verifier checks both expected digests and checksum sidecars, the repository ID, the GitHub-hosted signing workflow and its revision, the source ref and revision, the run attempt, and the two subjects of the same signed statement. It then checks the packaged build metadata. Continue to extraction only after the command succeeds. Run `./qbtc-node version` from the extracted directory and check its version and revision against the candidate record.
+
 ## Rebuild the archive
 
 Use Git and Python 3 with the Go toolchain configured in the package script. The script selects Go 1.27.4 and uses the committed module checksums. Use the exact version and revision in the candidate record. The `v0.1.0-testnet.*` series is reserved for wire v1 source revisions. Run from the repository root.
