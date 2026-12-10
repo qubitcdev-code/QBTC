@@ -41,6 +41,11 @@ func (boundedRPCTransport) RoundTrip(request *http.Request) (*http.Response, err
 	return response, nil
 }
 
+type verifiedInput struct {
+	TxID  string `json:"tx_id"`
+	Index uint32 `json:"index"`
+}
+
 func verifyHistory(ctx context.Context, args []string, stdout io.Writer) error {
 	flags := flag.NewFlagSet("verify", flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
@@ -95,16 +100,17 @@ func verifyHistory(ctx context.Context, args []string, stdout io.Writer) error {
 	}
 
 	output := struct {
-		ChainID          string                  `json:"chain_id"`
-		Height           uint64                  `json:"execution_height"`
-		BlockHash        string                  `json:"block_hash"`
-		AppHash          string                  `json:"app_hash"`
-		ResultsHash      string                  `json:"results_hash"`
-		BurnedFees       string                  `json:"burned_fees"`
-		TransactionHash  string                  `json:"transaction_hash,omitempty"`
-		TransactionID    string                  `json:"transaction_id,omitempty"`
-		TransactionCount uint32                  `json:"transaction_count"`
-		UnspentOutputs   *[]abciapp.OutputRecord `json:"unspent_outputs,omitempty"`
+		ChainID           string                  `json:"chain_id"`
+		Height            uint64                  `json:"execution_height"`
+		BlockHash         string                  `json:"block_hash"`
+		AppHash           string                  `json:"app_hash"`
+		ResultsHash       string                  `json:"results_hash"`
+		BurnedFees        string                  `json:"burned_fees"`
+		TransactionHash   string                  `json:"transaction_hash,omitempty"`
+		TransactionID     string                  `json:"transaction_id,omitempty"`
+		TransactionInputs []verifiedInput         `json:"transaction_inputs,omitempty"`
+		TransactionCount  uint32                  `json:"transaction_count"`
+		UnspentOutputs    *[]abciapp.OutputRecord `json:"unspent_outputs,omitempty"`
 	}{
 		ChainID: manifest.ChainID(), Height: report.State.Height,
 		BlockHash: hex.EncodeToString(report.State.LastBlockHash[:]),
@@ -120,6 +126,14 @@ func verifyHistory(ctx context.Context, args []string, stdout io.Writer) error {
 				}
 				output.TransactionID = hex.EncodeToString(bodyID[:])
 				output.TransactionHash = hex.EncodeToString(wanted[:])
+				decoded, err := utxo.DecodeTransaction(tx)
+				if err != nil {
+					return err
+				}
+				for _, input := range decoded.Inputs {
+					output.TransactionInputs = append(output.TransactionInputs,
+						verifiedInput{TxID: hex.EncodeToString(input.TxID[:]), Index: input.Index})
+				}
 				break
 			}
 		}
