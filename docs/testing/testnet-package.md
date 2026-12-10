@@ -73,6 +73,12 @@ python3 scripts/package-testnet.py --version "$version" --source "$revision" \
 
 The build exports the specified commit into a temporary directory, sets the version and revision in the executable, and writes a deterministic tar archive. The job builds the same revision twice and compares both archives. It then verifies the checksum, extracts the package, checks shared-genesis assembly with the bundled tools, and runs that exact executable in a local four-validator network with a separate observer.
 
+### Sign a locally rehearsed Apple Silicon archive
+
+When a hosted Apple Silicon runner is unavailable, rebuild the reviewed main revision on Apple Silicon with the candidate version. Extract the archive and run the four packaged integration tests documented in the [wire v2 readiness record](https://github.com/qubitcdev-code/QBTC/blob/main/docs/testing/public-testnet-readiness-v2.md#v020-testnet8-validation) against that exact executable and collector. Save the test log and the SHA-256 of the rehearsed archive.
+
+Dispatch the standard package workflow on the same main revision and version. Set `darwin_build` to `cross-build-with-local-rehearsal` and enter the tested archive digest as `local_darwin_sha256`. The hosted Linux job builds the Apple Silicon archive twice, compares the clean builds, checks the extracted guide links, and confirms the archive matches that digest. The Linux package still runs its native integration tests. The paired attestation covers the resulting archives. Retain the Apple Silicon runtime evidence alongside that build record.
+
 ## Record evidence before activation
 
 Associate these records with the candidate and network manifest.
