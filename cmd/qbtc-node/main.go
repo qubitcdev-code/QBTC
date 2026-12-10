@@ -12,6 +12,7 @@ import (
 
 	cmtjson "github.com/cometbft/cometbft/libs/json"
 	"github.com/qubitcdev-code/QBTC/genesis"
+	"github.com/qubitcdev-code/QBTC/internal/commitmetrics"
 )
 
 const usage = `Usage
@@ -22,6 +23,7 @@ const usage = `Usage
   qbtc-node start --home PATH --peers ID@HOST:PORT[,ID@HOST:PORT...] [--validator] [--rpc-listen IP:PORT] [--p2p-listen IP:PORT] [--allow-duplicate-ip] [--log-level LEVEL]
   qbtc-node wallet-init --wallet PATH
   qbtc-node send --manifest PATH --wallet PATH --input TXID:INDEX --to OWNER_ID --amount UNITS --fee UNITS [--rpc URL] [--snapshot PATH]
+  qbtc-node commit-metrics --manifest PATH --height HEIGHT [--samples COUNT] < commit.json
   qbtc-node verify-snapshot --manifest PATH --snapshot PATH [--rpc URL]
   qbtc-node verify --manifest PATH [--height HEIGHT] [--rpc URL] [--tx-hash HASH] [--owner-id OWNER_ID]
 `
@@ -29,13 +31,13 @@ const usage = `Usage
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	if err := run(ctx, os.Args[1:], os.Stdout, os.Stderr); err != nil {
+	if err := run(ctx, os.Args[1:], os.Stdin, os.Stdout, os.Stderr); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
 }
 
-func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
+func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	if len(args) == 1 && (args[0] == "--help" || args[0] == "-h") {
 		_, err := io.WriteString(stdout, usage)
 		return err
@@ -58,6 +60,8 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 		return provisionWallet(args[1:], stdout)
 	case "send":
 		return sendTransfer(ctx, args[1:], stdout)
+	case "commit-metrics":
+		return commitmetrics.Run("qbtc-node commit-metrics", args[1:], stdin, stdout)
 	case "verify-snapshot":
 		return verifySnapshot(ctx, args[1:], stdout)
 	case "verify":
