@@ -28,6 +28,19 @@ The packaged Linux and Apple Silicon rehearsals passed startup and observer repl
 
 Both fixtures reported results hash `6e340b9cffb37a989ca544e6bb780a2c78901d3fb33738768511a30617afa01d` and cumulative burned fees of `1000000000000000003` atomic units. Reproduce from the reviewed source revision with the [packaged integration tests](#v020-testnet8-validation) and the extracted testnet.11 binary and collector. Use the [testnet.10 record](#v020-testnet10-validation) for its sustained workload, quorum, mixed-platform, and retained-ledger evidence. [Issue #114](https://github.com/qubitcdev-code/QBTC/issues/114) · [Independent operator prerequisites](https://github.com/qubitcdev-code/QBTC/issues/24)
 
+### Finality and transaction proof rejection
+
+The source-level checks cover FIN-02 and FIN-03 in the [devnet acceptance plan](devnet-acceptance-v0.1.md#4-functional-and-safety-cases). The verifier rejected insufficient votes, invalid slots and flags, altered commit height, round and block ID, and correctly signed headers from another chain or height. It authenticated the exact transaction body and transport hashes when the proof matched committed data. It rejected broadcasts paired with a different proof and valid commits for empty or unrelated blocks.
+
+Run the deterministic checks with the race detector from a checkout containing [Issue #122's regression cases](https://github.com/qubitcdev-code/QBTC/issues/122).
+
+```sh
+go test -race -count=1 ./devnet \
+  -run '^(TestFullCommitVerification|TestRejectCommitOutsideTrustedContext|TestVerifyTransactionBindsCommittedData)$'
+```
+
+The checks exercise the verifier source used in testnet.11. The signed package rehearsals use real reference and observer RPC endpoints to authenticate transfer data and state commitments.
+
 ### Local rolling upgrade from testnet.10 to testnet.11
 
 The verified Apple Silicon archives for testnet.10 and testnet.11 ran one disposable four-validator network on loopback. Testnet.10 created the wire v2 ledger and confirmed the initial spend at height 4. Each validator stopped cleanly, retained its original home and current signing state, and restarted with testnet.11. Genesis, P2P key, and validator key digests remained identical. For each offline window, the three remaining validators signed a new transfer block and its successor before the stopped validator restarted.
