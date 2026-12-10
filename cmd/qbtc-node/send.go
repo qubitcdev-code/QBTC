@@ -21,6 +21,7 @@ func sendTransfer(ctx context.Context, args []string, stdout io.Writer) error {
 	flags.SetOutput(io.Discard)
 	path := flags.String("manifest", "", "trusted QBTC genesis manifest")
 	endpoint := flags.String("rpc", defaultRPC, "CometBFT RPC endpoint")
+	snapshotPath := flags.String("snapshot", "", "complete UTXO snapshot with a signed successor")
 	wallet := flags.String("wallet", "", "private test wallet path")
 	input := flags.String("input", "", "input outpoint as TXID:INDEX")
 	to := flags.String("to", "", "recipient owner ID")
@@ -76,15 +77,25 @@ func sendTransfer(ctx context.Context, args []string, stdout io.Writer) error {
 	if status.SyncInfo.CatchingUp || status.SyncInfo.LatestBlockHeight < 2 {
 		return errors.New("wait for a synced RPC endpoint with a signed successor")
 	}
-	report, err := replayHistory(ctx, client, manifest, status.SyncInfo.LatestBlockHeight-1)
-	if err != nil {
-		return err
+	var state utxo.Snapshot
+	if *snapshotPath == "" {
+		report, err := replayHistory(ctx, client, manifest, status.SyncInfo.LatestBlockHeight-1)
+		if err != nil {
+			return err
+		}
+		state = report.State
+	} else {
+		report, err := authenticateSnapshot(ctx, client, manifest, *snapshotPath)
+		if err != nil {
+			return err
+		}
+		state = report.State
 	}
-	previous, exists := report.State.UTXOs[outpoint]
+	previous, exists := state.UTXOs[outpoint]
 	if !exists {
-		return fmt.Errorf("input is unknown or already spent at verified height %d", report.State.Height)
+		return fmt.Errorf("input is unknown or already spent at verified height %d", state.Height)
 	}
-	raw, err := signTransfer(report.State.NetworkID, public, private, outpoint, previous, recipient, amountUnits, feeUnits)
+	raw, err := signTransfer(state.NetworkID, public, private, outpoint, previous, recipient, amountUnits, feeUnits)
 	if err != nil {
 		return err
 	}
@@ -109,7 +120,7 @@ func sendTransfer(ctx context.Context, args []string, stdout io.Writer) error {
 		InputHeight     uint64 `json:"verified_input_height"`
 	}{
 		TransactionID: hex.EncodeToString(bodyID[:]), TransactionHash: hex.EncodeToString(transportID[:]),
-		InputHeight: report.State.Height,
+		InputHeight: state.Height,
 	})
 }
 

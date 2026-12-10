@@ -11,7 +11,9 @@ import (
 	"math"
 	"os"
 
+	rpc "github.com/cometbft/cometbft/rpc/client/http"
 	"github.com/qubitcdev-code/QBTC/devnet"
+	"github.com/qubitcdev-code/QBTC/genesis"
 )
 
 func verifySnapshot(ctx context.Context, args []string, stdout io.Writer) error {
@@ -29,44 +31,11 @@ func verifySnapshot(ctx context.Context, args []string, stdout io.Writer) error 
 	if *path == "" || *snapshotPath == "" || flags.NArg() != 0 {
 		return errors.New("verify-snapshot requires --manifest PATH and --snapshot PATH")
 	}
-	file, err := os.Open(*snapshotPath)
-	if err != nil {
-		return fmt.Errorf("open state snapshot: %w", err)
-	}
-	defer file.Close()
-	raw, err := io.ReadAll(io.LimitReader(file, rpcResponseLimit+1))
-	if err != nil || len(raw) > rpcResponseLimit {
-		return errors.New("state snapshot must be readable and at most 8 MiB")
-	}
-	snapshot, err := devnet.ParseSnapshot(raw)
-	if err != nil {
-		return err
-	}
-	if snapshot.ExecutionHeight < 1 || snapshot.ExecutionHeight >= math.MaxInt64 {
-		return errors.New("snapshot height must be positive and have a signed successor")
-	}
 	manifest, client, err := verificationSource(*path, *endpoint)
 	if err != nil {
 		return err
 	}
-	height, nextHeight := int64(snapshot.ExecutionHeight), int64(snapshot.ExecutionHeight)+1
-	current, err := client.Commit(ctx, &height)
-	if err != nil {
-		return fmt.Errorf("read snapshot height %d commit: %w", height, err)
-	}
-	next, err := client.Commit(ctx, &nextHeight)
-	if err != nil {
-		return fmt.Errorf("read signed successor at height %d: %w", nextHeight, err)
-	}
-	block, err := client.Block(ctx, &height)
-	if err != nil {
-		return fmt.Errorf("read snapshot height %d block: %w", height, err)
-	}
-	results, err := client.BlockResults(ctx, &height)
-	if err != nil {
-		return fmt.Errorf("read snapshot height %d results: %w", height, err)
-	}
-	report, err := devnet.NewVerifier(manifest).VerifySnapshot(snapshot, block.Block, &current.SignedHeader, &next.SignedHeader, results)
+	report, err := authenticateSnapshot(ctx, client, manifest, *snapshotPath)
 	if err != nil {
 		return err
 	}
@@ -84,4 +53,41 @@ func verifySnapshot(ctx context.Context, args []string, stdout io.Writer) error 
 		AppHash:   hex.EncodeToString(report.State.AppHash[:]), ResultsHash: hex.EncodeToString(report.ResultsHash),
 		BurnedFees: report.State.BurnedFees.String(), UnspentCount: len(report.State.UTXOs),
 	})
+}
+
+func authenticateSnapshot(ctx context.Context, client *rpc.HTTP, manifest *genesis.Manifest, path string) (devnet.SnapshotReport, error) {
+	file, err := os.Open(path)
+	if err != nil {
+		return devnet.SnapshotReport{}, fmt.Errorf("open state snapshot: %w", err)
+	}
+	defer file.Close()
+	raw, err := io.ReadAll(io.LimitReader(file, rpcResponseLimit+1))
+	if err != nil || len(raw) > rpcResponseLimit {
+		return devnet.SnapshotReport{}, errors.New("state snapshot must be readable and at most 8 MiB")
+	}
+	snapshot, err := devnet.ParseSnapshot(raw)
+	if err != nil {
+		return devnet.SnapshotReport{}, err
+	}
+	if snapshot.ExecutionHeight < 1 || snapshot.ExecutionHeight >= math.MaxInt64 {
+		return devnet.SnapshotReport{}, errors.New("snapshot height must be positive and have a signed successor")
+	}
+	height, nextHeight := int64(snapshot.ExecutionHeight), int64(snapshot.ExecutionHeight)+1
+	current, err := client.Commit(ctx, &height)
+	if err != nil {
+		return devnet.SnapshotReport{}, fmt.Errorf("read snapshot height %d commit: %w", height, err)
+	}
+	next, err := client.Commit(ctx, &nextHeight)
+	if err != nil {
+		return devnet.SnapshotReport{}, fmt.Errorf("read signed successor at height %d: %w", nextHeight, err)
+	}
+	block, err := client.Block(ctx, &height)
+	if err != nil {
+		return devnet.SnapshotReport{}, fmt.Errorf("read snapshot height %d block: %w", height, err)
+	}
+	results, err := client.BlockResults(ctx, &height)
+	if err != nil {
+		return devnet.SnapshotReport{}, fmt.Errorf("read snapshot height %d results: %w", height, err)
+	}
+	return devnet.NewVerifier(manifest).VerifySnapshot(snapshot, block.Block, &current.SignedHeader, &next.SignedHeader, results)
 }

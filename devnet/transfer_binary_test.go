@@ -55,6 +55,7 @@ func TestTransferBinaryNetwork(t *testing.T) {
 
 	type receipt struct {
 		Height          uint64                 `json:"execution_height"`
+		InputHeight     uint64                 `json:"verified_input_height"`
 		BurnedFees      string                 `json:"burned_fees"`
 		AppHash         string                 `json:"app_hash"`
 		ResultsHash     string                 `json:"results_hash"`
@@ -205,9 +206,25 @@ func TestTransferBinaryNetwork(t *testing.T) {
 		authenticated.ResultsHash != replayed.ResultsHash || authenticated.BurnedFees != replayed.BurnedFees {
 		t.Fatalf("authenticated complete snapshot differs from independent replay: %+v, %+v", authenticated, replayed)
 	}
-	exported.UTXOs[0].OwnerID = strings.Repeat("f", 64)
-	writeSnapshot(exported)
+	altered := exported
+	altered.UTXOs = slices.Clone(exported.UTXOs)
+	altered.UTXOs[0].OwnerID = strings.Repeat("f", 64)
+	writeSnapshot(altered)
 	reject("snapshot AppHash does not match", snapshotArgs...)
+	minimumArgs := append(sendArgs(path, senderKey, sent.TransactionID+":1", "1", "2"), "--snapshot", exportPath)
+	reject("snapshot AppHash does not match", minimumArgs...)
+
+	// The signed genesis funding output is valid at the saved execution height.
+	// A different spend of it must fail admission now that it has been spent.
+	writeSnapshot(abciapp.StateSnapshot{
+		NetworkID: hex.EncodeToString(networkID[:]), ExecutionHeight: funding.Height, AppHash: funding.AppHash,
+		GenesisSupply: funding.Unspent[0].Amount, BurnedFees: funding.BurnedFees, UTXOs: funding.Unspent,
+	})
+	reject("RPC rejected transaction", append(sendArgs(path, senderKey, outpoint, "1", "2"), "--snapshot", exportPath)...)
+
+	writeSnapshot(exported)
+	reject("unknown or already spent at verified height",
+		append(sendArgs(path, senderKey, sent.TransactionID+":9", "1", "2"), "--snapshot", exportPath)...)
 	t.Logf("complete snapshot and replay agreed at execution height %d, AppHash %s, result hash %s",
 		authenticated.Height, authenticated.AppHash, authenticated.ResultsHash)
 	t.Logf("verified transfer %s at height %d with AppHash %s, result hash %s and a single fee burn of %s atomic units",
@@ -218,7 +235,10 @@ func TestTransferBinaryNetwork(t *testing.T) {
 	restarting := nodes[len(nodes)-1]
 	restarting.stop(t)
 	var minimum receipt
-	readNodeCommand(t, binary, &minimum, sendArgs(path, senderKey, sent.TransactionID+":1", "1", "2")...)
+	readNodeCommand(t, binary, &minimum, minimumArgs...)
+	if minimum.InputHeight != exported.ExecutionHeight {
+		t.Fatalf("snapshot-funded transfer recorded input height %d, want %d", minimum.InputHeight, exported.ExecutionHeight)
+	}
 	minimumHash, err := hex.DecodeString(minimum.TransactionHash)
 	if err != nil || len(minimumHash) != len(utxo.Hash{}) {
 		t.Fatalf("invalid minimum transfer receipt: %+v", minimum)
