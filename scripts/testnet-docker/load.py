@@ -237,22 +237,26 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("chain", type=Path)
     parser.add_argument("--archive", type=Path, required=True)
+    parser.add_argument("--archive-sha256", type=docker_fixture.sha256_argument,
+                        default=docker_fixture.DEFAULT_ARCHIVE_SHA256,
+                        help="trusted archive digest used to bootstrap the fixture")
     parser.add_argument("--planner", type=Path, required=True)
     parser.add_argument("--quick", action="store_true", help="use the 100-second smoke schedule")
     args = parser.parse_args()
     if not __debug__:
         parser.error("run without Python optimization so verification assertions remain enabled")
     os.umask(0o077)
+    docker_fixture.use_direct_rpc()
     signal.signal(signal.SIGTERM, interrupt)
     chain = args.chain.resolve()
     with lock(chain):
-        rehearse(chain, args.archive.resolve(), args.planner.resolve(), args.quick)
+        rehearse(chain, args.archive.resolve(), args.planner.resolve(), args.quick, args.archive_sha256)
 
 
-def rehearse(chain, archive, planner, quick):
-    assert load.digest(archive) == docker_fixture.SIGNED_SHA256
+def rehearse(chain, archive, planner, quick, expected_digest):
+    archive_digest = docker_fixture.verified_archive_digest(archive, expected_digest)
     origin = read(chain / "result.json")
-    assert origin["status"] == "PASS" and origin["archive_sha256"] == docker_fixture.SIGNED_SHA256
+    assert origin["status"] == "PASS" and origin["archive_sha256"] == archive_digest
     chain_id = origin["chain_id"]
     manifest = chain / "manifest.json"
     assert load.digest(manifest) == origin["manifest_sha256"]
