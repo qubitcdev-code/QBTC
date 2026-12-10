@@ -9,6 +9,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -23,7 +24,21 @@ func sendTransfer(ctx context.Context, args []string, stdout io.Writer) error {
 	endpoint := flags.String("rpc", defaultRPC, "CometBFT RPC endpoint")
 	snapshotPath := flags.String("snapshot", "", "complete UTXO snapshot with a signed successor")
 	wallet := flags.String("wallet", "", "private test wallet path")
-	input := flags.String("input", "", "input outpoint as TXID:INDEX")
+	var inputs []utxo.Outpoint
+	flags.Func("input", "input outpoint as TXID:INDEX, repeat in spending order", func(value string) error {
+		if len(inputs) == utxo.MaxInputs {
+			return fmt.Errorf("at most %d inputs are supported", utxo.MaxInputs)
+		}
+		outpoint, err := parseInputOutpoint(value)
+		if err != nil {
+			return err
+		}
+		if slices.Contains(inputs, outpoint) {
+			return errors.New("duplicate input outpoint")
+		}
+		inputs = append(inputs, outpoint)
+		return nil
+	})
 	to := flags.String("to", "", "recipient owner ID")
 	amount := flags.String("amount", "", "recipient amount in atomic units")
 	fee := flags.String("fee", "", "explicit fee in atomic units")
@@ -35,6 +50,9 @@ func sendTransfer(ctx context.Context, args []string, stdout io.Writer) error {
 	}
 	if *path == "" || *wallet == "" || flags.NArg() != 0 {
 		return errors.New("send requires --manifest PATH and --wallet PATH")
+	}
+	if len(inputs) == 0 {
+		return errors.New("send requires at least one --input TXID:INDEX")
 	}
 	amountUnits, err := utxo.ParseAmount(*amount)
 	if err != nil || amountUnits.IsZero() {
@@ -48,17 +66,6 @@ func sendTransfer(ctx context.Context, args []string, stdout io.Writer) error {
 	if err != nil {
 		return err
 	}
-	txID, index, _ := strings.Cut(*input, ":")
-	fundingID, err := parseHash(txID, "input transaction ID")
-	if err != nil {
-		return err
-	}
-	fundingIndex, err := strconv.ParseUint(index, 10, 32)
-	if err != nil {
-		return errors.New("--input must have format TXID:INDEX with a zero-based output index")
-	}
-	outpoint := utxo.Outpoint{TxID: fundingID, Index: uint32(fundingIndex)}
-
 	public, private, err := loadWallet(*wallet)
 	if err != nil {
 		return err
@@ -91,11 +98,7 @@ func sendTransfer(ctx context.Context, args []string, stdout io.Writer) error {
 		}
 		state = report.State
 	}
-	previous, exists := state.UTXOs[outpoint]
-	if !exists {
-		return fmt.Errorf("input is unknown or already spent at verified height %d", state.Height)
-	}
-	raw, err := signTransfer(state.NetworkID, public, private, outpoint, previous, recipient, amountUnits, feeUnits)
+	raw, err := signTransfer(state, public, private, inputs, recipient, amountUnits, feeUnits)
 	if err != nil {
 		return err
 	}
@@ -124,38 +127,67 @@ func sendTransfer(ctx context.Context, args []string, stdout io.Writer) error {
 	})
 }
 
-func signTransfer(network utxo.Hash, public *mldsa65.PublicKey, private *mldsa65.PrivateKey, input utxo.Outpoint,
-	previous utxo.Output, recipient utxo.Hash, amount, fee utxo.Amount,
-) ([]byte, error) {
-	var witness utxo.Witness
-	public.Pack(&witness.PublicKey)
-	owner := utxo.OwnerID(witness.PublicKey)
-	if previous.ConditionType != utxo.ConditionMLDSA65 || previous.OwnerID != owner {
-		return nil, errors.New("input is not controlled by this wallet")
+func parseInputOutpoint(value string) (utxo.Outpoint, error) {
+	txID, index, _ := strings.Cut(value, ":")
+	fundingID, err := parseHash(txID, "input transaction ID")
+	if err != nil {
+		return utxo.Outpoint{}, err
 	}
+	fundingIndex, err := strconv.ParseUint(index, 10, 32)
+	if err != nil {
+		return utxo.Outpoint{}, errors.New("--input must have format TXID:INDEX with a zero-based output index")
+	}
+	return utxo.Outpoint{TxID: fundingID, Index: uint32(fundingIndex)}, nil
+}
+
+func signTransfer(state utxo.Snapshot, public *mldsa65.PublicKey, private *mldsa65.PrivateKey, inputs []utxo.Outpoint,
+	recipient utxo.Hash, amount, fee utxo.Amount,
+) ([]byte, error) {
+	var packed [mldsa65.PublicKeySize]byte
+	public.Pack(&packed)
+	owner := utxo.OwnerID(packed)
+
 	cost, err := amount.Add(fee)
 	if err != nil || amount.IsZero() {
-		return nil, errors.New("input cannot fund the requested amount and fee")
+		return nil, errors.New("invalid combined amount and fee")
 	}
-	change, err := previous.Amount.Sub(cost)
+	var total utxo.Amount
+	for i, input := range inputs {
+		previous, exists := state.UTXOs[input]
+		if !exists {
+			return nil, fmt.Errorf("input is unknown or already spent at verified height %d (input %d)", state.Height, i+1)
+		}
+		if previous.ConditionType != utxo.ConditionMLDSA65 || previous.OwnerID != owner {
+			return nil, fmt.Errorf("input %d is not controlled by this wallet", i+1)
+		}
+		total, err = total.Add(previous.Amount)
+		if err != nil {
+			return nil, fmt.Errorf("input total exceeds the monetary bound: %w", err)
+		}
+	}
+	change, err := total.Sub(cost)
 	if err != nil {
-		return nil, errors.New("input cannot fund the requested amount and fee")
+		return nil, errors.New("inputs cannot fund the requested amount and fee")
 	}
 	body := utxo.Body{
-		NetworkID: network,
-		Inputs:    []utxo.Outpoint{input},
+		NetworkID: state.NetworkID,
+		Inputs:    inputs,
 		Outputs:   []utxo.Output{{Amount: amount, ConditionType: utxo.ConditionMLDSA65, OwnerID: recipient}},
 	}
 	if !change.IsZero() {
 		body.Outputs = append(body.Outputs, utxo.Output{Amount: change, ConditionType: utxo.ConditionMLDSA65, OwnerID: owner})
 	}
-	message, err := utxo.SpendMessage(body, 0, previous)
-	if err != nil {
-		return nil, err
+	witnesses := make([]utxo.Witness, len(inputs))
+	for i, input := range inputs {
+		message, err := utxo.SpendMessage(body, uint32(i), state.UTXOs[input])
+		if err != nil {
+			return nil, err
+		}
+		witnesses[i].PublicKey = packed
+		// The same ordered inputs and parameters reproduce the same broadcast hash.
+		if err := mldsa65.SignTo(private, message, []byte(utxo.SpendContext), false, witnesses[i].Signature[:]); err != nil {
+			return nil, fmt.Errorf("sign input %d: %w", i+1, err)
+		}
 	}
-	// Identical inputs and parameters reproduce the same broadcast hash on retry.
-	if err := mldsa65.SignTo(private, message, []byte(utxo.SpendContext), false, witness.Signature[:]); err != nil {
-		return nil, fmt.Errorf("sign transfer: %w", err)
-	}
-	return utxo.EncodeTransaction(utxo.Transaction{Body: body, Witnesses: []utxo.Witness{witness}})
+	return utxo.EncodeTransaction(utxo.Transaction{Body: body, Witnesses: witnesses})
 }

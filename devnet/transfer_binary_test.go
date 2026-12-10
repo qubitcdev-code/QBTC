@@ -161,8 +161,9 @@ func TestTransferBinaryNetwork(t *testing.T) {
 		t.Fatalf("duplicate submission affected later state: %+v", after)
 	}
 	reject("was not committed", append(verifyArgs, "--height", strconv.FormatInt(height+1, 10))...)
-	collectTransferEvidence(t, binary, path, rpc, "http://"+observer.settings.RPC, outpoint,
-		sender.OwnerID, recipient.OwnerID, height, sent, paid.TransactionID, paid.AppHash, paid.ResultsHash)
+	collectTransferEvidence(t, binary, path, rpc, "http://"+observer.settings.RPC,
+		height, sent, paid.TransactionID, paid.AppHash, paid.ResultsHash, sender.OwnerID, recipient.OwnerID,
+		funding.Unspent, []abciapp.OutputRecord{expectedRecipient, expectedChange}, "1000000000000000000")
 
 	exported := waitState(t, observer, afterHeight)
 	if len(exported.UTXOs) != 2 || !slices.Contains(exported.UTXOs, expectedRecipient) ||
@@ -310,6 +311,52 @@ func TestTransferBinaryNetwork(t *testing.T) {
 	}
 	t.Logf("wire v2: four validators and observer agreed at height %d on AppHash %x, results hash %s, %d UTXOs, sender %s, recipient %s and total burned fees %s atomic units; restarted validator voted at height %d",
 		minimumHeight, expected.AppHash, minimumPaid.ResultsHash, len(expected.UTXOs), senderBalance, recipientBalance, expected.BurnedFees, rejoinedHeight)
+
+	// Neither output can cover the amount plus fee on its own.
+	combinedArguments := []string{"send", "--manifest", path, "--rpc", rpc, "--wallet", recipientKey,
+		"--to", sender.OwnerID, "--amount", expectedRecipient.Amount, "--fee", "1"}
+	firstInput, secondInput := strings.ToUpper(minimum.TransactionID)+":00", sent.TransactionID+":0"
+	reject("cannot fund", append(slices.Clone(combinedArguments), "--input", secondInput)...)
+	reject("not controlled", append(slices.Clone(combinedArguments),
+		"--input", firstInput, "--input", minimum.TransactionID+":1")...)
+	combinedArguments = append(combinedArguments, "--input", firstInput, "--input", secondInput)
+	var combined receipt
+	readNodeCommand(t, binary, &combined, combinedArguments...)
+	combinedHash, err := hex.DecodeString(combined.TransactionHash)
+	if err != nil || len(combinedHash) != len(utxo.Hash{}) {
+		t.Fatalf("invalid multi-input receipt: %+v", combined)
+	}
+	wait(t, observer, "index multi-input transfer", 30*time.Second, func(ctx context.Context) error {
+		inclusion, err = observer.client.Tx(ctx, combinedHash, true)
+		return err
+	})
+	combinedHeight := inclusion.Height
+	combinedOutput := abciapp.OutputRecord{TxID: combined.TransactionID, Amount: expectedRecipient.Amount,
+		ConditionType: utxo.ConditionMLDSA65, OwnerID: sender.OwnerID}
+	originalChange := abciapp.OutputRecord{TxID: minimum.TransactionID, Index: 1, Amount: senderBalance.String(),
+		ConditionType: utxo.ConditionMLDSA65, OwnerID: sender.OwnerID}
+	var combinedProof receipt
+	for i, n := range allNodes {
+		waitHeight(t, n, combinedHeight+1)
+		var current receipt
+		readNodeCommand(t, binary, &current, "verify", "--manifest", path, "--rpc", "http://"+n.settings.RPC,
+			"--height", strconv.FormatInt(combinedHeight, 10), "--tx-hash", combined.TransactionHash, "--owner-id", sender.OwnerID)
+		if i == 0 {
+			combinedProof = current
+		}
+		if current.Height != uint64(combinedHeight) || current.TransactionID != combined.TransactionID ||
+			current.AppHash != combinedProof.AppHash || current.ResultsHash != combinedProof.ResultsHash ||
+			current.BurnedFees != "1000000000000000003" || len(current.Unspent) != 2 ||
+			!slices.Contains(current.Unspent, originalChange) || !slices.Contains(current.Unspent, combinedOutput) {
+			t.Fatalf("node %s disagrees on the combined spend: %+v", n.home, current)
+		}
+	}
+	collectTransferEvidence(t, binary, path, rpc, "http://"+observer.settings.RPC,
+		combinedHeight, combined, combined.TransactionID, combinedProof.AppHash, combinedProof.ResultsHash, recipient.OwnerID, sender.OwnerID,
+		[]abciapp.OutputRecord{minimumOutput, expectedRecipient}, []abciapp.OutputRecord{combinedOutput}, "1")
+	reject("unknown or already spent", combinedArguments...)
+	t.Logf("two-input exact spend %s finalized at height %d. Four validators and observer agreed on AppHash %s, results hash %s, and cumulative burned fees %s atomic units",
+		combined.TransactionHash, combinedHeight, combinedProof.AppHash, combinedProof.ResultsHash, combinedProof.BurnedFees)
 }
 
 func readNodeCommand(t *testing.T, binary string, out any, args ...string) {
@@ -325,8 +372,9 @@ func readNodeCommand(t *testing.T, binary string, out any, args ...string) {
 	}
 }
 
-func collectTransferEvidence(t *testing.T, binary, manifest, referenceRPC, observerRPC, input, sender, recipient string,
-	height int64, receipt any, transactionID, appHash, resultsHash string,
+func collectTransferEvidence(t *testing.T, binary, manifest, referenceRPC, observerRPC string,
+	height int64, receipt any, transactionID, appHash, resultsHash, sender, recipient string,
+	funding, outputs []abciapp.OutputRecord, fee string,
 ) {
 	t.Helper()
 	receiptPath := filepath.Join(t.TempDir(), "submission.json")
@@ -344,19 +392,26 @@ func collectTransferEvidence(t *testing.T, binary, manifest, referenceRPC, obser
 	args := []string{collector, "--node", binary,
 		"--manifest", manifest, "--reference-rpc", referenceRPC, "--observer-rpc", observerRPC,
 		"--receipt", receiptPath, "--height", strconv.FormatInt(height, 10),
-		"--input", input, "--sender", sender, "--recipient", recipient,
-		"--amount", "25000000000000000000"}
+		"--sender", sender, "--recipient", recipient, "--amount", outputs[0].Amount}
+	inputArgs := func(inputs []abciapp.OutputRecord) []string {
+		withInputs := slices.Clone(args)
+		for _, input := range inputs {
+			withInputs = append(withInputs, "--input", fmt.Sprintf("%s:%02d", strings.ToUpper(input.TxID), input.Index))
+		}
+		return withInputs
+	}
 	ctx, cancel := context.WithTimeout(t.Context(), 40*time.Second)
 	defer cancel()
-	raw, err = exec.CommandContext(ctx, "python3", append(args, "--fee", "1000000000000000000")...).CombinedOutput()
+	raw, err = exec.CommandContext(ctx, "python3", append(inputArgs(funding), "--fee", fee)...).CombinedOutput()
 	if err != nil {
 		t.Fatalf("collect verified transfer evidence: %v\n%s", err, raw)
 	}
 	var report struct {
-		SpentInput abciapp.OutputRecord   `json:"spent_input"`
-		Outputs    []abciapp.OutputRecord `json:"outputs"`
-		Fee        string                 `json:"burned_fee"`
-		Anchor     struct {
+		SpentInput  *abciapp.OutputRecord  `json:"spent_input"`
+		SpentInputs []abciapp.OutputRecord `json:"spent_inputs"`
+		Outputs     []abciapp.OutputRecord `json:"outputs"`
+		Fee         string                 `json:"burned_fee"`
+		Anchor      struct {
 			Height        int64  `json:"execution_height"`
 			TransactionID string `json:"transaction_id"`
 			AppHash       string `json:"app_hash"`
@@ -366,21 +421,30 @@ func collectTransferEvidence(t *testing.T, binary, manifest, referenceRPC, obser
 	if err := json.Unmarshal(raw, &report); err != nil {
 		t.Fatal(err)
 	}
+	fundingMatches := report.SpentInput == nil && slices.Equal(report.SpentInputs, funding)
+	if len(funding) == 1 {
+		fundingMatches = report.SpentInput != nil && *report.SpentInput == funding[0] && len(report.SpentInputs) == 0
+	}
 	if report.Anchor.Height != height || report.Anchor.TransactionID != transactionID ||
 		report.Anchor.AppHash != appHash || report.Anchor.ResultsHash != resultsHash ||
-		report.SpentInput.OwnerID != sender || len(report.Outputs) != 2 ||
-		report.Outputs[0].OwnerID != recipient || report.Outputs[1].OwnerID != sender ||
-		report.Fee != "1000000000000000000" {
+		!fundingMatches || !slices.Equal(report.Outputs, outputs) || report.Fee != fee {
 		t.Fatalf("unexpected operator evidence: %s", raw)
 	}
 	badCtx, badCancel := context.WithTimeout(t.Context(), 40*time.Second)
 	defer badCancel()
-	command := exec.CommandContext(badCtx, "python3", append(args, "--fee", "99999999")...)
+	wrongArgs, notice := append(inputArgs(funding), "--fee", fee+"0"), "fee delta"
+	if len(funding) > 1 {
+		reordered := slices.Clone(funding)
+		slices.Reverse(reordered)
+		wrongArgs = append(inputArgs(reordered), "--fee", fee)
+		notice = "authenticated transaction inputs do not match --input order"
+	}
+	command := exec.CommandContext(badCtx, "python3", wrongArgs...)
 	var diagnostics bytes.Buffer
 	command.Stderr = &diagnostics
 	raw, err = command.Output()
-	if err == nil || len(raw) != 0 || !strings.Contains(diagnostics.String(), "fee delta") {
-		t.Fatalf("expected no report and fee mismatch diagnostic, got %q, %q, %v", raw, diagnostics.String(), err)
+	if err == nil || len(raw) != 0 || !strings.Contains(diagnostics.String(), notice) {
+		t.Fatalf("expected no report and %q diagnostic, got %q, %q, %v", notice, raw, diagnostics.String(), err)
 	}
-	t.Logf("collector verified transfer evidence through separate endpoints at height %d", height)
+	t.Logf("collector verified %d input(s) through separate endpoints at height %d", len(funding), height)
 }

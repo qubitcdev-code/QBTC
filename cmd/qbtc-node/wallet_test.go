@@ -4,9 +4,12 @@ import (
 	"bytes"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -77,6 +80,7 @@ func TestSignTransfer(t *testing.T) {
 	previous := utxo.Output{Amount: utxo.MaxAmount(), ConditionType: utxo.ConditionMLDSA65, OwnerID: owner}
 	network, recipient := utxo.Hash{1}, utxo.Hash{2}
 	input := utxo.Outpoint{TxID: utxo.Hash{3}, Index: 4}
+	state := utxo.Snapshot{State: utxo.State{NetworkID: network}, UTXOs: map[utxo.Outpoint]utxo.Output{input: previous}}
 
 	for _, tc := range []struct {
 		name   string
@@ -89,11 +93,11 @@ func TestSignTransfer(t *testing.T) {
 		{"zero fee", utxo.MaxAmount(), unit(0), unit(0)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			raw, err := signTransfer(network, public, private, input, previous, recipient, tc.amount, tc.fee)
+			raw, err := signTransfer(state, public, private, []utxo.Outpoint{input}, recipient, tc.amount, tc.fee)
 			if err != nil {
 				t.Fatal(err)
 			}
-			retry, err := signTransfer(network, public, private, input, previous, recipient, tc.amount, tc.fee)
+			retry, err := signTransfer(state, public, private, []utxo.Outpoint{input}, recipient, tc.amount, tc.fee)
 			if err != nil || !bytes.Equal(raw, retry) {
 				t.Fatalf("retry changed transaction bytes: %v", err)
 			}
@@ -129,8 +133,92 @@ func TestSignTransfer(t *testing.T) {
 	} {
 		wrong := previous
 		wrong.OwnerID = tc.owner
-		if _, err := signTransfer(network, public, private, input, wrong, recipient, tc.amount, tc.fee); err == nil {
+		state.UTXOs[input] = wrong
+		if _, err := signTransfer(state, public, private, []utxo.Outpoint{input}, recipient, tc.amount, tc.fee); err == nil {
 			t.Errorf("accepted bad spend with owner %x, amount %s and fee %s", tc.owner, tc.amount, tc.fee)
 		}
+	}
+}
+
+func TestSignTransferWithMaximumInputs(t *testing.T) {
+	public, private, err := mldsa65.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var packed [mldsa65.PublicKeySize]byte
+	public.Pack(&packed)
+	owner := utxo.OwnerID(packed)
+	previous := utxo.Output{Amount: utxo.AmountFromUint64(2_000_000_000_000_000_000),
+		ConditionType: utxo.ConditionMLDSA65, OwnerID: owner}
+	state := utxo.Snapshot{State: utxo.State{NetworkID: utxo.Hash{1}}, UTXOs: make(map[utxo.Outpoint]utxo.Output)}
+	inputs := make([]utxo.Outpoint, utxo.MaxInputs)
+	for i := range inputs {
+		inputs[i] = utxo.Outpoint{TxID: utxo.Hash{3}, Index: uint32(len(inputs) - 1 - i)}
+		state.UTXOs[inputs[i]] = previous
+	}
+
+	amount, err := utxo.ParseAmount("30000000000000000000")
+	if err != nil {
+		t.Fatal(err)
+	}
+	fee := utxo.AmountFromUint64(3)
+	raw, err := signTransfer(state, public, private, inputs, utxo.Hash{2}, amount, fee)
+	if err != nil {
+		t.Fatal(err)
+	}
+	retry, err := signTransfer(state, public, private, inputs, utxo.Hash{2}, amount, fee)
+	if err != nil || !bytes.Equal(raw, retry) {
+		t.Fatalf("retry changed the ordered spend: %v", err)
+	}
+	tx, err := utxo.DecodeTransaction(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(tx.Inputs, inputs) || len(tx.Outputs) != 2 || tx.Outputs[0].Amount != amount ||
+		tx.Outputs[1].Amount.String() != "1999999999999999997" || tx.Outputs[1].OwnerID != owner {
+		t.Fatal("unexpected input order or transfer outputs")
+	}
+	for i := range inputs {
+		message, err := utxo.SpendMessage(tx.Body, uint32(i), previous)
+		if err != nil || tx.Witnesses[i].PublicKey != packed ||
+			!mldsa65.Verify(public, message, []byte(utxo.SpendContext), tx.Witnesses[i].Signature[:]) {
+			t.Fatalf("invalid witness at position %d: %v", i, err)
+		}
+		next := (i + 1) % len(inputs)
+		if mldsa65.Verify(public, message, []byte(utxo.SpendContext), tx.Witnesses[next].Signature[:]) {
+			t.Fatalf("witness from position %d authorized position %d", next, i)
+		}
+	}
+
+	state.UTXOs[inputs[1]] = utxo.Output{
+		Amount: utxo.MaxAmount(), ConditionType: previous.ConditionType, OwnerID: owner,
+	}
+	if _, err := signTransfer(state, public, private, inputs, utxo.Hash{2}, amount, fee); !errors.Is(err, utxo.ErrAmount) {
+		t.Fatalf("accepted a total beyond the monetary bound: %v", err)
+	}
+}
+
+func TestSendRejectsInvalidInputSelectionBeforeReadingWallet(t *testing.T) {
+	tx := strings.Repeat("a", 64)
+	excess := make([]string, 0, 2*(utxo.MaxInputs+1))
+	for i := 0; i <= utxo.MaxInputs; i++ {
+		excess = append(excess, "--input", fmt.Sprintf("%s:%d", tx, i))
+	}
+	for _, tc := range []struct {
+		name, want string
+		args       []string
+	}{
+		{name: "missing", want: "at least one"},
+		{name: "duplicate", want: "duplicate input", args: []string{"--input", tx + ":0", "--input", strings.ToUpper(tx) + ":0"}},
+		{name: "invalid index", want: "zero-based output index", args: []string{"--input", tx + ":4294967296"}},
+		{name: "too many", want: "at most 16 inputs", args: excess},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			base := []string{"--manifest", "absent", "--wallet", "absent"}
+			err := sendTransfer(t.Context(), append(base, tc.args...), io.Discard)
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("expected input validation error %q, got %v", tc.want, err)
+			}
+		})
 	}
 }
