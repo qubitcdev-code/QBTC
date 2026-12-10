@@ -337,3 +337,38 @@ Verify the signed archive, extract it, and run the test from the repository root
 QBTC_TEST_NODE_BINARY="$package_dir/qbtc-node" \
   go test -tags=devnet_integration -run '^TestPackagedValidatorDataLossRecovery$' -count=1 -timeout=3m -v ./devnet
 ```
+
+## v0.2.0-testnet.8 validation
+
+The standard package workflow built signed Apple Silicon and Linux amd64 archives from reviewed main revision `28006e36058ca859fad880d2bc2d1e68e3b975f7`. Both archives include the [validator data-loss recovery procedure](testnet-validator.md#recover-lost-chain-data-with-an-intact-signer) and the guides for startup, observer sync, transfers, and shared genesis. The source changes since testnet.7 cover operator documentation, test harnesses, and packaging and verification tools.
+
+| Field | Verified value |
+| --- | --- |
+| Main Ledger run | [48492964049](https://github.com/qubitcdev-code/QBTC/actions/runs/48492964049) |
+| Native package rehearsals | [48493717369, attempt 1](https://github.com/qubitcdev-code/QBTC/actions/runs/48493717369/attempts/1) |
+| Paired build attestation | [Job 148973116060](https://github.com/qubitcdev-code/QBTC/actions/runs/48493717369/job/148973116060) |
+| Apple Silicon archive SHA-256 | `2e6f0b665fe75f4a650ec784917f7ed7d5a6c5ddad1e4d5aba472e4788e5b8c7` ([artifact](https://github.com/qubitcdev-code/QBTC/actions/runs/48493717369/artifacts/16374814660)) |
+| Linux amd64 archive SHA-256 | `6cb99d5def3d4085ede26501ad9732c9c6a071ef10c30ac2f1782bba316b8ab9` ([artifact](https://github.com/qubitcdev-code/QBTC/actions/runs/48493717369/artifacts/16375409991)) |
+
+Both official archives and checksum sidecars matched clean builds on a local Mac byte for byte. Each packaged operator guide matched the source at the pinned revision. The two downloaded attestation bundles were identical. [Offline verification](testnet-package.md#verify-retained-archives-offline) checked both file digests against the same signed statement and verified the source revision and run attempt without network access. The Actions artifacts expire on January 9, 2027 UTC.
+
+Both hosted native package jobs passed the four binary rehearsals. The locally rebuilt Apple Silicon archive had identical bytes to the attested archive and passed the same tests on loopback.
+
+| Check | Local Apple Silicon result |
+| --- | --- |
+| Authenticated commit measurement | Height 3, four votes, and 13,488 bytes of serialized protobuf |
+| Transfer and observer replay | A 25 QBTC transfer and a one-atomic-unit transfer finalized. Four validators and the observer agreed at height 12. The final balances were 73999999999999999997 and 25000000000000000001 atomic units, with 1000000000000000002 atomic units burned in fees. |
+| Abrupt recovery | All four validators retained the original transfer after SIGKILL, rejected a repeat spend, and verified a new spend at height 8. |
+| Replacement from genesis | The replacement authenticated a missed transfer at height 8 while its saved signing position was at height 6. After restoring the latest signing state, it signed the fresh spend at height 14 and its successor at height 15 with a different validator offline. All four endpoints agreed on AppHash `6555d4e55d12c256e7424a63e6db1aa3d97a96e8b6a96dc111f97dd6e6ca0499` and results hash `6e340b9cffb37a989ca544e6bb780a2c78901d3fb33738768511a30617afa01d`, with balances of 87 and 10 QBTC and 3 QBTC in cumulative fees. |
+
+Run the four rehearsals from the reviewed source revision with `package_dir` set to the absolute path of the verified extraction.
+
+```sh
+QBTC_TEST_NODE_BINARY="$package_dir/qbtc-node" \
+  QBTC_TEST_TRANSFER_COLLECTOR="$package_dir/scripts/collect-testnet-transfer.py" \
+  go test -tags=devnet_integration \
+    -run '^(TestCommitMetricsBinary|TestPackagedHardKillRecovery|TestPackagedValidatorDataLossRecovery|TestTransferBinaryNetwork)$' \
+    -count=1 -timeout=4m -v ./devnet
+```
+
+The sustained workload, quorum matrix, and P2P partition results above apply to testnet.7. Independent validator setup, agreement on network genesis, independent observer verification, deployment measurements, and public activation remain pending. [Issue #24](https://github.com/qubitcdev-code/QBTC/issues/24) · [Issue #87](https://github.com/qubitcdev-code/QBTC/issues/87)
