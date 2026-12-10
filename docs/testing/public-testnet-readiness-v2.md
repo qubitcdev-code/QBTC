@@ -26,7 +26,7 @@ Follow the [package guide](testnet-package.md#verify-and-extract-a-candidate) wi
 | --- | --- | --- |
 | Package and provenance | Pass | For `v0.2.0-testnet.6`, both native package jobs and the paired GitHub attestation passed, and offline verification tied the archives to the reviewed main commit. For `v0.2.0-testnet.5`, GitHub-hosted Ubuntu rebuilt both exact archives and signed their digests and build input record. Apple Silicon exercised the matching macOS archive locally. The earlier `v0.2.0-testnet.3` archives passed both hosted native rehearsals and paired provenance. |
 | Wire v2 amounts and compatibility | Pass for the candidate | Use the [precision acceptance procedure](devnet-v2-precision.md) and the [wire v2 specification](../protocol/devnet-v2.md). The native package exercise includes a 25 QBTC transfer and a one-atomic-unit transfer, with exact fees and balances. |
-| Local startup, availability, and recovery | Pass | The signed testnet.6 archives passed fresh startup and retained-chain recovery on Apple Silicon and the 30-minute four-validator Docker regression below. For the Docker procedure and the 30-minute run, see [PR #41](https://github.com/qubitcdev-code/QBTC/pull/41). Use the [quorum matrix](devnet-quorum-matrix.md) for the additional outage cases and the [Ledger CI run](https://github.com/qubitcdev-code/QBTC/actions/runs/48239171203) for crash recovery. |
+| Local startup, availability, and recovery | Pass | The signed testnet.6 archives passed fresh startup and retained-chain recovery on Apple Silicon and the 30-minute four-validator Docker regression below. For the Docker procedure and the 30-minute run, see [PR #41](https://github.com/qubitcdev-code/QBTC/pull/41). Use the [quorum matrix](devnet-quorum-matrix.md) for the additional outage cases and the [abrupt restart rehearsal](#local-abrupt-restart-with-testnet6) for crash recovery. |
 | Local observer sync, finality, and state | Pass | A fresh non-signing observer independently replayed both testnet.6 transfers from genesis. The separate Docker observer rehearsal below covers a longer wire v2 history. |
 | Shared genesis and external operator inputs | Pending | Obtain four public ML-DSA-65 validator keys, P2P node IDs and reachable endpoints, a jointly agreed manifest with its network ID and separately distributed digest, and disposable test-wallet funding. Each operator controls its signing key and state. Follow the [shared genesis assembly guide](testnet-shared-genesis.md) to validate these public inputs. |
 | External rehearsal and deployment measurements | Pending | An independent operator must start from the verified candidate and trusted manifest, sync a fresh observer, record the test transfer and signed successor, and reproduce the receipt from a separate RPC endpoint. Record confirmation latency, serialized commit size, CPU and memory, log and data growth, and catch-up time. Follow the [transfer evidence procedure](testnet-transfer.md) and [measurement templates](testnet-deployment-measurements.md). |
@@ -188,3 +188,28 @@ The [local partition rehearsal](devnet-quorum-matrix.md#p2p-partitions) exercise
 - After healing the 2:2 partition, the queued transfer finalized at execution height 18. All four endpoints completed the same-height verification in 7.754 seconds from healing. The AppHash was `50eb175be0173402eedd7b373df7b87ae98791fbf8d9658e096159799dd7f68a` and the results hash was `6e340b9cffb37a989ca544e6bb780a2c78901d3fb33738768511a30617afa01d`. The sender and recipient held 98996999999999999999 and 1000000000000000001 atomic units, respectively. Their balances plus the 3000000000000000 atomic units burned reconciled to the 100 QBTC genesis supply.
 
 Both tests ran in one physical failure domain on the local Mac. [Issue #67](https://github.com/qubitcdev-code/QBTC/issues/67) records the scope. [Issue #24](https://github.com/qubitcdev-code/QBTC/issues/24) tracks independent deployment and public activation.
+
+### Local abrupt restart with testnet.6
+
+The signed Apple Silicon archive (SHA-256 `8105bb6f8b15ccc940d1d282c107e965c6c437845267fe061e74fe47d71d1997`) passed two independent runs on one Mac with four freshly provisioned loopback validators of equal voting power. In both runs, a 10 QBTC transfer finalized at execution height 5, and all four validators verified the signed state at that height before receiving SIGKILL. After restarting from their existing homes and replaying height 5, all four agreed on the original block and signed successor's AppHash and results hash. They reported the expected two UTXOs and one 1 QBTC fee burn. Each validator rejected the already-confirmed transfer. A new spend of the recovered change finalized at height 8, and each validator contributed a verified vote at height 8 or later.
+
+| Run | Transfer at height 5 AppHash | Recovered change spend at height 8 AppHash |
+| --- | --- | --- |
+| 1 | `e52a9cd19620a69f63781c7c9626ff5d056bfb3a12e4709f2a8647b7e65c08cd` | `f7b51ba5e50bd0268b5d6cd6208bb1122936d72633bdce52dee32e54124d9033` |
+| 2 | `0e7ce5037c3307001cc3ba2884aa648fc3573fae5fa2e2db665863701b3aa2d6` | `7ded3433082890cd3e5a3e33b2372f757a64be0cc5f24d1b26021dcd3249a24a` |
+
+Both runs agreed across all four endpoints at both heights. The result was one successful transaction at each height, with the canonical results hash `6e340b9cffb37a989ca544e6bb780a2c78901d3fb33738768511a30617afa01d`. The sender, recipient, and cumulative burned fees were 89, 10, and 1 QBTC at height 5 and 88, 10, and 2 QBTC at height 8. Both checkpoints reconciled to the 100 QBTC genesis supply. Fresh validator identities give each run a different genesis and AppHash. See [Issue #69](https://github.com/qubitcdev-code/QBTC/issues/69).
+
+To reproduce from the repository with the exact verified binary, unpack the archive following the [package guide](testnet-package.md#verify-and-extract-a-candidate) and run:
+
+```sh
+QBTC_TEST_NODE_BINARY=/absolute/path/to/qbtc-node \
+  go test -race -tags=devnet_integration -run '^TestPackagedHardKillRecovery$' -count=2 -timeout=4m -v ./devnet
+```
+
+The package workflow runs the same recovery test against the archive it builds on each target. Separately, the instrumented tests at signed source revision `912e1c8f89712bf76d86d2540603aebf8f75e356` passed four injected commit interruptions and the height-zero genesis interruption on Apple Silicon. These interruptions followed block decision, ABCI finalization, durable ledger commit, and the point just before the CometBFT state write. Each commit case authenticated the recovered AppHash and results hash at the original execution height, preserved one spend and fee burn, and rejected duplicate or conflicting spends. Use the following command from that source revision:
+
+```sh
+go test -race -tags=devnet_integration \
+  -run '^(TestCommitCrashRecovery|TestGenesisCrashRecovery)$' -count=1 -timeout=6m -v ./devnet
+```
