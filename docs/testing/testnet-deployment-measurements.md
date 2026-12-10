@@ -17,7 +17,8 @@ Run the command from the reviewed source checkout. It checks the commit using th
 
 ## Confirmation and catch-up
 
-- Measure elapsed time from immediately before submitting the test transfer to independently authenticating it from the observer after the successor is available. Use a monotonic clock on one measurement host. Record the submission and verification commands, observation interval, and transfer receipt. Report the observation and replay overhead with the end-to-end result.
+- Measure end-to-end time from immediately before invoking `qbtc-node send` to independently authenticating the transfer after its signed successor is available. Use a monotonic clock on one measurement host. Keep the commands, observation interval, and authenticated receipt.
+- Also record the time until the admission receipt and its `verified_input_height`. This interval includes full-history input verification before broadcast. Record when the observer first sees the signed successor and when independent authentication finishes. Keep the observation method and polling interval so the time to signed finality can be interpreted separately from client replay and observer verification.
 - Start a fresh observer home and choose a fixed reference execution height with a signed successor before starting the clock. Record the target and the source peer. Stop timing when the fresh observer independently verifies that height. Keep the elapsed time and the verified block hash and AppHash. Record the node's initial and final state and whether it was processing other blocks during the measurement.
 
 ## Resource samples
