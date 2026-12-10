@@ -253,6 +253,8 @@ Follow the [package guide](testnet-package.md#verify-and-extract-a-candidate) wi
 
 ## Release gates
 
+Use the [independent rehearsal record](testnet-operator-record.md) to capture the operator inputs, authenticated transfer, and deployment measurements before review.
+
 | Gate | Status | Evidence or required input |
 | --- | --- | --- |
 | Package and provenance | Pass | The [testnet.11 archives](#v020-testnet11-validation) passed paired provenance, native Linux rehearsal, and matching local Apple Silicon rehearsal. The [testnet.10 archives](#v020-testnet10-validation) passed paired provenance, Apple Silicon local rehearsal, and native Linux rehearsal. For `v0.2.0-testnet.8`, `v0.2.0-testnet.7`, and `v0.2.0-testnet.6`, both native package jobs and the paired GitHub attestation passed. Offline verification tied each archive pair to its reviewed main commit. For `v0.2.0-testnet.5`, GitHub-hosted Ubuntu rebuilt both exact archives and signed their digests and build input record. Apple Silicon exercised the matching macOS archive locally. The earlier `v0.2.0-testnet.3` archives passed both hosted native rehearsals and paired provenance. |
