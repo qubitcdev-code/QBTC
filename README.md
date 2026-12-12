@@ -25,6 +25,8 @@ These are design goals subject to specification, implementation, review, and tes
 4. Confirm a signed transfer and independently verify its commit signatures.
 5. Test one-node failure, loss of quorum, recovery, and agreement on block and application-state hashes.
 
+[QIP 144](docs/protocol/asset-experiment.md) proposes an isolated fixed-supply asset experiment. Its fixtures are for protocol review only. Ordinary nodes continue to use wire v2.
+
 The first local milestone uses a fixed validator set. Dynamic staking, validator admission and exit, and slashing require additional protocol work.
 
 Wire v2 uses 18 decimal places and fresh node homes. Use the corresponding [wire v1 specification](docs/protocol/devnet-v0.1.md) and v1 binary to verify earlier devnet history.

@@ -1,0 +1,187 @@
+{
+  "asset_id": "4efbc0be613eec6ba22ced251783a48eb844abc4ae57fee5ca0415c6ca19a06b",
+  "genesis_tx_id": "b483e8725be01971c220273a2ed5fda33e0c5338ac9c051160bf95bb2ad93095",
+  "manifest_example": {
+    "chain_id": "qal1-n_djSpXruhVNQgQta6KtLDRHqTJwOX0XqF-NE7PF_Cw",
+    "network_id": "9ff7634a95ebba154d42042d6ba2ad2c3447a93270397d17a85f8d13b3c5fc2c",
+    "wrapper_sha256": "d823947baed87c2401b9817498beb153e0e4ed85a7cd723176974ef6bb5a0e88"
+  },
+  "network_id": "4444444444444444444444444444444444444444444444444444444444444444",
+  "owners": {
+    "A": "07d3953169859e938d0df6b95ba58486d8789cadb4d0a5bc15a319cb86935347",
+    "B": "6233dfff32cbd9c46c43af48e6606fe432d40178d23de26c3e7a278a59f87f07"
+  },
+  "states": [
+    {
+      "height": 0,
+      "burned": "0",
+      "supply": "0",
+      "utxos": [
+        {
+          "tx_id": "b483e8725be01971c220273a2ed5fda33e0c5338ac9c051160bf95bb2ad93095",
+          "index": 0,
+          "asset_id": "0000000000000000000000000000000000000000000000000000000000000000",
+          "owner_id": "07d3953169859e938d0df6b95ba58486d8789cadb4d0a5bc15a319cb86935347",
+          "amount": "100"
+        },
+        {
+          "tx_id": "b483e8725be01971c220273a2ed5fda33e0c5338ac9c051160bf95bb2ad93095",
+          "index": 1,
+          "asset_id": "0000000000000000000000000000000000000000000000000000000000000000",
+          "owner_id": "6233dfff32cbd9c46c43af48e6606fe432d40178d23de26c3e7a278a59f87f07",
+          "amount": "100"
+        }
+      ],
+      "state_hash": "129be1d32d22891081605fd8fce5e0d41077f470a8eb6d39db6f103bf43cb0f1"
+    },
+    {
+      "height": 1,
+      "burned": "10",
+      "supply": "1000",
+      "utxos": [
+        {
+          "tx_id": "3027d5f5623514fc51d2e434564fc3be1d28246b9ab07c74715ab7a9333d15b8",
+          "index": 0,
+          "asset_id": "0000000000000000000000000000000000000000000000000000000000000000",
+          "owner_id": "07d3953169859e938d0df6b95ba58486d8789cadb4d0a5bc15a319cb86935347",
+          "amount": "90"
+        },
+        {
+          "tx_id": "3027d5f5623514fc51d2e434564fc3be1d28246b9ab07c74715ab7a9333d15b8",
+          "index": 1,
+          "asset_id": "4efbc0be613eec6ba22ced251783a48eb844abc4ae57fee5ca0415c6ca19a06b",
+          "owner_id": "07d3953169859e938d0df6b95ba58486d8789cadb4d0a5bc15a319cb86935347",
+          "amount": "1000"
+        },
+        {
+          "tx_id": "b483e8725be01971c220273a2ed5fda33e0c5338ac9c051160bf95bb2ad93095",
+          "index": 1,
+          "asset_id": "0000000000000000000000000000000000000000000000000000000000000000",
+          "owner_id": "6233dfff32cbd9c46c43af48e6606fe432d40178d23de26c3e7a278a59f87f07",
+          "amount": "100"
+        }
+      ],
+      "state_hash": "b2b3d4dd68e3e35f51b4ca26a34fe27970d1e462c7cfadcf7263dc021eb4d895"
+    },
+    {
+      "height": 2,
+      "burned": "12",
+      "supply": "1000",
+      "utxos": [
+        {
+          "tx_id": "b483e8725be01971c220273a2ed5fda33e0c5338ac9c051160bf95bb2ad93095",
+          "index": 1,
+          "asset_id": "0000000000000000000000000000000000000000000000000000000000000000",
+          "owner_id": "6233dfff32cbd9c46c43af48e6606fe432d40178d23de26c3e7a278a59f87f07",
+          "amount": "100"
+        },
+        {
+          "tx_id": "c5f8bd0d6b0b49355e25435dde94f2e9aeaddeab34ef72196ec1fbbbaaa68815",
+          "index": 0,
+          "asset_id": "0000000000000000000000000000000000000000000000000000000000000000",
+          "owner_id": "07d3953169859e938d0df6b95ba58486d8789cadb4d0a5bc15a319cb86935347",
+          "amount": "88"
+        },
+        {
+          "tx_id": "c5f8bd0d6b0b49355e25435dde94f2e9aeaddeab34ef72196ec1fbbbaaa68815",
+          "index": 1,
+          "asset_id": "4efbc0be613eec6ba22ced251783a48eb844abc4ae57fee5ca0415c6ca19a06b",
+          "owner_id": "6233dfff32cbd9c46c43af48e6606fe432d40178d23de26c3e7a278a59f87f07",
+          "amount": "250"
+        },
+        {
+          "tx_id": "c5f8bd0d6b0b49355e25435dde94f2e9aeaddeab34ef72196ec1fbbbaaa68815",
+          "index": 2,
+          "asset_id": "4efbc0be613eec6ba22ced251783a48eb844abc4ae57fee5ca0415c6ca19a06b",
+          "owner_id": "07d3953169859e938d0df6b95ba58486d8789cadb4d0a5bc15a319cb86935347",
+          "amount": "750"
+        }
+      ],
+      "state_hash": "997a1252b91a91e2878aec50c43813f79f63e3eb8a2e7a5e5295267e7885811b"
+    },
+    {
+      "height": 3,
+      "burned": "13",
+      "supply": "1000",
+      "utxos": [
+        {
+          "tx_id": "52d532fb7c9fbc99184dfe72f12e16f9a427a66ef750f8901fc8cd95ac85b894",
+          "index": 0,
+          "asset_id": "0000000000000000000000000000000000000000000000000000000000000000",
+          "owner_id": "6233dfff32cbd9c46c43af48e6606fe432d40178d23de26c3e7a278a59f87f07",
+          "amount": "99"
+        },
+        {
+          "tx_id": "52d532fb7c9fbc99184dfe72f12e16f9a427a66ef750f8901fc8cd95ac85b894",
+          "index": 1,
+          "asset_id": "4efbc0be613eec6ba22ced251783a48eb844abc4ae57fee5ca0415c6ca19a06b",
+          "owner_id": "07d3953169859e938d0df6b95ba58486d8789cadb4d0a5bc15a319cb86935347",
+          "amount": "1"
+        },
+        {
+          "tx_id": "52d532fb7c9fbc99184dfe72f12e16f9a427a66ef750f8901fc8cd95ac85b894",
+          "index": 2,
+          "asset_id": "4efbc0be613eec6ba22ced251783a48eb844abc4ae57fee5ca0415c6ca19a06b",
+          "owner_id": "6233dfff32cbd9c46c43af48e6606fe432d40178d23de26c3e7a278a59f87f07",
+          "amount": "249"
+        },
+        {
+          "tx_id": "c5f8bd0d6b0b49355e25435dde94f2e9aeaddeab34ef72196ec1fbbbaaa68815",
+          "index": 0,
+          "asset_id": "0000000000000000000000000000000000000000000000000000000000000000",
+          "owner_id": "07d3953169859e938d0df6b95ba58486d8789cadb4d0a5bc15a319cb86935347",
+          "amount": "88"
+        },
+        {
+          "tx_id": "c5f8bd0d6b0b49355e25435dde94f2e9aeaddeab34ef72196ec1fbbbaaa68815",
+          "index": 2,
+          "asset_id": "4efbc0be613eec6ba22ced251783a48eb844abc4ae57fee5ca0415c6ca19a06b",
+          "owner_id": "07d3953169859e938d0df6b95ba58486d8789cadb4d0a5bc15a319cb86935347",
+          "amount": "750"
+        }
+      ],
+      "state_hash": "912fbba9d7c02b9c9144b07760980e926001fa9261a9c771eebcbdc40c0560f5"
+    }
+  ],
+  "transactions": [
+    {
+      "operation": "issue",
+      "sender_id": "07d3953169859e938d0df6b95ba58486d8789cadb4d0a5bc15a319cb86935347",
+      "recipient_id": "07d3953169859e938d0df6b95ba58486d8789cadb4d0a5bc15a319cb86935347",
+      "quantity": "1000",
+      "fee": "10",
+      "native_change": "90",
+      "body_hex": "51414c31444444444444444444444444444444444444444444444444444444444444444401000000000000000000000000000000000000000000000000000000000000000007d3953169859e938d0df6b95ba58486d8789cadb4d0a5bc15a319cb86935347e80300000000000000000000000000000a0000000000000000000000000000005a000000000000000000000000000000b483e8725be01971c220273a2ed5fda33e0c5338ac9c051160bf95bb2ad930950000000000",
+      "tx_id": "3027d5f5623514fc51d2e434564fc3be1d28246b9ab07c74715ab7a9333d15b8",
+      "signing_digest": "ae853cd9b035b27112851c8928157f14813ff1a25aac0d830f8c752396683286",
+      "signature_sha256": "047b32b49630b8c9c8688cf12a541ae6258281f1060aabf727f72b1783f03b54",
+      "transport_hash": "970410e0a1e59a4abc0aafe7feb465ca0201325a424647dcb1660eb67c1d45bb"
+    },
+    {
+      "operation": "transfer",
+      "sender_id": "07d3953169859e938d0df6b95ba58486d8789cadb4d0a5bc15a319cb86935347",
+      "recipient_id": "6233dfff32cbd9c46c43af48e6606fe432d40178d23de26c3e7a278a59f87f07",
+      "quantity": "250",
+      "fee": "2",
+      "native_change": "88",
+      "body_hex": "51414c314444444444444444444444444444444444444444444444444444444444444444024efbc0be613eec6ba22ced251783a48eb844abc4ae57fee5ca0415c6ca19a06b6233dfff32cbd9c46c43af48e6606fe432d40178d23de26c3e7a278a59f87f07fa00000000000000000000000000000002000000000000000000000000000000580000000000000000000000000000003027d5f5623514fc51d2e434564fc3be1d28246b9ab07c74715ab7a9333d15b800000000013027d5f5623514fc51d2e434564fc3be1d28246b9ab07c74715ab7a9333d15b801000000",
+      "tx_id": "c5f8bd0d6b0b49355e25435dde94f2e9aeaddeab34ef72196ec1fbbbaaa68815",
+      "signing_digest": "f2aba1e9b7ed9ddeb18a445cc32bb93b257a6a21f9c6751afed0747011954d84",
+      "signature_sha256": "21a07097423ea65856afb729ca48e1db696192fa4c57c2184719a32ba4e2a706",
+      "transport_hash": "025d443462c08a9d527363de7b04faf283b5bc80cc45f1e6c9ddf78957b986ab"
+    },
+    {
+      "operation": "transfer",
+      "sender_id": "6233dfff32cbd9c46c43af48e6606fe432d40178d23de26c3e7a278a59f87f07",
+      "recipient_id": "07d3953169859e938d0df6b95ba58486d8789cadb4d0a5bc15a319cb86935347",
+      "quantity": "1",
+      "fee": "1",
+      "native_change": "99",
+      "body_hex": "51414c314444444444444444444444444444444444444444444444444444444444444444024efbc0be613eec6ba22ced251783a48eb844abc4ae57fee5ca0415c6ca19a06b07d3953169859e938d0df6b95ba58486d8789cadb4d0a5bc15a319cb86935347010000000000000000000000000000000100000000000000000000000000000063000000000000000000000000000000b483e8725be01971c220273a2ed5fda33e0c5338ac9c051160bf95bb2ad930950100000001c5f8bd0d6b0b49355e25435dde94f2e9aeaddeab34ef72196ec1fbbbaaa6881501000000",
+      "tx_id": "52d532fb7c9fbc99184dfe72f12e16f9a427a66ef750f8901fc8cd95ac85b894",
+      "signing_digest": "bc28422ab04a1da939c24a12fbb6c4f54a80eb0cc38736eada8a7cd2e32e7d32",
+      "signature_sha256": "2d0599b66bb19fb45955e8ba0992a21130baa94a692dd61ac3c3c9a499e31938",
+      "transport_hash": "4658a327fc9cc0288d2c0495dc59bb92cc2770afa0f59647f216356d47e674f4"
+    }
+  ]
+}
