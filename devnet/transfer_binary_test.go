@@ -406,7 +406,7 @@ func TestTransferBinaryNetwork(t *testing.T) {
 			"amount_atomic": output.Amount, "amount_qbtc": qbtc,
 		}
 	}
-	for _, tc := range []struct {
+	payments := []struct {
 		proof                                                                receipt
 		explicitHeight                                                       bool
 		inputs, outputs                                                      []map[string]any
@@ -421,6 +421,14 @@ func TestTransferBinaryNetwork(t *testing.T) {
 			feeAtomic: "1000000000000000000", feeQBTC: "1",
 		},
 		{
+			proof: minimumPaid, explicitHeight: true,
+			inputs:      []map[string]any{receiptOutput(expectedChange, "74")},
+			outputs:     []map[string]any{receiptOutput(minimumOutput, "0.000000000000000001"), receiptOutput(originalChange, "73.999999999999999997")},
+			inputAtomic: "74000000000000000000", inputQBTC: "74",
+			outputAtomic: "73999999999999999998", outputQBTC: "73.999999999999999998",
+			feeAtomic: "2", feeQBTC: "0.000000000000000002",
+		},
+		{
 			proof: combinedProof, explicitHeight: true,
 			inputs:      []map[string]any{receiptOutput(minimumOutput, "0.000000000000000001"), receiptOutput(expectedRecipient, "25")},
 			outputs:     []map[string]any{receiptOutput(combinedOutput, "25")},
@@ -428,7 +436,8 @@ func TestTransferBinaryNetwork(t *testing.T) {
 			outputAtomic: "25000000000000000000", outputQBTC: "25",
 			feeAtomic: "1", feeQBTC: "0.000000000000000001",
 		},
-	} {
+	}
+	for _, tc := range payments {
 		proof := tc.proof
 		args := []string{"receipt", "--manifest", path, "--rpc", "http://" + observer.settings.RPC,
 			"--tx-hash", proof.TransactionHash}
@@ -456,6 +465,103 @@ func TestTransferBinaryNetwork(t *testing.T) {
 	}
 	reject("was not committed", "receipt", "--manifest", path, "--rpc", "http://"+observer.settings.RPC,
 		"--tx-hash", sent.TransactionHash, "--height", strconv.FormatInt(combinedHeight, 10))
+	// Check the embedded data independently of the page's rendering code.
+	explorerPath := filepath.Join(dir, "explorer.html")
+	explorerCtx, cancelExplorer := context.WithTimeout(t.Context(), 25*time.Second)
+	result, err := exec.CommandContext(explorerCtx, binary, "explorer", "--manifest", path,
+		"--rpc", "http://"+observer.settings.RPC, "--height", strconv.FormatInt(combinedHeight, 10),
+		"--out", explorerPath).CombinedOutput()
+	cancelExplorer()
+	if err != nil {
+		t.Fatalf("export explorer: %v\n%s", err, result)
+	}
+	page, err := os.ReadFile(explorerPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, rest, opened := bytes.Cut(page, []byte(`<script id="data" type="application/json">`))
+	data, _, closed := bytes.Cut(rest, []byte("</script>"))
+	if !opened || !closed {
+		t.Fatal("explorer page is missing the embedded data script")
+	}
+	var explorer struct {
+		ChainID    string            `json:"chain_id"`
+		Height     uint64            `json:"execution_height"`
+		BurnedFees string            `json:"burned_fees_qbtc"`
+		Balances   map[string]string `json:"balances"`
+		Genesis    []map[string]any  `json:"genesis"`
+		Blocks     []struct {
+			Height       uint64 `json:"height"`
+			BlockHash    string `json:"block_hash"`
+			AppHash      string `json:"app_hash"`
+			ResultsHash  string `json:"results_hash"`
+			Transactions []struct {
+				ID          string           `json:"transaction_id"`
+				Hash        string           `json:"transaction_hash"`
+				Inputs      []map[string]any `json:"inputs"`
+				Outputs     []map[string]any `json:"outputs"`
+				FeeAtomic   string           `json:"fee_atomic"`
+				FeeQBTC     string           `json:"fee_qbtc"`
+				InputTotal  string           `json:"input_total_qbtc"`
+				OutputTotal string           `json:"output_total_qbtc"`
+			} `json:"transactions"`
+		} `json:"blocks"`
+	}
+	if err := json.Unmarshal(data, &explorer); err != nil {
+		t.Fatal(err)
+	}
+	wantBalances := map[string]string{sender.OwnerID: "98.999999999999999997", recipient.OwnerID: "0"}
+	if explorer.ChainID != manifest.ChainID() || explorer.Height != combinedProof.Height ||
+		explorer.BurnedFees != "1.000000000000000003" || !maps.Equal(explorer.Balances, wantBalances) ||
+		uint64(len(explorer.Blocks)) != combinedProof.Height {
+		t.Fatalf("incorrect explorer summary: %s", data)
+	}
+	checkEntries := func(label string, got, want []map[string]any) {
+		t.Helper()
+		actual, err := json.Marshal(got)
+		if err != nil {
+			t.Fatal(err)
+		}
+		expected, err := json.Marshal(want)
+		if err != nil || !bytes.Equal(actual, expected) {
+			t.Fatalf("%s: got %s, want %s (error: %v)", label, actual, expected, err)
+		}
+	}
+	checkEntries("genesis", explorer.Genesis, payments[0].inputs)
+	next := 0
+	for i, block := range explorer.Blocks {
+		if block.Height != uint64(i+1) || block.Transactions == nil {
+			t.Fatalf("expected block %d with a transaction array, got %+v", i+1, block)
+		}
+		if block.Height == funding.Height && (block.BlockHash != funding.BlockHash ||
+			block.AppHash != funding.AppHash || block.ResultsHash != funding.ResultsHash) {
+			t.Fatalf("empty block disagrees with the funding proof: %+v", block)
+		}
+		if next == len(payments) || block.Height != payments[next].proof.Height {
+			if len(block.Transactions) != 0 {
+				t.Fatalf("expected an empty block at height %d", block.Height)
+			}
+			continue
+		}
+		tc := payments[next]
+		proof := tc.proof
+		if block.BlockHash != proof.BlockHash || block.AppHash != proof.AppHash ||
+			block.ResultsHash != proof.ResultsHash || len(block.Transactions) != 1 {
+			t.Fatalf("explorer block disagrees with proof at height %d: %+v", block.Height, block)
+		}
+		tx := block.Transactions[0]
+		if tx.ID != proof.TransactionID || tx.Hash != proof.TransactionHash ||
+			tx.FeeAtomic != tc.feeAtomic || tx.FeeQBTC != tc.feeQBTC ||
+			tx.InputTotal != tc.inputQBTC || tx.OutputTotal != tc.outputQBTC {
+			t.Fatalf("incorrect explorer payment at height %d: %+v", block.Height, tx)
+		}
+		checkEntries("inputs", tx.Inputs, tc.inputs)
+		checkEntries("outputs", tx.Outputs, tc.outputs)
+		next++
+	}
+	if next != len(payments) {
+		t.Fatalf("explorer contains %d of %d payments", next, len(payments))
+	}
 	// Query the historical balances after the recipient has spent both outputs.
 	for _, tc := range []struct {
 		owner  string
@@ -490,12 +596,15 @@ func TestTransferBinaryNetwork(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, command := range []string{"balance", "preview", "receipt"} {
+	for _, command := range []string{"balance", "preview", "receipt", "explorer"} {
 		for {
 			last := tip.SyncInfo.LatestBlockHeight
 			args := []string{command, "--manifest", path, "--rpc", "http://" + observer.settings.RPC,
 				"--height", strconv.FormatInt(last, 10)}
+			unverified := filepath.Join(dir, fmt.Sprintf("unverified-%d.html", last))
 			switch command {
+			case "explorer":
+				args = append(args, "--out", unverified)
 			case "receipt":
 				args = append(args, "--tx-hash", combined.TransactionHash)
 			case "preview":
@@ -508,6 +617,11 @@ func TestTransferBinaryNetwork(t *testing.T) {
 			cmd.Stderr = &stderr
 			raw, err := cmd.Output()
 			if err != nil && len(raw) == 0 && strings.Contains(stderr.String(), fmt.Sprintf("read commit at height %d:", last+1)) {
+				if command == "explorer" {
+					if _, statErr := os.Lstat(unverified); !os.IsNotExist(statErr) {
+						t.Fatalf("unverified explorer file must be absent, got %v", statErr)
+					}
+				}
 				break
 			}
 			// A final in-flight block can reach the observer after validator shutdown.

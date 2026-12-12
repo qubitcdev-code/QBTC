@@ -1,0 +1,399 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>QBTC Explorer</title>
+<style>
+:root{--ink:#102f2d;--quiet:#516965;--paper:#f5f6f1;--edge:#dce3db;--accent:#006655;--lime:#cbf890;--mono:ui-monospace,"SFMono-Regular",Consolas,monospace}
+*{box-sizing:border-box}
+body{margin:0;background:var(--paper);color:var(--ink);font:15px/1.5 system-ui,sans-serif;-webkit-font-smoothing:antialiased}
+.wrap{width:min(1190px,92%);margin:auto}
+a{color:var(--accent);text-decoration:none}
+a:hover{text-decoration:underline;text-underline-offset:3px}
+:focus-visible{outline:3px solid #cc6320;outline-offset:3px}
+.skip{position:absolute;top:-100px;background:white;padding:1em;z-index:1}
+.skip:focus{top:0}
+header{background:white;border-bottom:1px solid var(--edge)}
+.bar,nav,.brand,.line,.chain,form,.cell,.pages{display:flex;align-items:center}
+.bar{gap:42px;min-height:76px}
+.brand{gap:9px;font-size:21px;letter-spacing:-.8px;color:var(--ink)}
+.brand b{font-weight:850}
+.brand:hover{text-decoration:none}
+nav{gap:23px;font-size:14px;font-weight:550}
+nav a{padding:10px 0;color:var(--quiet);border-bottom:2px solid transparent}
+nav a[aria-current]{color:var(--accent);border-color:currentColor}
+.tag,.label{font:600 11px/1.5 var(--mono);letter-spacing:1.1px;text-transform:uppercase}
+.tag{margin-left:auto;color:var(--accent);padding:6px 12px;background:#edf6eb;border-radius:30px}
+.line{justify-content:space-between;gap:20px;margin:28px 0 22px}
+.chain .label{flex:none}
+.chain{gap:10px;color:var(--quiet);font:12px/1.5 var(--mono);overflow-wrap:anywhere}
+form{flex:1;max-width:520px;border:1px solid #cfd9d0;background:white;border-radius:12px;padding:5px}
+form:focus-within{outline:2px solid var(--accent)}
+input{font:inherit;font-size:14px;border:0;outline:none!important;min-width:0;width:100%;padding:6px 10px;color:var(--ink)}
+button{background:var(--ink);color:white;font:600 13px system-ui,sans-serif;border:0;border-radius:8px;padding:9px 15px;cursor:pointer}
+button:hover{background:var(--accent)}
+main{outline:none!important}
+h1,h2,p,dl,dd{margin:0}
+h1{font-size:clamp(28px,4vw,42px);line-height:1.2;letter-spacing:-1.4px;font-weight:650;overflow-wrap:anywhere}
+h2{font-size:18px;letter-spacing:-.5px;font-weight:650}
+.hero{position:relative;isolation:isolate;background:#0b3633;color:white;border-radius:22px;padding:32px 36px;overflow:hidden}
+.hero .label{color:var(--lime)}
+.art{position:absolute;right:0;top:0;height:100%;width:43%;z-index:-1}
+.hero h1{font-size:clamp(34px,5.6vw,68px);letter-spacing:-2px;margin:7px 0 28px;font-variant-numeric:tabular-nums}
+.hero h1 a{color:white}
+.hero dl{display:flex;flex-wrap:wrap;gap:14px 36px;max-width:67%}
+.hero dt{font-size:13px;color:#bdd9d2;margin-bottom:4px}
+.hero dd{font:550 18px/1.45 var(--mono);color:white;overflow-wrap:anywhere}
+.hero dd a{color:inherit}
+.grid{display:grid;grid-template-columns:1fr 1fr;gap:20px}
+.grid>*{min-width:0}
+.panel{border:1px solid var(--edge);border-radius:17px;background:white;margin-top:22px;overflow:hidden}
+.head,.row,.pages,.fact{padding:17px 22px}
+.head,.row,.pages{display:flex;align-items:center;justify-content:space-between;gap:16px}
+.head{min-height:66px}
+.head a,.pages,.back{font-size:13px;font-weight:600}
+.row,.fact,.pages{border-top:1px solid #e8ece5}
+.row{line-height:1.45;flex-wrap:wrap;gap:8px 16px}
+.row:hover{background:#fafbf8}
+.row a{font-weight:600}
+.cell{gap:13px;min-width:0}
+.cell>div{min-width:0}
+.icon{background:#edf4eb;color:var(--accent);border-radius:11px;flex:none;width:38px;height:38px;display:grid;place-items:center;font-size:20px}
+.code,.amount,.number{font-family:var(--mono);font-size:14px;overflow-wrap:anywhere}
+.amount{text-align:right;margin-left:auto;font-weight:550}
+small,.muted{display:block;color:var(--quiet);font:400 13px/1.55 system-ui,sans-serif}
+small{margin-top:3px}
+.gain{color:var(--accent)}
+.loss{color:#983f1d}
+.pages{color:var(--quiet);flex-wrap:wrap}
+.fact{display:grid;grid-template-columns:170px 1fr;gap:12px;align-items:baseline}
+.fact dt{color:var(--quiet);font-size:14px}
+.fact dd{min-width:0;overflow-wrap:anywhere}
+.back{display:inline-block;margin:8px 0 15px}
+.description{margin-top:10px;color:var(--quiet);overflow-wrap:anywhere}
+.empty{padding:25px 22px;border-top:1px solid var(--edge);color:var(--quiet)}
+footer{padding:29px 0 40px;color:var(--quiet);font-size:13px}
+[hidden]{display:none}
+@media(max-width:980px){
+ .bar{gap:20px}.line{align-items:stretch;flex-direction:column;gap:13px;margin:20px 0}form{max-width:none}.art{width:36%}
+ .hero dl{gap:12px 22px}.grid{grid-template-columns:1fr;gap:0}
+}
+@media(max-width:740px){
+ .bar{flex-wrap:wrap;padding:14px 0 0;gap:4px}.brand{font-size:19px}.tag{font-size:10px;padding:5px 9px}
+ nav{order:3;width:100%;gap:10px;justify-content:space-between;font-size:13px;flex-wrap:wrap}
+ .hero{padding:21px 18px;border-radius:16px}.hero h1{margin:10px 0 24px}.hero dl{max-width:none;gap:10px 24px}
+ .hero dd{font-size:15px}.art{width:120px;height:110px;right:-8px}
+ .fact{grid-template-columns:1fr;gap:4px}.head,.row,.pages,.fact{padding:14px}
+ .code,.amount,.number{font-size:13px}.cell{gap:9px}.icon{height:33px;width:33px}
+ input{font-size:16px;padding:5px}button{padding:9px 10px}.chain{font-size:11px}
+}
+@media(max-width:410px){.art{display:none}.row{gap:10px}.tag{letter-spacing:.3px}h2{font-size:16px}}
+@media print{header,form,.art,.pages,.back{display:none}.hero,.hero *{color:black!important;background:white}.row,.fact{break-inside:avoid}}
+</style>
+</head>
+<body>
+<a class="skip" href="#content">Skip to content</a>
+<header>
+  <div class="wrap bar">
+    <a class="brand" href="#overview" aria-label="QBTC Explorer home">
+      <svg width="34" height="34" viewBox="0 0 36 36" aria-hidden="true">
+        <rect width="36" height="36" rx="10" fill="#0b3633"/>
+        <path fill="none" stroke="#cbf890" stroke-width="3.6" d="M18 7 27 12V23L18 28 9 23V12Z M19 19 29 29"/>
+      </svg>
+      <span><b>QBTC</b> Explorer</span>
+    </a>
+    <nav aria-label="Explorer">
+      <a href="#overview">Overview</a>
+      <a href="#blocks">Blocks</a>
+      <a href="#transactions">Transactions</a>
+      <a href="#owners">Owners</a>
+    </nav>
+    <span class="tag">Offline snapshot</span>
+  </div>
+</header>
+<div class="wrap">
+  <div class="line">
+    <div class="chain"><span class="label">Chain</span><span id="chain"></span></div>
+    <form id="search" role="search">
+      <input type="search" id="query" required autocomplete="off" spellcheck="false" maxlength="100"
+             aria-label="Block height, transaction ID, transaction hash or owner ID" placeholder="Height, transaction hash or ID, owner ID">
+      <button>Search</button>
+    </form>
+  </div>
+  <main id="content" tabindex="-1"></main>
+  <noscript>Enable JavaScript to explore this offline snapshot.</noscript>
+  <footer id="scope"></footer>
+</div>
+<template id="illustration">
+  <svg class="art" viewBox="0 0 440 244" aria-hidden="true">
+    <defs>
+      <pattern id="dots" width="14" height="14" patternUnits="userSpaceOnUse">
+        <circle cx="7" cy="7" r="1" fill="#94cfb5" opacity=".27"/>
+      </pattern>
+      <g id="cube" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round">
+        <path fill="#104841" d="M0 -45 53 -16V44L0 73 -53 44V-16Z"/>
+        <path fill="currentColor" fill-opacity=".17" d="M0 -45 53 -16 0 13 -53 -16Z"/>
+        <path fill="none" d="M-53 -16 0 13 53 -16M0 13V73"/>
+      </g>
+    </defs>
+    <rect width="440" height="244" fill="url(#dots)"/>
+    <g stroke="#82c6a6" stroke-width="1" fill="none" opacity=".6">
+      <path d="M0 187 340 0M50 244 440 29M182 244 440 103M30 0 440 224M148 0 440 160M0 54 348 244"/>
+    </g>
+    <g color="#69b69a">
+      <use href="#cube" x="110" y="117"/>
+      <use href="#cube" x="216" y="117"/>
+      <use href="#cube" x="322" y="117"/>
+      <use href="#cube" x="163" y="146"/>
+      <use href="#cube" x="269" y="146"/>
+    </g>
+    <use href="#cube" x="216" y="57" color="#cbf890"/>
+    <path fill="#cbf890" d="M216 12 269 41 216 70 163 41Z"/>
+    <path d="m199 40 13 7 22-12" fill="none" stroke="#0b3633" stroke-width="4"/>
+  </svg>
+</template>
+<script id="data" type="application/json">__QBTC_DATA__</script>
+<script>
+"use strict";
+const data = JSON.parse(document.getElementById("data").textContent);
+const main = document.getElementById("content");
+const blocks = new Map();
+const transactions = [];
+const byID = new Map();
+const byHash = new Map();
+const owners = new Map();
+const spent = new Set();
+const balances = new Map(Object.entries(data.balances || {}));
+const key = entry => entry.tx_id + ":" + entry.index;
+const blockURL = height => "#block/" + height;
+const txURL = id => "#tx/" + id;
+const ownerURL = id => "#owner/" + id;
+const short = id => id.slice(0, 8) + "…" + id.slice(-6);
+const count = n => n.toLocaleString("en-US");
+
+function record(entry, tx, debit) {
+  if (!owners.has(entry.owner_id)) owners.set(entry.owner_id, []);
+  owners.get(entry.owner_id).push({entry, tx, debit});
+  if (debit) spent.add(key(entry));
+}
+for (const entry of data.genesis || []) record(entry, null, false);
+for (const block of data.blocks || []) {
+  blocks.set(block.height, block);
+  for (const tx of block.transactions || []) {
+    tx.height = block.height;
+    transactions.push(tx);
+    byID.set(tx.transaction_id, tx);
+    byHash.set(tx.transaction_hash, tx);
+    for (const entry of tx.inputs) record(entry, tx, true);
+    for (const entry of tx.outputs) record(entry, tx, false);
+  }
+}
+const heights = Array.from(blocks.keys()).sort((a,b) => b-a);
+transactions.reverse();
+const ownerIDs = Array.from(owners.keys()).sort();
+document.getElementById("chain").textContent = data.chain_id;
+document.getElementById("scope").textContent = "Offline snapshot verified through block " +
+  count(data.execution_height) + ". Amounts are in QBTC. Balances reflect unspent outputs at that height.";
+
+function el(tag, css, ...children) {
+  const node = document.createElement(tag);
+  if (css) node.className = css;
+  node.append(...children);
+  return node;
+}
+function link(href, text, css) {
+  const a = el("a", css, text);
+  a.href = href;
+  return a;
+}
+function idLink(href, id) {
+  const a = link(href, short(id), "code");
+  a.title = id;
+  return a;
+}
+function panel(title, href) {
+  const head = el("div", "head", el("h2", "", title));
+  if (href) head.append(link(href, "View all →"));
+  return el("section", "panel", head);
+}
+function facts(title, entries) {
+  const box = panel(title);
+  const list = el("dl");
+  for (const [name, value] of entries) {
+    list.append(el("div", "fact", el("dt", "", name), el("dd", "code", value)));
+  }
+  box.append(list);
+  return box;
+}
+function cell(icon, title, detail) {
+  const badge = el("span", "icon", icon);
+  badge.setAttribute("aria-hidden", "true");
+  return el("div", "cell", badge, el("div", "", title, el("small", "", detail)));
+}
+function value(text, caption, css) {
+  return el("div", "amount " + (css || ""), text, el("small", "", caption));
+}
+function rows(box, items, renderer, route, page, size = 20) {
+  if (!items.length) {
+    box.append(el("p", "empty", "No entries in this snapshot."));
+    return;
+  }
+  const last = Math.ceil(items.length / size);
+  const current = Math.max(1, Math.min(page || 1, last));
+  const start = (current - 1) * size;
+  for (const item of items.slice(start, start + size)) box.append(renderer(item));
+  if (route && last > 1) {
+    const pager = el("div", "pages");
+    if (current > 1) pager.append(link(route + "/" + (current - 1), "← Previous"));
+    pager.append("Page " + count(current) + " of " + count(last));
+    if (current < last) pager.append(link(route + "/" + (current + 1), "Next →"));
+    box.append(pager);
+  }
+}
+function blockRow(height) {
+  const block = blocks.get(height);
+  const n = (block.transactions || []).length;
+  return el("div", "row", cell("◇", link(blockURL(height), "Block " + count(height)), short(block.block_hash)),
+    value(count(n), n === 1 ? "transaction" : "transactions"));
+}
+function txRow(tx) {
+  return el("div", "row", cell("⇄", idLink(txURL(tx.transaction_id), tx.transaction_id),
+    link(blockURL(tx.height), "Block " + count(tx.height))), value(tx.output_total_qbtc, "Output total"));
+}
+function ownerRow(id) {
+  return el("div", "row", cell("◎", idLink(ownerURL(id), id), count(owners.get(id).length) + " entries"),
+    value(balances.get(id) || "0", "Unspent QBTC"));
+}
+function overview() {
+  const hero = el("section", "hero", el("div", "label", "Verified height"),
+    el("h1", "", link(blockURL(data.execution_height), "Block " + count(data.execution_height))));
+  const stats = el("dl");
+  for (const [label, stat] of [
+    ["Transactions", link("#transactions", count(transactions.length))],
+    ["Owners", link("#owners", count(ownerIDs.length))],
+    ["Fees burned · QBTC", data.burned_fees_qbtc]
+  ]) stats.append(el("div", "", el("dt", "", label), el("dd", "", stat)));
+  hero.append(stats, document.getElementById("illustration").content.cloneNode(true));
+  const recent = panel("Latest blocks", "#blocks");
+  const activity = panel("Recent transactions", "#transactions");
+  rows(recent, heights, blockRow, null, 1, 6);
+  rows(activity, transactions, txRow, null, 1, 6);
+  main.append(hero, el("div", "grid", recent, activity));
+}
+function title(text) {
+  document.title = text + " · QBTC Explorer";
+  main.append(link("#overview", "← Overview", "back"), el("h1", "", text));
+}
+function listing(name, items, renderer, route, page) {
+  title(name);
+  const box = panel(count(items.length) + " " + name.toLowerCase());
+  rows(box, items, renderer, route, page);
+  main.append(box);
+}
+function blockView(block, page) {
+  title("Block " + count(block.height));
+  const txs = block.transactions || [];
+  const box = panel("Transactions · " + count(txs.length));
+  if (txs.length) rows(box, txs, txRow, blockURL(block.height), page);
+  else box.append(el("p", "empty", "Empty block. No transfers were included."));
+  main.append(facts("Block commitments", [
+    ["Block hash", block.block_hash], ["AppHash", block.app_hash], ["Results hash", block.results_hash]
+  ]), box);
+  const neighbors = el("div", "pages");
+  if (blocks.has(block.height - 1)) neighbors.append(link(blockURL(block.height - 1), "← Previous block"));
+  if (blocks.has(block.height + 1)) neighbors.append(link(blockURL(block.height + 1), "Next block →"));
+  main.append(neighbors);
+}
+function outpoint(entry) {
+  const text = short(entry.tx_id) + ":" + entry.index;
+  const point = byID.has(entry.tx_id) ? link(txURL(entry.tx_id), text, "code") : el("span", "code", "Genesis · " + text);
+  point.title = key(entry);
+  return point;
+}
+function transferSide(title, entries, total, debit) {
+  const box = panel(title + " · " + count(entries.length));
+  for (const entry of entries) {
+    const status = debit ? "Consumed" : spent.has(key(entry)) ? "Spent" : "Unspent";
+    box.append(el("div", "row",
+      cell(debit ? "↗" : "↘", idLink(ownerURL(entry.owner_id), entry.owner_id), outpoint(entry)),
+      value(entry.amount_qbtc, status)));
+  }
+  box.append(el("div", "row", el("strong", "", "Total"), value(total, "QBTC")));
+  return box;
+}
+function transactionView(tx) {
+  title("Transaction");
+  main.append(facts("Verified transfer", [
+    ["Block", link(blockURL(tx.height), count(tx.height))],
+    ["Transaction ID", tx.transaction_id], ["Transaction hash", tx.transaction_hash],
+    ["Fee", tx.fee_qbtc + " QBTC (" + tx.fee_atomic + (tx.fee_atomic === "1" ? " atomic unit)" : " atomic units)")]
+  ]), el("div", "grid", transferSide("Inputs", tx.inputs, tx.input_total_qbtc, true),
+    transferSide("Outputs", tx.outputs, tx.output_total_qbtc, false)));
+}
+function ownerView(id, page) {
+  title("Owner");
+  const activity = owners.get(id);
+  const box = panel("Credits and debits · " + count(activity.length));
+  rows(box, activity, item => {
+    const {entry, tx, debit} = item;
+    const event = debit ? "Debit" : tx ? "Credit" : "Genesis credit";
+    const ref = tx ? link(blockURL(tx.height), "Block " + count(tx.height)) : "Genesis allocation";
+    const info = el("div", "", el("strong", "", event), " · ", ref);
+    if (tx) info.append(el("small", "", "Transaction ", idLink(txURL(tx.transaction_id), tx.transaction_id)));
+    return el("div", "row", cell(debit ? "↗" : "↘", info, outpoint(entry)),
+      value((debit ? "−" : "+") + entry.amount_qbtc, debit ? "Consumed" : spent.has(key(entry)) ? "Spent" : "Unspent",
+        debit ? "loss" : "gain"));
+  }, ownerURL(id), page);
+  main.append(facts("Balance at block " + count(data.execution_height), [
+    ["Owner ID", id], ["Unspent balance", (balances.get(id) || "0") + " QBTC"]
+  ]), el("p", "description", "Entries follow execution order. Each input is a debit. Each output, including change, is a credit."), box);
+}
+document.querySelector(".skip").addEventListener("click", event => {
+  event.preventDefault();
+  main.focus();
+  main.scrollIntoView();
+});
+function render() {
+  const hash = location.hash === "#content" ? "#overview" : location.hash;
+  const [route, id, part] = hash.slice(1).split("/");
+  main.replaceChildren();
+  document.title = "QBTC Explorer";
+  const current = ({block:"blocks", tx:"transactions", owner:"owners"})[route] || route || "overview";
+  for (const a of document.querySelectorAll("nav a")) {
+    if (a.hash === "#" + current) a.setAttribute("aria-current", "page");
+    else a.removeAttribute("aria-current");
+  }
+  const page = text => /^[1-9]\d*$/.test(text) ? Number(text) : 1;
+  if (!route || route === "overview") overview();
+  else if (route === "blocks") listing("Blocks", heights, blockRow, "#blocks", page(id));
+  else if (route === "transactions") listing("Transactions", transactions, txRow, "#transactions", page(id));
+  else if (route === "owners") listing("Owners", ownerIDs, ownerRow, "#owners", page(id));
+  else if (route === "block" && blocks.has(Number(id))) blockView(blocks.get(Number(id)), page(part));
+  else if (route === "tx" && byID.has(id)) transactionView(byID.get(id));
+  else if (route === "owner" && owners.has(id)) ownerView(id, page(part));
+  else {
+    title("No match in this snapshot");
+    main.append(el("p", "description", "Search by height, full transaction ID, transaction hash or owner ID."));
+  }
+  main.focus({preventScroll:true});
+  window.scrollTo(0, 0);
+}
+document.getElementById("search").addEventListener("submit", event => {
+  event.preventDefault();
+  const query = document.getElementById("query").value.trim().toLowerCase();
+  const tx = byID.get(query) || byHash.get(query);
+  let target = "#missing";
+  if (tx) target = txURL(tx.transaction_id);
+  else if (owners.has(query)) target = ownerURL(query);
+  else if (/^\d+$/.test(query) && blocks.has(Number(query))) target = blockURL(Number(query));
+  if (target !== "#missing") event.currentTarget.reset();
+  if (target === location.hash) render();
+  else location.hash = target;
+});
+window.addEventListener("hashchange", render);
+render();
+</script>
+</body>
+</html>
