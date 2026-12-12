@@ -37,8 +37,11 @@ func main() {
 }
 
 func run(ctx context.Context, args []string) error {
+	if len(args) > 0 && args[0] == "report" {
+		return reportCommand(ctx, args[1:], os.Stdout)
+	}
 	if len(args) == 0 || (args[0] != "init" && args[0] != "start") {
-		return errors.New("usage: qbtc-assetlab init|start --experimental [options]")
+		return errors.New("usage: qbtc-assetlab init|start|report --experimental [options]")
 	}
 	flags := flag.NewFlagSet(args[0], flag.ContinueOnError)
 	opt := flags.Bool("experimental", false, "enable disposable QAL1 network")

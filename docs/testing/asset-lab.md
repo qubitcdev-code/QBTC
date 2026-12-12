@@ -18,8 +18,12 @@ starts four equal-power validators and an observer. It stops node3, checks
 a signed block produced during the outage, restarts node3 and requires its
 vote on a subsequent commit. Each endpoint must agree on the execution block
 and its signed successor commitments. The expected state is replayed from
-genesis. This test uses empty blocks. It does not establish transaction
-finality, asset economics or cross-host availability.
+genesis. The empty-block test and the asset test use separate networks.
+The asset test signs and broadcasts an issuance of 1,000 units, transfers
+250 units during the outage and returns one unit after the validator votes
+again. It requires all five reports to agree byte for byte on 751 and 249
+units, 88 and 99 native atoms and 13 burned atoms. Both runs are local.
+The temporary test wallets are discarded.
 
 ## Manual lifecycle
 
@@ -51,3 +55,28 @@ Never copy a signer, reset its state, restore an earlier home or substitute
 an ordinary node directory. An independent local position file detects
 rollback of the individual signing state. Rolling back both files together
 or cloning a complete home is outside the protection of this mechanism.
+
+## Authenticate an execution height
+
+Use a trusted copy of the engine genesis. Choose a positive execution height
+H with a signed block at H + 1. For example, once block 8 is available:
+
+```sh
+"$LAB/qbtc-assetlab" report --experimental \
+  --genesis "$LAB/network/node0/config/genesis.json" \
+  --rpc http://127.0.0.1:28657 --height 7
+```
+
+The command requires only public data and accepts an HTTP loopback IP and
+port. It replays every block through H, checks transaction results and
+authenticates the state against the signed successor. Reuse the same genesis
+and height when comparing endpoints. No partial report is printed on a
+verification failure.
+
+The JSON report uses lowercase hexadecimal identifiers. Heights and
+zero-based transaction indices are integers. Amounts are decimal strings.
+`native_supply` is the genesis amount in atoms, including the amount later
+burned. `burned` is cumulative. `assets` maps asset IDs to issued units.
+`owners` contains only owners with live outputs. `transactions` lists body
+IDs and fees in execution order through H. The full history is required,
+and replay time grows with the requested height.
