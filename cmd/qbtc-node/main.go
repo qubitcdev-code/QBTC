@@ -22,6 +22,7 @@ const usage = `Usage
   qbtc-node validator-init --home PATH
   qbtc-node start --home PATH --peers ID@HOST:PORT[,ID@HOST:PORT...] [--validator] [--rpc-listen IP:PORT] [--p2p-listen IP:PORT] [--allow-duplicate-ip] [--log-level LEVEL]
   qbtc-node wallet-init --wallet PATH
+  qbtc-node balance --manifest PATH --owner-id OWNER_ID --height HEIGHT [--rpc URL]
   qbtc-node send --manifest PATH --wallet PATH --input TXID:INDEX [--input TXID:INDEX ...] --to OWNER_ID --amount UNITS --fee UNITS [--rpc URL] [--snapshot PATH]
   qbtc-node commit-metrics --manifest PATH --height HEIGHT [--samples COUNT] < commit.json
   qbtc-node verify-snapshot --manifest PATH --snapshot PATH [--rpc URL]
@@ -58,6 +59,8 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 		return startNode(ctx, args[1:], stdout, stderr)
 	case "wallet-init":
 		return provisionWallet(args[1:], stdout)
+	case "balance":
+		return walletBalance(ctx, args[1:], stdout)
 	case "send":
 		return sendTransfer(ctx, args[1:], stdout)
 	case "commit-metrics":

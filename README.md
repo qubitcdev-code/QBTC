@@ -72,6 +72,20 @@ Use the [testnet package guide](docs/testing/testnet-package.md) to verify or re
 
 ## Local four-validator devnet
 
+### Verified wallet balance
+
+Build the client from this checkout. The signed testnet.11 node can serve the RPC requests, but its older CLI does not include `balance`. Use the matching source revision when running integration tests against an archived binary. Use a trusted manifest and the public owner ID from `wallet-init`. Set `height` to a positive execution height with a committed successor available from the observer.
+
+```sh
+go build -o ./qbtc-node ./cmd/qbtc-node
+./qbtc-node balance --manifest "$manifest" --owner-id "$owner" \
+  --height "$height" --rpc "$observer_rpc"
+```
+
+The command replays the chain from genesis through the selected height and checks the signed successor before printing JSON. It requires full history and can take longer as the chain grows. Compare `chain_id`, `execution_height` and `app_hash` when checking multiple endpoints. The result describes confirmed outputs at that height. Later spends and pending transactions can change what is available to spend.
+
+Read `balance_atomic` and `balance_qbtc` as exact decimal strings. For example, one atomic unit is `0.000000000000000001` QBTC. The receipt includes the public owner ID, `unspent_count` and `unspent_outputs` sorted by transaction ID and output index. An owner with no outputs has a zero balance and an empty list. No wallet file is required.
+
 ### Read-only health check
 
 From this checkout, use Python 3.9 or later, a [verified node binary](docs/testing/testnet-package.md) with `verify-snapshot` support (tested with `v0.2.0-testnet.11`), and the trusted manifest for the running network. Substitute the four local RPC addresses. For the [Docker fixture](docs/testing/devnet-v2-docker.md), run inside the Linux host using the RPC URLs from `nodes.json` and the bootstrap's `manifest.json`. Keep RPC private.

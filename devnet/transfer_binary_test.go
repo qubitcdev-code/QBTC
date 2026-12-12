@@ -355,6 +355,58 @@ func TestTransferBinaryNetwork(t *testing.T) {
 		combinedHeight, combined, combined.TransactionID, combinedProof.AppHash, combinedProof.ResultsHash, recipient.OwnerID, sender.OwnerID,
 		[]abciapp.OutputRecord{minimumOutput, expectedRecipient}, []abciapp.OutputRecord{combinedOutput}, "1")
 	reject("unknown or already spent", combinedArguments...)
+	// Query the historical balances after the recipient has spent both outputs.
+	for _, tc := range []struct {
+		owner  string
+		amount utxo.Amount
+		count  int
+	}{{sender.OwnerID, senderBalance, 1}, {recipient.OwnerID, recipientBalance, 2}} {
+		var got struct {
+			Height  uint64                 `json:"execution_height"`
+			Owner   string                 `json:"owner_id"`
+			AppHash string                 `json:"app_hash"`
+			Atomic  string                 `json:"balance_atomic"`
+			QBTC    string                 `json:"balance_qbtc"`
+			Outputs []abciapp.OutputRecord `json:"unspent_outputs"`
+		}
+		readNodeCommand(t, binary, &got, "balance", "--manifest", path, "--rpc", "http://"+observer.settings.RPC,
+			"--height", strconv.FormatInt(minimumHeight, 10), "--owner-id", tc.owner)
+		if got.Height != uint64(minimumHeight) || got.AppHash != minimumPaid.AppHash || got.Owner != tc.owner ||
+			got.Atomic != tc.amount.String() || got.QBTC != tc.amount.QBTCString() || len(got.Outputs) != tc.count {
+			t.Fatalf("unexpected historical balance: %+v", got)
+		}
+		if tc.owner == recipient.OwnerID && !slices.Equal(got.Outputs, minimumPaid.Unspent) {
+			t.Fatal("balance disagrees with the verified recipient outputs")
+		}
+	}
+	// Freeze the chain so a signed successor cannot appear during replay.
+	for _, n := range nodes {
+		n.stop(t)
+	}
+	balanceCtx, cancelBalance := context.WithTimeout(t.Context(), 25*time.Second)
+	defer cancelBalance()
+	tip, err := observer.client.Status(balanceCtx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for {
+		last := tip.SyncInfo.LatestBlockHeight
+		cmd := exec.CommandContext(balanceCtx, binary, "balance", "--manifest", path, "--rpc", "http://"+observer.settings.RPC,
+			"--height", strconv.FormatInt(last, 10), "--owner-id", sender.OwnerID)
+		var stderr bytes.Buffer
+		cmd.Stderr = &stderr
+		raw, err := cmd.Output()
+		if err != nil && len(raw) == 0 && strings.Contains(stderr.String(), fmt.Sprintf("read commit at height %d:", last+1)) {
+			break
+		}
+		// A final in-flight block can reach the observer after validator shutdown.
+		current, statusErr := observer.client.Status(balanceCtx)
+		if err != nil || statusErr != nil || current.SyncInfo.LatestBlockHeight <= last {
+			t.Fatalf("expected missing signed successor and no balance, got %q, %v, %s (status: %v)", raw, err, stderr.String(), statusErr)
+		}
+		tip = current
+	}
+
 	t.Logf("two-input exact spend %s finalized at height %d. Four validators and observer agreed on AppHash %s, results hash %s, and cumulative burned fees %s atomic units",
 		combined.TransactionHash, combinedHeight, combinedProof.AppHash, combinedProof.ResultsHash, combinedProof.BurnedFees)
 }
