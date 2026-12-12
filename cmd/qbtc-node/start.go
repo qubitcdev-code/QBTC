@@ -209,10 +209,5 @@ func loadNodeKey(path string) (*p2p.NodeKey, error) {
 }
 
 func syncDirectory(path string) error {
-	dir, err := os.Open(path)
-	if err != nil {
-		return err
-	}
-	defer dir.Close()
-	return dir.Sync()
+	return cometnode.SyncDirectory(path)
 }

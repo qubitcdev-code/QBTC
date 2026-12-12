@@ -1,9 +1,11 @@
 package cometnode
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"os"
+	"reflect"
 
 	dbm "github.com/cometbft/cometbft-db"
 	cmtjson "github.com/cometbft/cometbft/libs/json"
@@ -15,6 +17,16 @@ import (
 // CheckStoredGenesis checks the node CLI's GoLevelDB state before opening its
 // application for writes or loading signing material. A fresh home has no state DB.
 func CheckStoredGenesis(dir string, expected *types.GenesisDoc) error {
+	return checkGenesis(dir, expected, false)
+}
+
+// CheckExactStoredGenesis additionally verifies the entire pinned genesis and
+// fixed consensus parameters on networks without validator or parameter updates.
+func CheckExactStoredGenesis(dir string, expected *types.GenesisDoc) error {
+	return checkGenesis(dir, expected, true)
+}
+
+func checkGenesis(dir string, expected *types.GenesisDoc, exact bool) error {
 	db, err := openStoredDB("state", dir)
 	if err != nil {
 		return err
@@ -30,6 +42,15 @@ func CheckStoredGenesis(dir string, expected *types.GenesisDoc) error {
 		return err
 	}
 	if len(raw) != 0 {
+		if exact {
+			want, err := cmtjson.Marshal(expected)
+			if err != nil {
+				return err
+			}
+			if !bytes.Equal(raw, want) {
+				return errors.New("cached genesis disagrees with provisioned genesis")
+			}
+		}
 		var stored types.GenesisDoc
 		if err := cmtjson.Unmarshal(raw, &stored); err != nil {
 			return fmt.Errorf("decode stored consensus genesis: %w", err)
@@ -45,6 +66,19 @@ func CheckStoredGenesis(dir string, expected *types.GenesisDoc) error {
 	}
 	if current.IsEmpty() {
 		return requireEmptyBlockStore(dir)
+	}
+	if exact {
+		if len(raw) == 0 || !reflect.DeepEqual(current.ConsensusParams, *expected.ConsensusParams) {
+			return errors.New("stored consensus parameters or genesis changed")
+		}
+		var validators []*types.Validator
+		for _, v := range expected.Validators {
+			validators = append(validators, types.NewValidator(v.PubKey, v.Power))
+		}
+		hash := types.NewValidatorSet(validators).Hash()
+		if current.Validators == nil || current.NextValidators == nil || !bytes.Equal(hash, current.Validators.Hash()) || !bytes.Equal(hash, current.NextValidators.Hash()) {
+			return errors.New("stored validator set changed")
+		}
 	}
 	if current.ChainID != expected.ChainID ||
 		current.ConsensusParams.Version.App != expected.ConsensusParams.Version.App {
