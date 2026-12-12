@@ -27,16 +27,20 @@ The temporary test wallets are discarded.
 
 ## Manual lifecycle
 
-Supply a fresh test wallet's public owner ID as 64 lowercase hex characters.
-For two funded owners, set OWNER_IDS to two distinct IDs separated by a comma.
-Each receives 100 test QBTC atoms in the order
-specified. Keep wallet and validator material outside the checkout.
+Create two disposable wallets outside the checkout. These files contain
+unencrypted seeds and are exclusive to the experiment. Keep them private.
+The shell examples use jq. The two owner IDs receive 100 native atoms each
+in the specified order. A single owner ID also works for one-party tests.
 
 ```sh
 LAB="$(mktemp -d)"
 go build -o "$LAB/qbtc-assetlab" ./cmd/qbtc-assetlab
+BIN="$LAB/qbtc-assetlab"
+A=$("$BIN" wallet-init --experimental --wallet "$LAB/a.wallet" | jq -er .owner_id)
+B=$("$BIN" wallet-init --experimental --wallet "$LAB/b.wallet" | jq -er .owner_id)
+OWNER_IDS="$A,$B"
 "$LAB/qbtc-assetlab" init --experimental --root "$LAB/network" \
-  --owner "${OWNER_IDS:?set public test owner IDs}" --port-base 28656
+  --owner "$OWNER_IDS" --port-base 28656
 ```
 
 Keep the path printed by `echo "$LAB"`. In five terminals using that same
@@ -78,5 +82,46 @@ zero-based transaction indices are integers. Amounts are decimal strings.
 `native_supply` is the genesis amount in atoms, including the amount later
 burned. `burned` is cumulative. `assets` maps asset IDs to issued units.
 `owners` contains only owners with live outputs. `transactions` lists body
-IDs and fees in execution order through H. The full history is required,
+IDs, transport hashes and fees in execution order through H. The full history is required,
 and replay time grows with the requested height.
+
+## Preview and submit
+
+Run these commands in the shell holding LAB, BIN, A and B. Wait for all
+five processes to synchronize. Set H to a recent execution height with a
+signed successor, for example 7 once block 8 is available.
+
+```sh
+H=7
+GENESIS="$LAB/network/node0/config/genesis.json"
+RPC=http://127.0.0.1:28657
+"$BIN" issue --experimental --genesis "$GENESIS" --rpc "$RPC" \
+  --wallet "$LAB/a.wallet" --height "$H" --quantity 1000 --fee 10
+```
+
+The default preview signs locally to compute the deterministic transaction
+ID, asset ID and transport hash. It sends no transaction and reserves no
+inputs. Inspect the fee in native atoms, native change, selected inputs and
+recipient. To broadcast, repeat the same command with the same wallet,
+genesis, height and arguments, adding `--submit`. Check that the returned
+IDs match the preview. Copy the confirmed JSON fields `asset` and `height`
+to ASSET and H before previewing the transfer.
+
+```sh
+"$BIN" transfer --experimental --genesis "$GENESIS" --rpc "$RPC" \
+  --wallet "$LAB/a.wallet" --height "$H" --asset "${ASSET:?set asset ID}" \
+  --recipient "$B" --quantity 250 --fee 2
+```
+
+Repeat with `--submit`. Use the new confirmed height for a reverse transfer
+with B's wallet, A as recipient, quantity 1 and fee 1. Only a verified
+signed successor yields `confirmed`. The submission and confirmation phase
+has a 60-second deadline. An interrupted or uncertain submission may still
+execute. Check the transport hash in a fresh authenticated report before
+retrying. Repeating an issuance at a newer height can create a different
+asset and consume another fee.
+
+Selection uses one smallest sufficient native output. For tokens it prefers
+a smallest sufficient single output, otherwise the largest outputs first
+up to 16 inputs. Ties use transaction ID bytes then numeric output index.
+Use canonical positive integer strings for both quantity and fee.

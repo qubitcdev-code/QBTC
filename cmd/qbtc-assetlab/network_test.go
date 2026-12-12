@@ -3,7 +3,6 @@ package main
 import (
 	"bytes"
 	"context"
-	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -13,12 +12,12 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strconv"
 	"syscall"
 	"testing"
 	"time"
 
-	"github.com/cloudflare/circl/sign/mldsa/mldsa65"
 	abci "github.com/cometbft/cometbft/abci/types"
 	rpc "github.com/cometbft/cometbft/rpc/client/http"
 	"github.com/cometbft/cometbft/state"
@@ -119,10 +118,11 @@ func TestAssetLabEconomics(t *testing.T) {
 }
 
 type labPayment struct {
-	Index  int    `json:"index"`
-	ID     string `json:"id"`
-	Fee    string `json:"fee"`
-	Height int64  `json:"height"`
+	Transport string `json:"transport_hash"`
+	Index     int    `json:"index"`
+	ID        string `json:"id"`
+	Fee       string `json:"fee"`
+	Height    int64  `json:"height"`
 }
 
 type labBalance struct {
@@ -154,25 +154,38 @@ func runAssetLabNetwork(t *testing.T, economics bool) {
 	if out, err := exec.CommandContext(t.Context(), "go", "build", "-o", binary, ".").CombinedOutput(); err != nil {
 		t.Fatalf("build asset lab: %v\n%s", err, out)
 	}
-	wallet := func() (utxo.Hash, *mldsa65.PrivateKey) {
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
+	defer cancel()
+	wallet := func(path string) utxo.Hash {
 		t.Helper()
-		pub, key, err := mldsa65.GenerateKey(rand.Reader)
+		out, err := exec.CommandContext(ctx, binary, "wallet-init", "--experimental", "--wallet", path).Output()
 		if err != nil {
+			t.Fatalf("initialize disposable wallet: %v", err)
+		}
+		var created struct {
+			OwnerID string `json:"owner_id"`
+		}
+		if err := json.Unmarshal(out, &created); err != nil {
 			t.Fatal(err)
 		}
-		return utxo.OwnerID([mldsa65.PublicKeySize]byte(pub.Bytes())), key
+		owner, err := hex.DecodeString(created.OwnerID)
+		if err != nil || len(owner) != len(utxo.Hash{}) || created.OwnerID != hex.EncodeToString(owner) {
+			t.Fatal("wallet-init returned an invalid owner ID")
+		}
+		return utxo.Hash(owner)
 	}
-	a, keyA := wallet()
+	walletA, walletB := filepath.Join(dir, "a.key"), filepath.Join(dir, "b.key")
+	a := wallet(walletA)
 	owners := hex.EncodeToString(a[:])
 	var b utxo.Hash
-	var keyB *mldsa65.PrivateKey
 	if economics {
-		b, keyB = wallet()
+		b = wallet(walletB)
+		if a == b {
+			t.Fatal("wallet-init reused the same owner")
+		}
 		owners += "," + hex.EncodeToString(b[:])
 	}
 	base, release := assetTestPorts(t)
-	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
-	defer cancel()
 	if out, err := exec.CommandContext(ctx, binary, "init", "--experimental", "--root", root,
 		"--owner", owners, "--port-base", strconv.Itoa(base)).CombinedOutput(); err != nil {
 		t.Fatalf("initialize asset lab: %v\n%s", err, out)
@@ -304,42 +317,113 @@ func runAssetLabNetwork(t *testing.T, economics bool) {
 	// heights for a local replay without using the report's transaction list.
 	submitted := make(map[int64][][]byte)
 	var payments []labPayment
-	submit := func(body assetlab.Body, key *mldsa65.PrivateKey) assetlab.Transaction {
+	type paymentResult struct {
+		Status    string `json:"status"`
+		ID        string `json:"id"`
+		Asset     string `json:"asset"`
+		Fee       string `json:"fee"`
+		Quantity  string `json:"quantity"`
+		Owner     string `json:"owner_id"`
+		Recipient string `json:"recipient"`
+		Height    int64  `json:"height"`
+		Transport string `json:"transport_hash"`
+	}
+	submit := func(body assetlab.Body, wallet string, owner utxo.Hash) assetlab.Transaction {
 		t.Helper()
-		wire, err := assetlab.Sign(body, key)
+		status, err := nodes[0].client.Status(ctx)
 		if err != nil {
 			t.Fatal(err)
 		}
-		tx, err := assetlab.Decode(wire)
-		if err != nil {
-			t.Fatal(err)
+		anchor := status.SyncInfo.LatestBlockHeight - 1
+		operation := "issue"
+		if body.Op == assetlab.Transfer {
+			operation = "transfer"
 		}
+		recipient := hex.EncodeToString(body.Recipient[:])
+		args := []string{operation, "--experimental", "--genesis", genesis,
+			"--rpc", fmt.Sprintf("http://127.0.0.1:%d", base+1), "--wallet", wallet,
+			"--height", strconv.FormatInt(anchor, 10), "--quantity", body.Quantity.String(), "--fee", body.Fee.String()}
+		if body.Op == assetlab.Transfer {
+			args = append(args, "--asset", hex.EncodeToString(body.Asset[:]), "--recipient", recipient)
+		}
+		run := func(args []string, phase string) paymentResult {
+			t.Helper()
+			cmd := exec.CommandContext(ctx, binary, args...)
+			var stderr bytes.Buffer
+			cmd.Stderr = &stderr
+			out, err := cmd.Output()
+			if err != nil {
+				t.Fatalf("%s %s: %v: %s", operation, phase, err, stderr.String())
+			}
+			var result paymentResult
+			if err := json.Unmarshal(out, &result); err != nil {
+				t.Fatal(err)
+			}
+			if result.Status != phase || result.Fee != body.Fee.String() || result.Quantity != body.Quantity.String() ||
+				result.Owner != hex.EncodeToString(owner[:]) || result.Recipient != recipient {
+				t.Fatalf("unexpected %s %s result: %+v", operation, phase, result)
+			}
+			return result
+		}
+		preview := run(args, "preview")
+		args = append(args, "--submit")
 		start := time.Now()
-		admission, err := nodes[0].client.BroadcastTxSync(ctx, wire)
-		if err != nil || admission.Code != 0 || !bytes.Equal(admission.Hash, types.Tx(wire).Hash()) {
-			t.Fatalf("unexpected admission %+v, error %v", admission, err)
+		confirmed := run(args, "confirmed")
+		elapsed := time.Since(start)
+		if preview.Height != 0 || confirmed.Height <= anchor || preview.ID != confirmed.ID || preview.Asset != confirmed.Asset ||
+			preview.Transport != confirmed.Transport {
+			t.Fatalf("preview and confirmation disagree: %+v, %+v", preview, confirmed)
+		}
+		transport, err := hex.DecodeString(confirmed.Transport)
+		if err != nil || len(transport) != sha256.Size || hex.EncodeToString(transport) != confirmed.Transport {
+			t.Fatal("invalid confirmed transport hash")
+		}
+		if body.Op == assetlab.Issue {
+			// Replay the original request, including its pre-issuance height.
+			// A stale preview must never be treated as a second issuance.
+			out, err := exec.CommandContext(ctx, binary, args...).Output()
+			if _, rejected := err.(*exec.ExitError); !rejected || ctx.Err() != nil || len(out) != 0 {
+				t.Fatalf("duplicate issuance must fail without a receipt: %v", err)
+			}
 		}
 		for {
-			found, err := nodes[4].client.Tx(ctx, admission.Hash, true)
+			found, err := nodes[4].client.Tx(ctx, transport, true)
 			if err != nil {
 				select {
 				case <-ctx.Done():
-					t.Fatalf("observer did not index %x: %v", tx.ID, err)
+					t.Fatalf("observer did not index %s: %v", confirmed.ID, err)
 				case <-time.After(150 * time.Millisecond):
 					continue
 				}
 			}
-			indexed := time.Since(start)
+			wire := found.Tx
+			tx, err := assetlab.Decode(wire)
+			if err != nil {
+				t.Fatal(err)
+			}
+			asset := body.Asset
+			if body.Op == assetlab.Issue {
+				asset = tx.IssuedID
+			}
+			if tx.Owner != owner || confirmed.ID != hex.EncodeToString(tx.ID[:]) || confirmed.Asset != hex.EncodeToString(asset[:]) ||
+				tx.Network != body.Network || tx.Op != body.Op || tx.Recipient != body.Recipient || tx.Asset != body.Asset ||
+				tx.Quantity != body.Quantity || tx.Fee != body.Fee || tx.Change != body.Change ||
+				tx.Native != body.Native || !slices.Equal(tx.Tokens, body.Tokens) {
+				t.Fatalf("observer transaction does not match the requested %s", operation)
+			}
 			h := found.Height
+			if h != confirmed.Height || !bytes.Equal(found.Hash, transport) || !bytes.Equal(wire.Hash(), transport) {
+				t.Fatalf("observer transaction disagrees with %s confirmation", operation)
+			}
 			wait(h + 1)
 			block, next := signed(4, h), signed(4, h+1)
-			if !bytes.Equal(found.Tx, wire) || !bytes.Equal(found.Proof.Data, wire) ||
-				found.Proof.Validate(block.DataHash) != nil || !block.Commit.BlockID.Equals(next.LastBlockID) ||
+			if !bytes.Equal(found.Proof.Data, wire) || found.Proof.Validate(block.DataHash) != nil ||
+				!block.Commit.BlockID.Equals(next.LastBlockID) ||
 				!bytes.Equal(next.LastResultsHash, state.TxResultsHash([]*abci.ExecTxResult{{}})) {
 				t.Fatalf("observer failed to confirm the exact transaction at height %d", h)
 			}
-			t.Logf("payment %x height %d fee %s observed after %s, confirmed after %s", tx.ID, h, body.Fee, indexed, time.Since(start))
-			payments = append(payments, labPayment{ID: hex.EncodeToString(tx.ID[:]), Fee: body.Fee.String(), Height: h})
+			t.Logf("%s %x height %d fee %s confirmed by CLI after %s", operation, tx.ID, h, body.Fee, elapsed)
+			payments = append(payments, labPayment{Transport: confirmed.Transport, ID: hex.EncodeToString(tx.ID[:]), Fee: body.Fee.String(), Height: h})
 			submitted[h] = [][]byte{wire}
 			return tx
 		}
@@ -351,14 +435,14 @@ func runAssetLabNetwork(t *testing.T, economics bool) {
 	var issue, move assetlab.Transaction
 	if economics {
 		issue = submit(assetlab.Body{Network: network, Op: assetlab.Issue, Recipient: a,
-			Quantity: n(1000), Fee: n(10), Change: n(90), Native: utxo.Outpoint{TxID: funding}}, keyA)
+			Quantity: n(1000), Fee: n(10), Change: n(90), Native: utxo.Outpoint{TxID: funding}}, walletA, a)
 	}
 	nodes[3].stop(t)
 	baseline := wait(3)
 	if economics {
 		move = submit(assetlab.Body{Network: network, Op: assetlab.Transfer, Asset: issue.IssuedID, Recipient: b,
 			Quantity: n(250), Fee: n(2), Change: n(88), Native: utxo.Outpoint{TxID: issue.ID},
-			Tokens: []utxo.Outpoint{{TxID: issue.ID, Index: 1}}}, keyA)
+			Tokens: []utxo.Outpoint{{TxID: issue.ID, Index: 1}}}, walletA, a)
 		if payments[1].Height <= baseline {
 			t.Fatal("payment predates the outage")
 		}
@@ -392,7 +476,7 @@ func runAssetLabNetwork(t *testing.T, economics bool) {
 	if economics {
 		submit(assetlab.Body{Network: network, Op: assetlab.Transfer, Asset: issue.IssuedID, Recipient: a,
 			Quantity: n(1), Fee: n(1), Change: n(99), Native: utxo.Outpoint{TxID: funding, Index: 1},
-			Tokens: []utxo.Outpoint{{TxID: move.ID, Index: 1}}}, keyB)
+			Tokens: []utxo.Outpoint{{TxID: move.ID, Index: 1}}}, walletB, b)
 		h = payments[2].Height
 		successor = signed(4, h+1)
 		wantResults = state.TxResultsHash([]*abci.ExecTxResult{{}})

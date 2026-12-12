@@ -24,6 +24,7 @@ type History interface {
 // Report describes execution at Height, authenticated by the next signed block.
 // Amounts marshal as exact decimal strings. Only live owners appear in Owners.
 type Report struct {
+	ledger       *State
 	ChainID      string                 `json:"chain_id"`
 	Height       int64                  `json:"height"`
 	BlockHash    string                 `json:"block_hash"`
@@ -42,10 +43,11 @@ type Balances struct {
 }
 
 type Receipt struct {
-	Height int64       `json:"height"`
-	Index  int         `json:"index"`
-	ID     string      `json:"id"`
-	Fee    utxo.Amount `json:"fee"`
+	TransportHash string      `json:"transport_hash"`
+	Height        int64       `json:"height"`
+	Index         int         `json:"index"`
+	ID            string      `json:"id"`
+	Fee           utxo.Amount `json:"fee"`
 }
 
 // Replay withholds all output until a signed successor authenticates execution.
@@ -106,6 +108,7 @@ func Replay(ctx context.Context, client History, m *Manifest, last int64) (*Repo
 			if err = report.balances(s); err != nil {
 				return nil, err
 			}
+			report.ledger = s
 			return report, nil
 		}
 		previous = got.BlockID
@@ -131,7 +134,7 @@ func Replay(ctx context.Context, client History, m *Manifest, last int64) (*Repo
 			if err != nil {
 				return nil, err
 			}
-			report.Transactions = append(report.Transactions, Receipt{Height: h, Index: index, ID: hex.EncodeToString(tx.ID[:]), Fee: tx.Fee})
+			report.Transactions = append(report.Transactions, Receipt{TransportHash: hex.EncodeToString(types.Tx(raw).Hash()), Height: h, Index: index, ID: hex.EncodeToString(tx.ID[:]), Fee: tx.Fee})
 		}
 	}
 }
@@ -165,4 +168,12 @@ func (r *Report) balances(s *State) error {
 		}
 	}
 	return nil
+}
+
+// Plan selects inputs from the exact state authenticated by Replay.
+func (r *Report) Plan(owner utxo.Hash, request Body) (Body, error) {
+	if r == nil || r.ledger == nil {
+		return Body{}, errors.New("a locally replayed report is required")
+	}
+	return r.ledger.Plan(owner, request)
 }
