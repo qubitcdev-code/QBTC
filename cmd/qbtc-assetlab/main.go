@@ -37,11 +37,18 @@ func main() {
 }
 
 func run(ctx context.Context, args []string) error {
-	if len(args) > 0 && args[0] == "report" {
-		return reportCommand(ctx, args[1:], os.Stdout)
+	if len(args) > 0 {
+		switch args[0] {
+		case "report":
+			return reportCommand(ctx, args[1:], os.Stdout)
+		case "wallet-init":
+			return walletInit(args[1:], os.Stdout)
+		case "issue", "transfer":
+			return paymentCommand(ctx, args[0], args[1:], os.Stdout)
+		}
 	}
 	if len(args) == 0 || (args[0] != "init" && args[0] != "start") {
-		return errors.New("usage: qbtc-assetlab init|start|report --experimental [options]")
+		return errors.New("usage: qbtc-assetlab init|start|report|wallet-init|issue|transfer --experimental [options]")
 	}
 	flags := flag.NewFlagSet(args[0], flag.ContinueOnError)
 	opt := flags.Bool("experimental", false, "enable disposable QAL1 network")

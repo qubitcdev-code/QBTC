@@ -174,10 +174,10 @@ func TestLabReplayVerifiedHistory(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	wantSecond := Receipt{Height: 1, Index: 1, ID: hex.EncodeToString(second.ID[:]), Fee: second.Fee}
+	wantSecond := Receipt{TransportHash: hex.EncodeToString(h.blocks[1].Block.Txs[1].Hash()), Height: 1, Index: 1, ID: hex.EncodeToString(second.ID[:]), Fee: second.Fee}
 	owner := report.Owners[hex.EncodeToString(tx.Owner[:])]
 	asset := hex.EncodeToString(tx.IssuedID[:])
-	want := Receipt{Height: 1, Index: 0, ID: hex.EncodeToString(tx.ID[:]), Fee: tx.Fee}
+	want := Receipt{TransportHash: hex.EncodeToString(h.blocks[1].Block.Txs[0].Hash()), Height: 1, Index: 0, ID: hex.EncodeToString(tx.ID[:]), Fee: tx.Fee}
 	if report.ChainID != m.ChainID() || report.Height != 1 || report.BlockHash != hex.EncodeToString(h.blocks[1].BlockID.Hash) ||
 		report.AppHash != hex.EncodeToString(h.results[1].AppHash) || report.ResultsHash != hex.EncodeToString(h.commits[2].LastResultsHash) ||
 		report.NativeSupply != m.Allocations()[0].Amount || report.Burned != utxo.AmountFromUint64(12) || len(report.Assets) != 1 || report.Assets[asset] != tx.Quantity ||
