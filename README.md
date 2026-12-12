@@ -72,6 +72,25 @@ Use the [testnet package guide](docs/testing/testnet-package.md) to verify or re
 
 ## Local four-validator devnet
 
+### Read-only health check
+
+From this checkout, use Python 3.9 or later, a [verified node binary](docs/testing/testnet-package.md) with `verify-snapshot` support (tested with `v0.2.0-testnet.11`), and the trusted manifest for the running network. Substitute the four local RPC addresses. For the [Docker fixture](docs/testing/devnet-v2-docker.md), run inside the Linux host using the RPC URLs from `nodes.json` and the bootstrap's `manifest.json`. Keep RPC private.
+
+```sh
+python3 scripts/check-local-testnet.py --bin /path/to/qbtc-node \
+  --manifest /path/to/testnet-manifest.json --timeout 30 \
+  http://127.0.0.1:26657 http://127.0.0.1:26667 \
+  http://127.0.0.1:26677 http://127.0.0.1:26687
+```
+
+Exit zero requires four distinct synchronized nodes reporting the genesis validator set, identical snapshots at or above the highest initial tip, and progress on every endpoint to a signed successor. Each endpoint must pass snapshot verification. The JSON `receipt` includes the common execution height, block hash, AppHash, results hash, cumulative burned fees in atomic units and unspent output count. The check uses temporary storage, reads no wallet or signer files, and sends no transactions.
+
+On failure, inspect the JSON `error` and retry after recovery. A single offline endpoint fails this check even if the remaining three keep finalizing blocks. The timeout controls polling and verifier calls in seconds. Use trusted local RPC servers since socket timeouts apply per operation. Status identities are self-reported. A valid quorum proof does not demonstrate that every validator voted or that operators are independent.
+
+Run `python3 -B scripts/test_local_testnet.py` for offline regression tests.
+
+### Integration tests
+
 Run the integration tests locally on a host that permits loopback sockets.
 
 ```sh
