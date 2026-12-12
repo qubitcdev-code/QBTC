@@ -129,6 +129,9 @@ func TestValidatorRejectsConflictingVoteAfterReopen(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if height, round, step := reopened.Position(); height != vote.Height || round != vote.Round || step != 2 {
+		t.Fatalf("unexpected restored prevote position: %d/%d/%d", height, round, step)
+	}
 	retry := vote
 	retry.Signature = nil
 	if err := reopened.SignVote(doc.ChainID, &retry); err != nil || !bytes.Equal(retry.Signature, vote.Signature) {
@@ -156,12 +159,23 @@ func TestValidatorWithholdsSignatureOnSyncError(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	signer.dir = filepath.Join(home, "unavailable")
 	vote := cmtproto.Vote{Type: cmtproto.PrevoteType, Height: 1, Timestamp: time.Unix(100, 0).UTC()}
+	if err := signer.SignVote(doc.ChainID, &vote); err != nil {
+		t.Fatal(err)
+	}
+	// FilePV reuses the signature on an exact retry. Move the fixture directory
+	// to fail the sync after signing without interfering with FilePV's write.
+	vote.Signature = nil
+	dir, moved := filepath.Join(home, signerDirectory), filepath.Join(home, "moved")
+	if err := os.Rename(dir, moved); err != nil {
+		t.Fatal(err)
+	}
 	if err := signer.SignVote(doc.ChainID, &vote); err == nil || len(vote.Signature) != 0 {
 		t.Fatalf("validator released a signature despite a sync error: %v", err)
 	}
-	signer.dir = filepath.Join(home, signerDirectory)
+	if err := os.Rename(moved, dir); err != nil {
+		t.Fatal(err)
+	}
 	if err := signer.SignVote(doc.ChainID, &vote); err == nil || len(vote.Signature) != 0 {
 		t.Fatalf("validator continued after an uncertain sync: %v", err)
 	}
