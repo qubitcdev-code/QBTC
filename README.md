@@ -74,7 +74,7 @@ Use the [testnet package guide](docs/testing/testnet-package.md) to verify or re
 
 ### Verified wallet balance
 
-Build the client from this checkout. The signed testnet.11 node can serve the RPC requests, but its older CLI does not include `balance`. Use the matching source revision when running integration tests against an archived binary. Use a trusted manifest and the public owner ID from `wallet-init`. Set `height` to a positive execution height with a committed successor available from the observer.
+Build the client from this checkout. The signed testnet.11 node can serve the RPC requests, but its older CLI does not include `balance` or `preview`. Use the matching source revision when running integration tests against an archived binary. Use a trusted manifest and the public owner ID from `wallet-init`. Set `height` to a positive execution height with a committed successor available from the observer.
 
 ```sh
 go build -o ./qbtc-node ./cmd/qbtc-node
@@ -85,6 +85,20 @@ go build -o ./qbtc-node ./cmd/qbtc-node
 The command replays the chain from genesis through the selected height and checks the signed successor before printing JSON. It requires full history and can take longer as the chain grows. Compare `chain_id`, `execution_height` and `app_hash` when checking multiple endpoints. The result describes confirmed outputs at that height. Later spends and pending transactions can change what is available to spend.
 
 Read `balance_atomic` and `balance_qbtc` as exact decimal strings. For example, one atomic unit is `0.000000000000000001` QBTC. The receipt includes the public owner ID, `unspent_count` and `unspent_outputs` sorted by transaction ID and output index. An owner with no outputs has a zero balance and an empty list. No wallet file is required.
+
+### Preview a transfer
+
+Use the same manifest, owner, observer and execution height as for balance verification. Set `recipient` to the destination owner ID. This example sends 25 QBTC with an explicit one-atom fee.
+
+```sh
+./qbtc-node preview --manifest "$manifest" --owner-id "$owner" \
+  --height "$height" --rpc "$observer_rpc" --to "$recipient" \
+  --amount 25000000000000000000 --fee 1
+```
+
+Both amounts are atomic integers. The fee is mandatory and may be zero. The preview reports the supplied fee, without estimating network fees. Check the chain, height, AppHash, owner and destination. The exact `_atomic` and `_qbtc` strings satisfy `cost = amount + fee` and `input_total = cost + change`. Change goes to the sender.
+
+Selection prefers the smallest single output covering the cost. Otherwise it takes the largest outputs first, up to 16. Equal values use ascending transaction ID and numeric output index. Pass each entry in `inputs` to `send` as a separate `--input` in the listed order, using the same recipient, amount and fee. Preview uses no wallet file, reserves no funds and broadcasts nothing. It describes historical state. Recheck before signing and refresh the preview if any input has been spent.
 
 ### Read-only health check
 
