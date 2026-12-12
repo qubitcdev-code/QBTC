@@ -46,19 +46,25 @@ type verifiedInput struct {
 	Index uint32 `json:"index"`
 }
 
-func verifyHistory(ctx context.Context, args []string, stdout io.Writer) error {
-	flags := flag.NewFlagSet("verify", flag.ContinueOnError)
+func verifyHistory(ctx context.Context, command string, args []string, stdout io.Writer) error {
+	flags := flag.NewFlagSet(command, flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
 	path := flags.String("manifest", "", "trusted QBTC genesis manifest")
 	endpoint := flags.String("rpc", defaultRPC, "CometBFT RPC endpoint")
 	height := flags.Int64("height", 0, "application execution height")
 	txHash := flags.String("tx-hash", "", "optional CometBFT transaction hash")
-	ownerID := flags.String("owner-id", "", "optional filter for verified unspent outputs")
+	var ownerID string
+	if command == "verify" {
+		flags.StringVar(&ownerID, "owner-id", "", "optional filter for verified unspent outputs")
+	}
 	if err := flags.Parse(args); errors.Is(err, flag.ErrHelp) {
 		_, err := io.WriteString(stdout, usage)
 		return err
 	} else if err != nil {
 		return err
+	}
+	if command == "receipt" && (*txHash == "" || *path == "" || *height < 0 || *height == math.MaxInt64 || flags.NArg() != 0) {
+		return errors.New("receipt requires --manifest PATH and --tx-hash HASH with an optional inclusion height")
 	}
 	if *path == "" || *height < 0 || *height == math.MaxInt64 || (*height == 0 && *txHash == "") || flags.NArg() != 0 {
 		return errors.New("verify requires --manifest PATH and either a positive --height with a signed successor or --tx-hash HASH")
@@ -72,8 +78,8 @@ func verifyHistory(ctx context.Context, args []string, stdout io.Writer) error {
 		}
 		wanted = parsed
 	}
-	if *ownerID != "" {
-		parsed, err := parseHash(*ownerID, "owner ID")
+	if ownerID != "" {
+		parsed, err := parseHash(ownerID, "owner ID")
 		if err != nil {
 			return err
 		}
@@ -94,11 +100,14 @@ func verifyHistory(ctx context.Context, args []string, stdout io.Writer) error {
 		// The index supplies a height hint. Replay below authenticates the block and transaction.
 		*height = result.Height
 	}
-	report, err := replayHistory(ctx, client, manifest, *height)
+	report, err := replayForCommand(ctx, client, manifest, *height, command == "receipt")
 	if err != nil {
 		return err
 	}
 
+	if command == "receipt" {
+		return writeReceipt(stdout, manifest.ChainID(), report, wanted)
+	}
 	output := struct {
 		ChainID           string                  `json:"chain_id"`
 		Height            uint64                  `json:"execution_height"`
@@ -141,7 +150,7 @@ func verifyHistory(ctx context.Context, args []string, stdout io.Writer) error {
 			return fmt.Errorf("transaction %x was not committed at height %d", wanted, *height)
 		}
 	}
-	if *ownerID != "" {
+	if ownerID != "" {
 		outputs := ownerOutputs(report.State, owner)
 		output.UnspentOutputs = &outputs
 	}
@@ -207,10 +216,17 @@ func verificationSource(path, endpoint string) (*genesis.Manifest, *rpc.HTTP, er
 }
 
 func replayHistory(ctx context.Context, client *rpc.HTTP, manifest *genesis.Manifest, height int64) (devnet.ReplayReport, error) {
+	return replayForCommand(ctx, client, manifest, height, false)
+}
+
+func replayForCommand(ctx context.Context, client *rpc.HTTP, manifest *genesis.Manifest, height int64, withInputs bool) (devnet.ReplayReport, error) {
 	dir, err := os.MkdirTemp("", "qbtc-replay-")
 	if err != nil {
 		return devnet.ReplayReport{}, fmt.Errorf("create verification database directory: %w", err)
 	}
 	defer os.RemoveAll(dir)
+	if withInputs {
+		return devnet.ReplayWithInputs(ctx, client, manifest, filepath.Join(dir, "ledger.db"), height)
+	}
 	return devnet.Replay(ctx, client, manifest, filepath.Join(dir, "ledger.db"), height)
 }

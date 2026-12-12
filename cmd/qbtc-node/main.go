@@ -27,6 +27,7 @@ const usage = `Usage
   qbtc-node send --manifest PATH --wallet PATH --input TXID:INDEX [--input TXID:INDEX ...] --to OWNER_ID --amount UNITS --fee UNITS [--rpc URL] [--snapshot PATH]
   qbtc-node commit-metrics --manifest PATH --height HEIGHT [--samples COUNT] < commit.json
   qbtc-node verify-snapshot --manifest PATH --snapshot PATH [--rpc URL]
+  qbtc-node receipt --manifest PATH --tx-hash HASH [--height HEIGHT] [--rpc URL]
   qbtc-node verify --manifest PATH [--height HEIGHT] [--rpc URL] [--tx-hash HASH] [--owner-id OWNER_ID]
 `
 
@@ -70,8 +71,8 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 		return commitmetrics.Run("qbtc-node commit-metrics", args[1:], stdin, stdout)
 	case "verify-snapshot":
 		return verifySnapshot(ctx, args[1:], stdout)
-	case "verify":
-		return verifyHistory(ctx, args[1:], stdout)
+	case "verify", "receipt":
+		return verifyHistory(ctx, args[0], args[1:], stdout)
 	default:
 		return fmt.Errorf("unknown command %q (see qbtc-node --help)", args[0])
 	}

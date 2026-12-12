@@ -74,7 +74,7 @@ Use the [testnet package guide](docs/testing/testnet-package.md) to verify or re
 
 ### Verified wallet balance
 
-Build the client from this checkout. The signed testnet.11 node can serve the RPC requests, but its older CLI does not include `balance` or `preview`. Use the matching source revision when running integration tests against an archived binary. Use a trusted manifest and the public owner ID from `wallet-init`. Set `height` to a positive execution height with a committed successor available from the observer.
+Build the client from this checkout. The signed testnet.11 node can serve the RPC requests, but its older CLI does not include `balance`, `preview` or `receipt`. Use the matching source revision when running integration tests against an archived binary. Use a trusted manifest and the public owner ID from `wallet-init`. Set `height` to a positive execution height with a committed successor available from the observer.
 
 ```sh
 go build -o ./qbtc-node ./cmd/qbtc-node
@@ -99,6 +99,19 @@ Use the same manifest, owner, observer and execution height as for balance verif
 Both amounts are atomic integers. The fee is mandatory and may be zero. The preview reports the supplied fee, without estimating network fees. Check the chain, height, AppHash, owner and destination. The exact `_atomic` and `_qbtc` strings satisfy `cost = amount + fee` and `input_total = cost + change`. Change goes to the sender.
 
 Selection prefers the smallest single output covering the cost. Otherwise it takes the largest outputs first, up to 16. Equal values use ascending transaction ID and numeric output index. Pass each entry in `inputs` to `send` as a separate `--input` in the listed order, using the same recipient, amount and fee. Preview uses no wallet file, reserves no funds and broadcasts nothing. It describes historical state. Recheck before signing and refresh the preview if any input has been spent.
+
+### Verify a transfer receipt
+
+Save the `transaction_hash` returned by `send`. Admission alone does not prove inclusion. Once the observer has the inclusion block and its signed successor, use the transport hash to verify the payment.
+
+```sh
+./qbtc-node receipt --manifest "$manifest" --rpc "$observer_rpc" \
+  --tx-hash "$transaction_hash"
+```
+
+If the observer lacks a transaction index, add `--height` with the inclusion height. The index provides only a hint. The client replays from genesis, checks the signed successor and matches the transaction hash before printing JSON. It requires full history and temporarily retains the pre-block UTXO set. A failed lookup leaves the payment unconfirmed locally. Check again before retrying a transfer.
+
+Compare `transaction_id` with the body ID from `send`. Check the original ordered `inputs` and `outputs` against the intended owners and amounts, even if an output has since been spent. The receipt does not label outputs as payment or change. Values use exact decimal strings. The individual `fee_atomic` equals `input_total_atomic` minus `output_total_atomic`. The `burned_fees` field is cumulative through the entire block in atomic units. Compare `chain_id`, `execution_height`, `block_hash`, `app_hash` and `results_hash` across nodes.
 
 ### Read-only health check
 
