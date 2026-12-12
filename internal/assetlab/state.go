@@ -197,7 +197,11 @@ func (s *State) apply(tx Transaction) error {
 
 // AppHash commits the canonical QAL1 state of an initialized, valid ledger.
 func (s *State) AppHash() utxo.Hash {
-	raw := binary.LittleEndian.AppendUint64(nil, s.Height)
+	return hash("state", s.canonical())
+}
+
+func (s *State) canonical() []byte {
+	raw := binary.LittleEndian.AppendUint64(s.Network[:], s.Height)
 	raw = appendAmount(raw, s.Burned)
 	raw = binary.LittleEndian.AppendUint32(raw, uint32(len(s.Assets)))
 	for _, id := range slices.SortedFunc(maps.Keys(s.Assets), func(a, b utxo.Hash) int { return bytes.Compare(a[:], b[:]) }) {
@@ -217,5 +221,5 @@ func (s *State) AppHash() utxo.Hash {
 		raw = append(raw, o.Owner[:]...)
 		raw = appendAmount(raw, o.Amount)
 	}
-	return hash("state", append(s.Network[:], raw...))
+	return raw
 }
