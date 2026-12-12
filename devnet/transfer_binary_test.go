@@ -319,6 +319,47 @@ func TestTransferBinaryNetwork(t *testing.T) {
 	reject("cannot fund", append(slices.Clone(combinedArguments), "--input", secondInput)...)
 	reject("not controlled", append(slices.Clone(combinedArguments),
 		"--input", firstInput, "--input", minimum.TransactionID+":1")...)
+	// Preview from the observer without a wallet. The actual spend below uses
+	// the opposite input order to exercise explicit input selection.
+	var preview map[string]json.RawMessage
+	readNodeCommand(t, binary, &preview, "preview", "--manifest", path, "--rpc", "http://"+observer.settings.RPC,
+		"--height", strconv.FormatInt(minimumHeight, 10), "--owner-id", recipient.OwnerID,
+		"--to", sender.OwnerID, "--amount", expectedRecipient.Amount, "--fee", "1")
+	wantPreview := map[string]any{
+		"chain_id": manifest.ChainID(), "execution_height": minimumHeight, "app_hash": minimumPaid.AppHash,
+		"owner_id": recipient.OwnerID, "to": sender.OwnerID,
+		"inputs":        []string{sent.TransactionID + ":0", minimum.TransactionID + ":0"},
+		"amount_atomic": expectedRecipient.Amount, "amount_qbtc": "25",
+		"fee_atomic": "1", "fee_qbtc": "0.000000000000000001",
+		"cost_atomic": "25000000000000000001", "cost_qbtc": "25.000000000000000001",
+		"input_total_atomic": recipientBalance.String(), "input_total_qbtc": "25.000000000000000001",
+		"change_atomic": "0", "change_qbtc": "0",
+	}
+	if len(preview) != len(wantPreview) {
+		t.Fatalf("preview returned %d fields, want %d", len(preview), len(wantPreview))
+	}
+	for field, value := range wantPreview {
+		want, err := json.Marshal(value)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(preview[field], want) {
+			t.Fatalf("preview %s = %s, want %s", field, preview[field], want)
+		}
+	}
+	var single struct {
+		Inputs []string `json:"inputs"`
+		Change string   `json:"change_atomic"`
+		QBTC   string   `json:"change_qbtc"`
+		Fee    string   `json:"fee_atomic"`
+	}
+	readNodeCommand(t, binary, &single, "preview", "--manifest", path, "--rpc", "http://"+observer.settings.RPC,
+		"--height", strconv.FormatInt(minimumHeight, 10), "--owner-id", recipient.OwnerID,
+		"--to", sender.OwnerID, "--amount", "2", "--fee", "0")
+	if !slices.Equal(single.Inputs, []string{sent.TransactionID + ":0"}) || single.Fee != "0" ||
+		single.Change != "24999999999999999998" || single.QBTC != "24.999999999999999998" {
+		t.Fatalf("unexpected single-input preview: %+v", single)
+	}
 	combinedArguments = append(combinedArguments, "--input", firstInput, "--input", secondInput)
 	var combined receipt
 	readNodeCommand(t, binary, &combined, combinedArguments...)
@@ -389,22 +430,28 @@ func TestTransferBinaryNetwork(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for {
-		last := tip.SyncInfo.LatestBlockHeight
-		cmd := exec.CommandContext(balanceCtx, binary, "balance", "--manifest", path, "--rpc", "http://"+observer.settings.RPC,
-			"--height", strconv.FormatInt(last, 10), "--owner-id", sender.OwnerID)
-		var stderr bytes.Buffer
-		cmd.Stderr = &stderr
-		raw, err := cmd.Output()
-		if err != nil && len(raw) == 0 && strings.Contains(stderr.String(), fmt.Sprintf("read commit at height %d:", last+1)) {
-			break
+	for _, command := range []string{"balance", "preview"} {
+		for {
+			last := tip.SyncInfo.LatestBlockHeight
+			args := []string{command, "--manifest", path, "--rpc", "http://" + observer.settings.RPC,
+				"--height", strconv.FormatInt(last, 10), "--owner-id", sender.OwnerID}
+			if command == "preview" {
+				args = append(args, "--to", recipient.OwnerID, "--amount", "1", "--fee", "0")
+			}
+			cmd := exec.CommandContext(balanceCtx, binary, args...)
+			var stderr bytes.Buffer
+			cmd.Stderr = &stderr
+			raw, err := cmd.Output()
+			if err != nil && len(raw) == 0 && strings.Contains(stderr.String(), fmt.Sprintf("read commit at height %d:", last+1)) {
+				break
+			}
+			// A final in-flight block can reach the observer after validator shutdown.
+			current, statusErr := observer.client.Status(balanceCtx)
+			if err != nil || statusErr != nil || current.SyncInfo.LatestBlockHeight <= last {
+				t.Fatalf("expected missing signed successor and no output, got %q, %v, %s (status: %v)", raw, err, stderr.String(), statusErr)
+			}
+			tip = current
 		}
-		// A final in-flight block can reach the observer after validator shutdown.
-		current, statusErr := observer.client.Status(balanceCtx)
-		if err != nil || statusErr != nil || current.SyncInfo.LatestBlockHeight <= last {
-			t.Fatalf("expected missing signed successor and no balance, got %q, %v, %s (status: %v)", raw, err, stderr.String(), statusErr)
-		}
-		tip = current
 	}
 
 	t.Logf("two-input exact spend %s finalized at height %d. Four validators and observer agreed on AppHash %s, results hash %s, and cumulative burned fees %s atomic units",
