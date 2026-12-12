@@ -25,15 +25,29 @@ type ReplayReport struct {
 // Replay checks the fixed validator set and re-executes blocks from genesis
 // through last. ledgerPath must point to a fresh scratch database.
 func Replay(ctx context.Context, client *rpc.HTTP, manifest *genesis.Manifest, ledgerPath string, last int64) (ReplayReport, error) {
-	return replay(ctx, client, manifest, ledgerPath, last, false)
+	return replay(ctx, client, manifest, ledgerPath, last, false, nil)
 }
 
 // ReplayWithInputs also retains the pre-block outputs for historical receipts.
 func ReplayWithInputs(ctx context.Context, client *rpc.HTTP, manifest *genesis.Manifest, ledgerPath string, last int64) (ReplayReport, error) {
-	return replay(ctx, client, manifest, ledgerPath, last, true)
+	return replay(ctx, client, manifest, ledgerPath, last, true, nil)
 }
 
-func replay(ctx context.Context, client *rpc.HTTP, manifest *genesis.Manifest, ledgerPath string, last int64, withInputs bool) (ReplayReport, error) {
+// VerifiedBlock is an executed block anchored by its signed successor.
+type VerifiedBlock struct {
+	Height        int64
+	Hash, AppHash utxo.Hash
+	ResultsHash   []byte
+	Transactions  types.Txs
+}
+
+// ReplayBlocks visits authenticated blocks in ascending order. The visitor must
+// treat its arguments as read-only and discard partial history on replay error.
+func ReplayBlocks(ctx context.Context, client *rpc.HTTP, manifest *genesis.Manifest, ledgerPath string, last int64, visit func(VerifiedBlock) error) (ReplayReport, error) {
+	return replay(ctx, client, manifest, ledgerPath, last, false, visit)
+}
+
+func replay(ctx context.Context, client *rpc.HTTP, manifest *genesis.Manifest, ledgerPath string, last int64, withInputs bool, visit func(VerifiedBlock) error) (ReplayReport, error) {
 	var previousOutputs map[utxo.Outpoint]utxo.Output
 	if last < 1 || last == math.MaxInt64 {
 		return ReplayReport{}, fmt.Errorf("execution height must be positive and have a signed successor")
@@ -73,6 +87,14 @@ func replay(ctx context.Context, client *rpc.HTTP, manifest *genesis.Manifest, l
 			return ReplayReport{}, fmt.Errorf("height %d anchor mismatch: block ID=%t, parent=%t, app=%x want %x, results=%x want %x",
 				height, got.BlockID.Equals(signed.Commit.BlockID), signed.Header.LastBlockID.Equals(previousID),
 				signed.Header.AppHash, appHash, signed.Header.LastResultsHash, resultsHash)
+		}
+		if visit != nil && height > 1 {
+			if err := visit(VerifiedBlock{
+				Height: height - 1, Hash: utxo.Hash(previousID.Hash), AppHash: appHash,
+				ResultsHash: resultsHash, Transactions: lastTransactions,
+			}); err != nil {
+				return ReplayReport{}, fmt.Errorf("visit height %d: %w", height-1, err)
+			}
 		}
 		if height == last+1 {
 			break

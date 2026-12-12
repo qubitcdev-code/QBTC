@@ -73,6 +73,30 @@ func TestWriteReceiptChainedSpend(t *testing.T) {
 	}
 	report := devnet.ReplayReport{State: after, ResultsHash: bytes.Repeat([]byte{0xee}, 32), Transactions: types.Txs{parent, child}, PreviousOutputs: before.UTXOs}
 
+	t.Run("explorer", func(t *testing.T) {
+		h := newExplorer("qbtc-test", genesis)
+		b := devnet.VerifiedBlock{Height: 1, Hash: block.Hash, AppHash: after.AppHash, ResultsHash: report.ResultsHash, Transactions: report.Transactions}
+		if err := h.visit(b); err != nil {
+			t.Fatal(err)
+		}
+		if err := h.reconcile(after); err != nil {
+			t.Fatal(err)
+		}
+		txs := h.Blocks[0].Transactions
+		if len(txs) != 2 || txs[0].Outputs[1] != txs[1].Inputs[0] || txs[1].Atomic != "1" ||
+			h.Balances[fmt.Sprintf("%x", recipient)] != "10" || h.Balances[fmt.Sprintf("%x", owner)] != "3.999999999999999999" {
+			t.Fatalf("incorrect chained spend: %+v", h)
+		}
+		h = newExplorer("qbtc-test", genesis)
+		h.entries = maxExplorerEntries - len(txs[0].Inputs) - len(txs[0].Outputs) - len(txs[1].Inputs) - len(txs[1].Outputs)
+		if err := h.visit(b); err != nil || h.entries != maxExplorerEntries {
+			t.Fatalf("inclusive record limit failed: %v", err)
+		}
+		if err := h.visit(b); err == nil || !strings.Contains(err.Error(), "records") {
+			t.Fatalf("missing record limit: %v", err)
+		}
+	})
+
 	type row struct {
 		TxID   string  `json:"tx_id"`
 		Index  *uint32 `json:"index"`

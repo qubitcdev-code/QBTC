@@ -74,7 +74,7 @@ Use the [testnet package guide](docs/testing/testnet-package.md) to verify or re
 
 ### Verified wallet balance
 
-Build the client from this checkout. The signed testnet.11 node can serve the RPC requests, but its older CLI does not include `balance`, `preview` or `receipt`. Use the matching source revision when running integration tests against an archived binary. Use a trusted manifest and the public owner ID from `wallet-init`. Set `height` to a positive execution height with a committed successor available from the observer.
+Build the client from this checkout. The signed testnet.11 node can serve the RPC requests, but its older CLI does not include `balance`, `preview`, `receipt` or `explorer`. Use the matching source revision when running integration tests against an archived binary. Use a trusted manifest and the public owner ID from `wallet-init`. Set `height` to a positive execution height with a committed successor available from the observer.
 
 ```sh
 go build -o ./qbtc-node ./cmd/qbtc-node
@@ -112,6 +112,21 @@ Save the `transaction_hash` returned by `send`. Admission alone does not prove i
 If the observer lacks a transaction index, add `--height` with the inclusion height. The index provides only a hint. The client replays from genesis, checks the signed successor and matches the transaction hash before printing JSON. It requires full history and temporarily retains the pre-block UTXO set. A failed lookup leaves the payment unconfirmed locally. Check again before retrying a transfer.
 
 Compare `transaction_id` with the body ID from `send`. Check the original ordered `inputs` and `outputs` against the intended owners and amounts, even if an output has since been spent. The receipt does not label outputs as payment or change. Values use exact decimal strings. The individual `fee_atomic` equals `input_total_atomic` minus `output_total_atomic`. The `burned_fees` field is cumulative through the entire block in atomic units. Compare `chain_id`, `execution_height`, `block_hash`, `app_hash` and `results_hash` across nodes.
+
+### Browse verified history offline
+
+Build the client from this checkout. Choose an execution height whose signed successor is available on a full-history observer. Use a new output filename on a local filesystem that supports hard links.
+
+```sh
+./qbtc-node explorer --manifest "$manifest" --rpc "$observer_rpc" \
+  --height "$height" --out "qbtc-$height.html"
+```
+
+Open the resulting HTML file in a browser with JavaScript enabled. Search by block height, transaction ID, transport hash or owner ID. Each input debits its previous owner and each output credits its new owner, including change. Balances reflect unspent outputs at the export height. The report includes public activity for all owners. It requires no wallet, server or internet connection to browse.
+
+Export replays from genesis and checks each signed successor. It reconciles the reconstructed unspent outputs and cumulative fees with the final ledger before creating the destination. Verification happens at export time. The HTML file is an unsigned snapshot, so open only trusted local exports. To refresh, run the command again with a newer height and a fresh path. Existing files are never replaced.
+
+This local testnet tool supports heights 1 through 10,000 and up to 100,000 combined genesis, input and output records. Replay needs temporary ledger space. Both the exporter and browser keep the report in memory. Use a smaller height if the report grows too large.
 
 ### Read-only health check
 
