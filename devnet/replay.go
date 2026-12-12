@@ -18,11 +18,23 @@ type ReplayReport struct {
 	State        utxo.Snapshot
 	ResultsHash  []byte
 	Transactions types.Txs
+	// PreviousOutputs is populated only by ReplayWithInputs, before the target block executes.
+	PreviousOutputs map[utxo.Outpoint]utxo.Output
 }
 
 // Replay checks the fixed validator set and re-executes blocks from genesis
 // through last. ledgerPath must point to a fresh scratch database.
 func Replay(ctx context.Context, client *rpc.HTTP, manifest *genesis.Manifest, ledgerPath string, last int64) (ReplayReport, error) {
+	return replay(ctx, client, manifest, ledgerPath, last, false)
+}
+
+// ReplayWithInputs also retains the pre-block outputs for historical receipts.
+func ReplayWithInputs(ctx context.Context, client *rpc.HTTP, manifest *genesis.Manifest, ledgerPath string, last int64) (ReplayReport, error) {
+	return replay(ctx, client, manifest, ledgerPath, last, true)
+}
+
+func replay(ctx context.Context, client *rpc.HTTP, manifest *genesis.Manifest, ledgerPath string, last int64, withInputs bool) (ReplayReport, error) {
+	var previousOutputs map[utxo.Outpoint]utxo.Output
 	if last < 1 || last == math.MaxInt64 {
 		return ReplayReport{}, fmt.Errorf("execution height must be positive and have a signed successor")
 	}
@@ -67,6 +79,13 @@ func Replay(ctx context.Context, client *rpc.HTTP, manifest *genesis.Manifest, l
 		}
 		previousID = signed.Commit.BlockID
 		lastTransactions = got.Block.Txs
+		if withInputs && height == last {
+			before, err := ledger.Snapshot()
+			if err != nil {
+				return ReplayReport{}, err
+			}
+			previousOutputs = before.UTXOs
+		}
 		result, err := ledger.CommitBlock(utxo.Block{
 			Height: uint64(height), Hash: utxo.Hash(previousID.Hash), Transactions: lastTransactions.ToSliceOfBytes(),
 		})
@@ -91,5 +110,5 @@ func Replay(ctx context.Context, client *rpc.HTTP, manifest *genesis.Manifest, l
 	if err != nil {
 		return ReplayReport{}, err
 	}
-	return ReplayReport{State: state, ResultsHash: resultsHash, Transactions: lastTransactions}, nil
+	return ReplayReport{State: state, ResultsHash: resultsHash, Transactions: lastTransactions, PreviousOutputs: previousOutputs}, nil
 }

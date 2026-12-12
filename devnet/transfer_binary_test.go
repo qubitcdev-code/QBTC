@@ -57,6 +57,7 @@ func TestTransferBinaryNetwork(t *testing.T) {
 		Height          uint64                 `json:"execution_height"`
 		InputHeight     uint64                 `json:"verified_input_height"`
 		BurnedFees      string                 `json:"burned_fees"`
+		BlockHash       string                 `json:"block_hash"`
 		AppHash         string                 `json:"app_hash"`
 		ResultsHash     string                 `json:"results_hash"`
 		TransactionID   string                 `json:"transaction_id"`
@@ -396,6 +397,65 @@ func TestTransferBinaryNetwork(t *testing.T) {
 		combinedHeight, combined, combined.TransactionID, combinedProof.AppHash, combinedProof.ResultsHash, recipient.OwnerID, sender.OwnerID,
 		[]abciapp.OutputRecord{minimumOutput, expectedRecipient}, []abciapp.OutputRecord{combinedOutput}, "1")
 	reject("unknown or already spent", combinedArguments...)
+	// Both original outputs are now spent. Recover them from the transaction
+	// history, using an index hint for the first payment and an explicit
+	// height for the exact spend with the smaller input first.
+	receiptOutput := func(output abciapp.OutputRecord, qbtc string) map[string]any {
+		return map[string]any{
+			"tx_id": output.TxID, "index": output.Index, "owner_id": output.OwnerID,
+			"amount_atomic": output.Amount, "amount_qbtc": qbtc,
+		}
+	}
+	for _, tc := range []struct {
+		proof                                                                receipt
+		explicitHeight                                                       bool
+		inputs, outputs                                                      []map[string]any
+		inputAtomic, inputQBTC, outputAtomic, outputQBTC, feeAtomic, feeQBTC string
+	}{
+		{
+			proof:       paid,
+			inputs:      []map[string]any{receiptOutput(funding.Unspent[0], "100")},
+			outputs:     []map[string]any{receiptOutput(expectedRecipient, "25"), receiptOutput(expectedChange, "74")},
+			inputAtomic: "100000000000000000000", inputQBTC: "100",
+			outputAtomic: "99000000000000000000", outputQBTC: "99",
+			feeAtomic: "1000000000000000000", feeQBTC: "1",
+		},
+		{
+			proof: combinedProof, explicitHeight: true,
+			inputs:      []map[string]any{receiptOutput(minimumOutput, "0.000000000000000001"), receiptOutput(expectedRecipient, "25")},
+			outputs:     []map[string]any{receiptOutput(combinedOutput, "25")},
+			inputAtomic: "25000000000000000001", inputQBTC: "25.000000000000000001",
+			outputAtomic: "25000000000000000000", outputQBTC: "25",
+			feeAtomic: "1", feeQBTC: "0.000000000000000001",
+		},
+	} {
+		proof := tc.proof
+		args := []string{"receipt", "--manifest", path, "--rpc", "http://" + observer.settings.RPC,
+			"--tx-hash", proof.TransactionHash}
+		if tc.explicitHeight {
+			args = append(args, "--height", strconv.FormatUint(proof.Height, 10))
+		}
+		var got map[string]any
+		readNodeCommand(t, binary, &got, args...)
+		want, err := json.Marshal(map[string]any{
+			"chain_id": manifest.ChainID(), "execution_height": proof.Height, "block_hash": proof.BlockHash,
+			"app_hash": proof.AppHash, "results_hash": proof.ResultsHash, "burned_fees": proof.BurnedFees,
+			"transaction_id": proof.TransactionID, "transaction_hash": proof.TransactionHash,
+			"inputs": tc.inputs, "outputs": tc.outputs,
+			"input_total_atomic": tc.inputAtomic, "input_total_qbtc": tc.inputQBTC,
+			"output_total_atomic": tc.outputAtomic, "output_total_qbtc": tc.outputQBTC,
+			"fee_atomic": tc.feeAtomic, "fee_qbtc": tc.feeQBTC,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw, err := json.Marshal(got)
+		if err != nil || !bytes.Equal(raw, want) {
+			t.Fatalf("unexpected payment receipt: got %s, want %s (error: %v)", raw, want, err)
+		}
+	}
+	reject("was not committed", "receipt", "--manifest", path, "--rpc", "http://"+observer.settings.RPC,
+		"--tx-hash", sent.TransactionHash, "--height", strconv.FormatInt(combinedHeight, 10))
 	// Query the historical balances after the recipient has spent both outputs.
 	for _, tc := range []struct {
 		owner  string
@@ -430,13 +490,18 @@ func TestTransferBinaryNetwork(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, command := range []string{"balance", "preview"} {
+	for _, command := range []string{"balance", "preview", "receipt"} {
 		for {
 			last := tip.SyncInfo.LatestBlockHeight
 			args := []string{command, "--manifest", path, "--rpc", "http://" + observer.settings.RPC,
-				"--height", strconv.FormatInt(last, 10), "--owner-id", sender.OwnerID}
-			if command == "preview" {
-				args = append(args, "--to", recipient.OwnerID, "--amount", "1", "--fee", "0")
+				"--height", strconv.FormatInt(last, 10)}
+			switch command {
+			case "receipt":
+				args = append(args, "--tx-hash", combined.TransactionHash)
+			case "preview":
+				args = append(args, "--owner-id", sender.OwnerID, "--to", recipient.OwnerID, "--amount", "1", "--fee", "0")
+			case "balance":
+				args = append(args, "--owner-id", sender.OwnerID)
 			}
 			cmd := exec.CommandContext(balanceCtx, binary, args...)
 			var stderr bytes.Buffer
