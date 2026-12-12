@@ -11,7 +11,7 @@ import (
 
 func TestReportLocalRPC(t *testing.T) {
 	for _, endpoint := range []string{"", "http://localhost:80", "http://0.0.0.0:28657", "https://127.0.0.1:80", "http://127.0.0.1:0", "http://127.0.0.1:80/foo", "http://[::1%lo]:80", "http://127.0.0.1:80?x=1"} {
-		if _, err := localRPC(endpoint); err == nil {
+		if _, err := (labNetwork{}).localRPC(endpoint); err == nil {
 			t.Fatalf("unexpected endpoint %q", endpoint)
 		}
 	}

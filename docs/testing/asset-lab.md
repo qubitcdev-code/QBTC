@@ -2,7 +2,7 @@
 
 This development executable implements the node lifecycle for the
 [asset experiment](../protocol/asset-experiment.md). It is excluded from
-ordinary node packages. It serves RPC and P2P on IPv4 loopback only.
+ordinary node packages. RPC and P2P use IPv4 loopback by default.
 The five processes share a host and an operator.
 
 ## Automated rehearsal
@@ -72,7 +72,7 @@ H with a signed block at H + 1. For example, once block 8 is available:
 ```
 
 The command requires only public data and accepts an HTTP loopback IP and
-port. It replays every block through H, checks transaction results and
+port by default. It replays every block through H, checks transaction results and
 authenticates the state against the signed successor. Reuse the same genesis
 and height when comparing endpoints. No partial report is printed on a
 verification failure.
@@ -82,7 +82,8 @@ zero-based transaction indices are integers. Amounts are decimal strings.
 `native_supply` is the genesis amount in atoms, including the amount later
 burned. `burned` is cumulative. `assets` maps asset IDs to issued units.
 `owners` contains only owners with live outputs. `transactions` lists body
-IDs, transport hashes and fees in execution order through H. The full history is required,
+IDs, transport hashes and fees in execution order through H. The voters array lists the block voters at H in validator slot order
+from the commit embedded at H + 1. The full history is required,
 and replay time grows with the requested height.
 
 ## Preview and submit
@@ -125,3 +126,62 @@ Selection uses one smallest sufficient native output. For tokens it prefers
 a smallest sufficient single output, otherwise the largest outputs first
 up to 16 inputs. Ties use transaction ID bytes then numeric output index.
 Use canonical positive integer strings for both quantity and fee.
+
+## Disposable Docker rehearsal
+
+Use a Linux host with Python 3.10 or later, the pinned Go toolchain, rootful
+Docker and noninteractive access to `sudo -n docker` and `sudo -n stat`.
+The Linux host must be able to reach the internal bridge. On a Mac, run
+the Python harness inside a Linux VM. Cross-compile the binary for the
+guest architecture and copy it with assets.py and bootstrap.py into the
+guest. Use the same clean source revision for all three files.
+
+Choose an unused RFC 1918 IPv4 /24. Only the harness enables the private
+addresses in this example. The explicit `--docker-subnet` option on start,
+report, issue and transfer selects hosts .10 through .14, with the same
+ports as the loopback example. The server binds the exact configured IP.
+The flag alone cannot guarantee isolation. Use an internal bridge without
+published ports, as the harness does.
+
+Run from a clean checkout on Linux:
+
+```sh
+set -eu
+test -z "$(git status --porcelain)"
+rev=$(git rev-parse HEAD)
+work=$(mktemp -d)
+CGO_ENABLED=0 go build -trimpath -ldflags "-X main.revision=$rev" \
+  -o "$work/lab" ./cmd/qbtc-assetlab
+python3 -B scripts/testnet-docker/test_assets.py
+python3 -B scripts/testnet-docker/assets.py --binary "$work/lab" \
+  --revision "$rev" --subnet 172.28.158.0/24 --evidence "$work/evidence"
+```
+
+The harness requires a new evidence directory. It creates a local image
+from scratch, one internal network and five containers with individual
+bind mounts. The wallets remain on the Linux host. The harness checks the
+three votes on the outage transfer, then restores the same container and
+waits for its vote on a subsequent block before the return transfer.
+All five authenticated final reports must match byte for byte.
+
+- `genesis.json` is the public engine document. `outage.json` and
+  `rejoined.json` record authenticated balances and voter addresses.
+  `node0.json` through `node4.json` are the final reports.
+- `result.json` records the revision label, SHA-256 digests, transaction
+  measurements, recovery and per-container JSON log growth in bytes.
+  The revision is a build label, not a signed release attestation.
+- Each timer starts just before the submit command. Inclusion measures
+  first observation through the observer's transaction index. Confirmation
+  measures CLI completion after signed successor verification, including
+  input selection and replay. Polling and process overhead are included.
+  Catch-up is measured from the restart request until the original node
+  reaches the recorded target. Vote recovery includes report verification.
+- `samples.json` records Docker stats samples. CPU percentages use one
+  core as 100 percent. Memory uses Docker's displayed units. These are
+  short local observations with a shared host and three payments.
+
+Cleanup removes this run's containers, bridge, image tag and temporary
+homes on exit. SIGINT and SIGTERM request cleanup at the next safe
+checkpoint. A pending CLI call can delay exit. After an abrupt host loss
+or SIGKILL, inspect remaining resources before retrying. Never reuse or
+copy a validator home. Keep runtime directories out of the checkout.

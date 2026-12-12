@@ -154,6 +154,17 @@ func signedLabHistory(t *testing.T, change func(*types.Header), parent func(*typ
 			previous = &types.Commit{Height: height, BlockID: id, Signatures: slices.Clone(commit.Signatures)}
 			if parent != nil {
 				parent(previous)
+				// A nil precommit signs a different block ID.
+				for i, vote := range previous.Signatures {
+					if vote.BlockIDFlag == types.BlockIDFlagNil {
+						key := keys[string(vote.ValidatorAddress)]
+						sig, err := key.Sign(previous.VoteSignBytes(block.ChainID, int32(i)))
+						if err != nil {
+							t.Fatal(err)
+						}
+						previous.Signatures[i].Signature = sig
+					}
+				}
 			}
 		}
 	}
@@ -208,6 +219,10 @@ func TestLabReplayRejectedEvidence(t *testing.T) {
 		"insufficient votes": func(h labHistory) {
 			h.commits[2].Commit.Signatures[2] = types.NewCommitSigAbsent()
 			h.commits[2].Commit.Signatures[3] = types.NewCommitSigAbsent()
+		},
+		"wrong RPC vote address": func(h labHistory) {
+			votes := h.commits[2].Commit.Signatures
+			votes[0].ValidatorAddress = votes[1].ValidatorAddress
 		},
 		"invalid fourth vote":       func(h labHistory) { h.commits[2].Commit.Signatures[3].Signature[0] ^= 1 },
 		"truncated commit":          func(h labHistory) { h.commits[2].Commit.Signatures = h.commits[2].Commit.Signatures[:3] },
@@ -265,5 +280,58 @@ func TestLabReplayEmbeddedCommit(t *testing.T) {
 	})
 	if report, err := Replay(t.Context(), h, m, 1); err == nil || report != nil {
 		t.Fatal("accepted a signed block with an invalid embedded parent vote")
+	}
+}
+
+func TestLabReplayVotersFromSuccessor(t *testing.T) {
+	for _, missing := range []string{"absent", "nil"} {
+		t.Run(missing, func(t *testing.T) {
+			m, h := signedLabHistory(t, nil, func(c *types.Commit) {
+				if missing == "absent" {
+					c.Signatures[1] = types.NewCommitSigAbsent()
+				} else {
+					c.Signatures[1].BlockIDFlag = types.BlockIDFlagNil
+				}
+			})
+			parent := h.commits[1].Commit
+			var expected []string
+			for _, i := range []int{0, 2, 3} {
+				expected = append(expected, hex.EncodeToString(parent.Signatures[i].ValidatorAddress))
+			}
+			// Neither endpoint's RPC vote subset is the embedded subset.
+			original := slices.Clone(parent.Signatures)
+			var first []byte
+			for _, absent := range []int{0, 3} {
+				parent.Signatures = slices.Clone(original)
+				parent.Signatures[absent] = types.NewCommitSigAbsent()
+				report, err := Replay(t.Context(), h, m, 1)
+				if err != nil {
+					t.Fatal(err)
+				}
+				raw, err := json.Marshal(report)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var decoded struct {
+					Voters []string `json:"voters"`
+				}
+				if err := json.Unmarshal(raw, &decoded); err != nil || !slices.Equal(decoded.Voters, expected) {
+					t.Fatalf("embedded voters %v, want %v, error %v", decoded.Voters, expected, err)
+				}
+				if first != nil && !bytes.Equal(raw, first) {
+					t.Fatal("changing the RPC vote subset changed the report")
+				}
+				first = raw
+			}
+		})
+	}
+}
+
+func TestLabReplayRejectsWrongEmbeddedAddress(t *testing.T) {
+	m, h := signedLabHistory(t, nil, func(c *types.Commit) {
+		c.Signatures[0].ValidatorAddress = c.Signatures[1].ValidatorAddress
+	})
+	if report, err := Replay(t.Context(), h, m, 1); err == nil || report != nil {
+		t.Fatal("accepted a signed successor with a mislabeled parent vote")
 	}
 }

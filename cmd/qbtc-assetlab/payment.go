@@ -57,7 +57,9 @@ func paymentCommand(ctx context.Context, op string, args []string, out io.Writer
 	lab := flags.Bool("experimental", false, "enable disposable QAL1 payments")
 	submit := flags.Bool("submit", false, "broadcast and wait for signed confirmation")
 	path := flags.String("genesis", "", "trusted QAL1 genesis")
-	endpoint := flags.String("rpc", "", "loopback HTTP RPC endpoint")
+	var network labNetwork
+	network.register(flags)
+	endpoint := flags.String("rpc", "", "local HTTP RPC endpoint")
 	height := flags.Int64("height", 0, "authenticated input selection height")
 	wallet := flags.String("wallet", "", "private lab wallet file")
 	quantity := flags.String("quantity", "", "positive indivisible asset units")
@@ -83,7 +85,7 @@ func paymentCommand(ctx context.Context, op string, args []string, out io.Writer
 	if err != nil || cost.IsZero() {
 		return errors.New("invalid fee")
 	}
-	client, err := localRPC(*endpoint)
+	client, err := network.localRPC(*endpoint)
 	if err != nil {
 		return err
 	}
