@@ -22,6 +22,7 @@ type History interface {
 }
 
 // Report describes execution at Height, authenticated by the next signed block.
+// Voters lists block votes in validator slot order from the signed successor.
 // Amounts marshal as exact decimal strings. Only live owners appear in Owners.
 type Report struct {
 	ledger       *State
@@ -30,6 +31,7 @@ type Report struct {
 	BlockHash    string                 `json:"block_hash"`
 	AppHash      string                 `json:"app_hash"`
 	ResultsHash  string                 `json:"results_hash"`
+	Voters       []string               `json:"voters"`
 	NativeSupply utxo.Amount            `json:"native_supply"`
 	Burned       utxo.Amount            `json:"burned"`
 	Assets       map[string]utxo.Amount `json:"assets"`
@@ -48,6 +50,20 @@ type Receipt struct {
 	Index         int         `json:"index"`
 	ID            string      `json:"id"`
 	Fee           utxo.Amount `json:"fee"`
+}
+
+// The address field lies outside the signed precommit bytes. Bind each
+// non-absent vote to the same trusted slot used to verify its signature.
+func checkVoteAddresses(set *types.ValidatorSet, commit *types.Commit) error {
+	if len(commit.Signatures) != set.Size() {
+		return errors.New("unexpected validator slot count")
+	}
+	for i, vote := range commit.Signatures {
+		if vote.BlockIDFlag != types.BlockIDFlagAbsent && !bytes.Equal(vote.ValidatorAddress, set.Validators[i].Address) {
+			return fmt.Errorf("validator address mismatch at height %d slot %d", commit.Height, i)
+		}
+	}
+	return nil
 }
 
 // Replay withholds all output until a signed successor authenticates execution.
@@ -90,6 +106,9 @@ func Replay(ctx context.Context, client History, m *Manifest, last int64) (*Repo
 		if err = verifier.VerifyBlock(h, &signed.SignedHeader, got.Block); err != nil {
 			return nil, fmt.Errorf("verify block %d: %w", h, err)
 		}
+		if err := checkVoteAddresses(verifier.Validators, signed.Commit); err != nil {
+			return nil, err
+		}
 		app := s.AppHash()
 		if !bytes.Equal(signed.Header.ConsensusHash, consensusHash) || !got.BlockID.Equals(signed.Commit.BlockID) || !signed.Header.LastBlockID.Equals(previous) ||
 			!bytes.Equal(signed.Header.AppHash, app[:]) || !bytes.Equal(signed.Header.LastResultsHash, results) {
@@ -100,8 +119,16 @@ func Replay(ctx context.Context, client History, m *Manifest, last int64) (*Repo
 			if err = verifier.Validators.VerifyCommit(doc.ChainID, previous, h-1, got.Block.LastCommit); err != nil {
 				return nil, fmt.Errorf("parent commit at %d: %w", h, err)
 			}
+			if err := checkVoteAddresses(verifier.Validators, got.Block.LastCommit); err != nil {
+				return nil, err
+			}
 		}
 		if h == last+1 {
+			for _, vote := range got.Block.LastCommit.Signatures {
+				if vote.BlockIDFlag == types.BlockIDFlagCommit {
+					report.Voters = append(report.Voters, hex.EncodeToString(vote.ValidatorAddress))
+				}
+			}
 			report.BlockHash = hex.EncodeToString(previous.Hash)
 			report.AppHash = hex.EncodeToString(app[:])
 			report.ResultsHash = hex.EncodeToString(results)

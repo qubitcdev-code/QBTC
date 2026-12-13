@@ -1,4 +1,4 @@
-// Command qbtc-assetlab runs a disposable, loopback-only QAL1 network.
+// Command qbtc-assetlab runs a disposable QAL1 network on loopback or a private Docker bridge.
 package main
 
 import (
@@ -27,6 +27,9 @@ import (
 	"github.com/qubitcdev-code/QBTC/internal/cometnode"
 )
 
+// Set at build time for Docker evidence. This identifier is not an attestation.
+var revision = "development"
+
 func main() {
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
@@ -39,6 +42,12 @@ func main() {
 func run(ctx context.Context, args []string) error {
 	if len(args) > 0 {
 		switch args[0] {
+		case "revision":
+			if len(args) != 2 || args[1] != "--experimental" {
+				return errors.New("revision requires --experimental")
+			}
+			_, err := fmt.Fprintln(os.Stdout, revision)
+			return err
 		case "report":
 			return reportCommand(ctx, args[1:], os.Stdout)
 		case "wallet-init":
@@ -48,17 +57,19 @@ func run(ctx context.Context, args []string) error {
 		}
 	}
 	if len(args) == 0 || (args[0] != "init" && args[0] != "start") {
-		return errors.New("usage: qbtc-assetlab init|start|report|wallet-init|issue|transfer --experimental [options]")
+		return errors.New("usage: qbtc-assetlab init|start|report|wallet-init|issue|transfer|revision --experimental [options]")
 	}
 	flags := flag.NewFlagSet(args[0], flag.ContinueOnError)
 	opt := flags.Bool("experimental", false, "enable disposable QAL1 network")
+	var network labNetwork
 	var root, owner, home string
 	var port int
 	if args[0] == "init" {
 		flags.StringVar(&root, "root", "", "new network directory")
 		flags.StringVar(&owner, "owner", "", "one or two comma-separated lowercase hex allocation owners")
-		flags.IntVar(&port, "port-base", 28656, "first of ten consecutive loopback ports")
+		flags.IntVar(&port, "port-base", 28656, "first of ten consecutive node ports")
 	} else {
+		network.register(flags)
 		flags.StringVar(&home, "home", "", "provisioned node directory")
 	}
 	if err := flags.Parse(args[1:]); err != nil {
@@ -77,7 +88,7 @@ func run(ctx context.Context, args []string) error {
 	if home == "" {
 		return errors.New("start requires --home")
 	}
-	return start(ctx, filepath.Clean(home))
+	return network.start(ctx, filepath.Clean(home))
 }
 
 func privateDir(path string) error {
@@ -106,27 +117,28 @@ func readRecord(path string, out any) error {
 	return nil
 }
 
-func configuration(home string, id identity) *cfg.Config {
+func (network labNetwork) configuration(home string, id identity) *cfg.Config {
 	cfg := cfg.DefaultConfig().SetRoot(home)
 	cfg.Moniker = fmt.Sprintf("qal1-%d", id.Index)
 	port := id.Port + 2*id.Index
-	cfg.RPC.ListenAddress = fmt.Sprintf("tcp://127.0.0.1:%d", port+1)
-	cfg.P2P.ListenAddress = fmt.Sprintf("tcp://127.0.0.1:%d", port)
+	host := network.host(id.Index)
+	cfg.RPC.ListenAddress = fmt.Sprintf("tcp://%s:%d", host, port+1)
+	cfg.P2P.ListenAddress = fmt.Sprintf("tcp://%s:%d", host, port)
 	var peers []string
 	for i, peer := range id.Peers {
 		if i != id.Index {
-			peers = append(peers, fmt.Sprintf("%s@127.0.0.1:%d", peer, id.Port+2*i))
+			peers = append(peers, fmt.Sprintf("%s@%s:%d", peer, network.host(i), id.Port+2*i))
 		}
 	}
 	cfg.P2P.PersistentPeers = strings.Join(peers, ",")
-	cfg.P2P.AllowDuplicateIP = true
+	cfg.P2P.AllowDuplicateIP = !network.subnet.IsValid()
 	cfg.P2P.PexReactor = false
 	cfg.StateSync.Enable = false
 	cfg.Storage.DiscardABCIResponses = false
 	return cfg
 }
 
-func start(ctx context.Context, home string) error {
+func (network labNetwork) start(ctx context.Context, home string) error {
 	for _, path := range []string{home, filepath.Join(home, "config"), filepath.Join(home, "data")} {
 		if err := privateDir(path); err != nil {
 			return err
@@ -139,7 +151,7 @@ func start(ctx context.Context, home string) error {
 	if !id.valid() {
 		return errors.New("invalid experimental node identity")
 	}
-	config := configuration(home, id)
+	config := network.configuration(home, id)
 	if err := config.ValidateBasic(); err != nil {
 		return err
 	}

@@ -128,7 +128,7 @@ func TestLabRefusesMismatchedHome(t *testing.T) {
 			original, _ := os.ReadFile(file("validator/state.json"))
 			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 			defer cancel()
-			err := start(ctx, home)
+			err := (labNetwork{}).start(ctx, home)
 			if err == nil || ctx.Err() != nil {
 				t.Fatalf("unexpected start: %v", err)
 			}

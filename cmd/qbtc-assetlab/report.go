@@ -16,11 +16,11 @@ import (
 	"github.com/qubitcdev-code/QBTC/internal/assetlab"
 )
 
-func localRPC(endpoint string) (*rpc.HTTP, error) {
+func (network labNetwork) localRPC(endpoint string) (*rpc.HTTP, error) {
 	host, ok := strings.CutPrefix(endpoint, "http://")
 	addr, err := netip.ParseAddrPort(host)
-	if !ok || err != nil || !addr.Addr().IsLoopback() || addr.Addr().Zone() != "" || addr.Port() == 0 {
-		return nil, errors.New("expected an HTTP loopback IP and nonzero port")
+	if !ok || err != nil || !network.allows(addr.Addr()) || addr.Port() == 0 {
+		return nil, errors.New("expected an allowed local HTTP RPC IP and nonzero port")
 	}
 	client := &http.Client{
 		Transport:     &http.Transport{DisableCompression: true},
@@ -34,7 +34,9 @@ func reportCommand(ctx context.Context, args []string, out io.Writer) error {
 	flags := flag.NewFlagSet("report", flag.ContinueOnError)
 	opt := flags.Bool("experimental", false, "enable disposable QAL1 network")
 	path := flags.String("genesis", "", "trusted QAL1 engine genesis")
-	endpoint := flags.String("rpc", "", "HTTP loopback RPC endpoint")
+	var network labNetwork
+	network.register(flags)
+	endpoint := flags.String("rpc", "", "local HTTP RPC endpoint")
 	height := flags.Int64("height", 0, "execution height with a signed successor")
 	if err := flags.Parse(args); err != nil {
 		return err
@@ -42,7 +44,7 @@ func reportCommand(ctx context.Context, args []string, out io.Writer) error {
 	if !*opt || flags.NArg() != 0 || *path == "" || *height <= 0 {
 		return errors.New("report requires --experimental --genesis PATH --rpc URL --height H")
 	}
-	client, err := localRPC(*endpoint)
+	client, err := network.localRPC(*endpoint)
 	if err != nil {
 		return err
 	}
