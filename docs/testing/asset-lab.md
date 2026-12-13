@@ -185,3 +185,37 @@ homes on exit. SIGINT and SIGTERM request cleanup at the next safe
 checkpoint. A pending CLI call can delay exit. After an abrupt host loss
 or SIGKILL, inspect remaining resources before retrying. Never reuse or
 copy a validator home. Keep runtime directories out of the checkout.
+
+## Commit recovery rehearsal
+
+On Linux or macOS run the same integration test as the QAL1 commit recovery job.
+
+```sh
+go test -race -tags=devnet_integration -run '^TestAssetCommitRecovery$' -count=1 -timeout=7m -v ./cmd/qbtc-assetlab
+```
+
+Each subtest creates a new loopback network with four validators and one
+non-signing observer. It interrupts one validator twice, first during
+issuance and then during the transfer. Only the integration test child
+can pause at these boundaries. The parent checks the process ID, height,
+boundary and exact wire transaction before sending SIGKILL. No command-line
+fault switches are added to the node.
+
+At the interrupted height H the block store must already contain the signed
+block. The expected durable heights before restarting are as follows.
+
+| Boundary | QAL1 ledger | Saved ABCI response | CometBFT state |
+| --- | ---: | ---: | ---: |
+| After FinalizeBlock returns to the test wrapper | H - 1 | H - 1 | H - 1 |
+| After the application commits | H | H | H - 1 |
+| Before the matching CometBFT state batch is written | H | H | H - 1 |
+
+The last two cases have equal durable heights. The engine case additionally
+requires the pending state batch to match the decided block, AppHash and
+ordered results hash. The test inspects database copies and restarts the
+original home with its signing state intact. It authenticates the interrupted
+height through the signed successor on all five endpoints, rejects duplicate
+admission and verifies a subsequent vote by the recovered validator.
+The final return transfer must leave 1,000 issued units and 13 burned atoms.
+This exercise covers process termination on one host. It does not simulate
+loss of power or loss of the validator's persistent storage.

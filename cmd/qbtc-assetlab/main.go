@@ -15,6 +15,7 @@ import (
 	"strings"
 	"syscall"
 
+	abci "github.com/cometbft/cometbft/abci/types"
 	cfg "github.com/cometbft/cometbft/config"
 	ed "github.com/cometbft/cometbft/crypto/ed25519"
 	cmtjson "github.com/cometbft/cometbft/libs/json"
@@ -139,6 +140,12 @@ func (network labNetwork) configuration(home string, id identity) *cfg.Config {
 }
 
 func (network labNetwork) start(ctx context.Context, home string) error {
+	return network.runNode(ctx, home, func(app *assetlab.Application) (abci.Application, cfg.DBProvider) {
+		return app, cometnode.OpenDB
+	})
+}
+
+func (network labNetwork) runNode(ctx context.Context, home string, wrap func(*assetlab.Application) (abci.Application, cfg.DBProvider)) error {
 	for _, path := range []string{home, filepath.Join(home, "config"), filepath.Join(home, "data")} {
 		if err := privateDir(path); err != nil {
 			return err
@@ -196,8 +203,9 @@ func (network labNetwork) start(ctx context.Context, home string) error {
 		return err
 	}
 	logger := log.NewFilter(log.NewTMLogger(log.NewSyncWriter(os.Stderr)), log.AllowError())
-	instance, err := node.NewNodeWithContext(ctx, config, signer, &peer, proxy.NewLocalClientCreator(app),
-		func() (*types.GenesisDoc, error) { return doc, nil }, cometnode.OpenDB, node.DefaultMetricsProvider(config.Instrumentation), logger)
+	application, dbProvider := wrap(app)
+	instance, err := node.NewNodeWithContext(ctx, config, signer, &peer, proxy.NewLocalClientCreator(application),
+		func() (*types.GenesisDoc, error) { return doc, nil }, dbProvider, node.DefaultMetricsProvider(config.Instrumentation), logger)
 	if err != nil {
 		return err
 	}

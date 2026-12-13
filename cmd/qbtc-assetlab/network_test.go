@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"math/rand/v2"
 	"net"
 	"os"
 	"os/exec"
@@ -36,22 +37,16 @@ func assetTestPorts(t *testing.T) (int, func()) {
 				l.Close()
 			}
 		}
-		base := 0
+		// Keep all ten ports below the default Linux and macOS ephemeral
+		// ranges. A peer dialing during startup can otherwise consume a
+		// released listener port before the corresponding node binds it.
+		base := 15000 + 10*rand.IntN(1000)
 		for i := range 10 {
 			l, err := net.Listen("tcp4", fmt.Sprintf("127.0.0.1:%d", base+i))
 			if err != nil {
-				if i == 0 {
-					t.Fatal(err)
-				}
 				break
 			}
 			listeners = append(listeners, l)
-			if i == 0 {
-				base = l.Addr().(*net.TCPAddr).Port
-				if base > 65526 {
-					break
-				}
-			}
 		}
 		if len(listeners) == 10 {
 			t.Cleanup(release)
@@ -61,6 +56,25 @@ func assetTestPorts(t *testing.T) (int, func()) {
 	}
 	t.Fatal("no contiguous loopback port range available")
 	return 0, nil
+}
+
+func TestAssetTestPorts(t *testing.T) {
+	base, _ := assetTestPorts(t)
+	other, _ := assetTestPorts(t)
+	for _, start := range []int{base, other} {
+		if start < 1024 || start+9 >= 32768 {
+			t.Fatalf("unexpected port range starting at %d", start)
+		}
+		for port := start; port < start+10; port++ {
+			if l, err := net.Listen("tcp4", fmt.Sprintf("127.0.0.1:%d", port)); err == nil {
+				l.Close()
+				t.Fatalf("port %d was not reserved", port)
+			}
+		}
+	}
+	if base < other+10 && other < base+10 {
+		t.Fatal("overlapping node port ranges")
+	}
 }
 
 type assetTestNode struct {
@@ -73,12 +87,16 @@ type assetTestNode struct {
 
 func (n *assetTestNode) start(t *testing.T, binary string) {
 	t.Helper()
+	n.launch(t, exec.Command(binary, "start", "--experimental", "--home", n.home))
+}
+
+func (n *assetTestNode) launch(t *testing.T, cmd *exec.Cmd) {
+	t.Helper()
 	log, err := os.OpenFile(filepath.Join(n.home, "process.log"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer log.Close()
-	cmd := exec.Command(binary, "start", "--experimental", "--home", n.home)
 	cmd.Stdout, cmd.Stderr = log, log
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
@@ -110,11 +128,11 @@ func (n *assetTestNode) stop(t *testing.T) {
 }
 
 func TestAssetLabLoopbackNetwork(t *testing.T) {
-	runAssetLabNetwork(t, false)
+	runAssetLabNetwork(t, false, nil)
 }
 
 func TestAssetLabEconomics(t *testing.T) {
-	runAssetLabNetwork(t, true)
+	runAssetLabNetwork(t, true, nil)
 }
 
 type labPayment struct {
@@ -143,7 +161,13 @@ type labReport struct {
 	Transactions []labPayment          `json:"transactions"`
 }
 
-func runAssetLabNetwork(t *testing.T, economics bool) {
+// Integration tests can replace the fourth validator with an instrumented child.
+type labRecovery interface {
+	start(*testing.T, *assetTestNode, string)
+	recover(*testing.T, context.Context, []assetTestNode, *assetlab.Manifest, string, map[int64][][]byte, int64, func(int64) int64)
+}
+
+func runAssetLabNetwork(t *testing.T, economics bool, recovery labRecovery) {
 	t.Helper()
 	if testing.Short() {
 		t.Skip("launches four validators and an observer")
@@ -238,7 +262,11 @@ func runAssetLabNetwork(t *testing.T, economics bool) {
 	})
 	release()
 	for i := range nodes {
-		nodes[i].start(t, binary)
+		if i == 3 && recovery != nil {
+			recovery.start(t, &nodes[i], "issue")
+		} else {
+			nodes[i].start(t, binary)
+		}
 	}
 
 	// Wait for every running process to pass the target, keeping its identity
@@ -415,6 +443,10 @@ func runAssetLabNetwork(t *testing.T, economics bool) {
 			if h != confirmed.Height || !bytes.Equal(found.Hash, transport) || !bytes.Equal(wire.Hash(), transport) {
 				t.Fatalf("observer transaction disagrees with %s confirmation", operation)
 			}
+			submitted[h] = [][]byte{wire}
+			if recovery != nil && len(payments) < 2 {
+				recovery.recover(t, ctx, nodes, manifest, binary, submitted, h, wait)
+			}
 			wait(h + 1)
 			block, next := signed(4, h), signed(4, h+1)
 			if !bytes.Equal(found.Proof.Data, wire) || found.Proof.Validate(block.DataHash) != nil ||
@@ -424,7 +456,6 @@ func runAssetLabNetwork(t *testing.T, economics bool) {
 			}
 			t.Logf("%s %x height %d fee %s confirmed by CLI after %s", operation, tx.ID, h, body.Fee, elapsed)
 			payments = append(payments, labPayment{Transport: confirmed.Transport, ID: hex.EncodeToString(tx.ID[:]), Fee: body.Fee.String(), Height: h})
-			submitted[h] = [][]byte{wire}
 			return tx
 		}
 	}
@@ -437,7 +468,9 @@ func runAssetLabNetwork(t *testing.T, economics bool) {
 		issue = submit(assetlab.Body{Network: network, Op: assetlab.Issue, Recipient: a,
 			Quantity: n(1000), Fee: n(10), Change: n(90), Native: utxo.Outpoint{TxID: funding}}, walletA, a)
 	}
-	nodes[3].stop(t)
+	if recovery == nil {
+		nodes[3].stop(t)
+	}
 	baseline := wait(3)
 	if economics {
 		move = submit(assetlab.Body{Network: network, Op: assetlab.Transfer, Asset: issue.IssuedID, Recipient: b,
@@ -447,29 +480,33 @@ func runAssetLabNetwork(t *testing.T, economics bool) {
 			t.Fatal("payment predates the outage")
 		}
 	}
-	offlineTip := wait(baseline + 3)
-	// The observer must have a quorum from the three remaining validators
-	// on a block produced strictly after shutdown.
-	offline := signed(4, baseline+2)
-	t.Logf("outage block %d: %X", offline.Height, offline.Commit.BlockID.Hash)
-	for _, vote := range offline.Commit.Signatures {
-		if bytes.Equal(vote.ValidatorAddress, nodes[3].address) {
-			t.Fatal("stopped validator signed the outage block")
-		}
-	}
-	nodes[3].start(t, binary)
-
-	// A canonical signed successor commits to the execution block and its
-	// state and results. Wait for the returning validator to vote again.
 	var successor *types.SignedHeader
-	for height := offlineTip + 2; successor == nil; height++ {
-		wait(height + 1)
-		header := signed(0, height)
-		for _, vote := range header.Commit.Signatures {
-			if vote.BlockIDFlag == types.BlockIDFlagCommit && bytes.Equal(vote.ValidatorAddress, nodes[3].address) {
-				successor = header
+	if recovery == nil {
+		offlineTip := wait(baseline + 3)
+		// The observer must have a quorum from the three remaining validators
+		// on a block produced strictly after shutdown.
+		offline := signed(4, baseline+2)
+		t.Logf("outage block %d: %X", offline.Height, offline.Commit.BlockID.Hash)
+		for _, vote := range offline.Commit.Signatures {
+			if bytes.Equal(vote.ValidatorAddress, nodes[3].address) {
+				t.Fatal("stopped validator signed the outage block")
 			}
 		}
+		nodes[3].start(t, binary)
+
+		// A canonical signed successor commits to the execution block and its
+		// state and results. Wait for the returning validator to vote again.
+		for height := offlineTip + 2; successor == nil; height++ {
+			wait(height + 1)
+			header := signed(0, height)
+			for _, vote := range header.Commit.Signatures {
+				if vote.BlockIDFlag == types.BlockIDFlagCommit && bytes.Equal(vote.ValidatorAddress, nodes[3].address) {
+					successor = header
+				}
+			}
+		}
+	} else {
+		successor = signed(4, payments[1].Height+1)
 	}
 	h := successor.Height - 1
 	wantResults := state.TxResultsHash(nil)
