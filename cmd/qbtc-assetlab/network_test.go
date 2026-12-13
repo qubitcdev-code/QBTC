@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"math/rand/v2"
 	"net"
 	"os"
 	"os/exec"
@@ -36,22 +37,16 @@ func assetTestPorts(t *testing.T) (int, func()) {
 				l.Close()
 			}
 		}
-		base := 0
+		// Keep all ten ports below the default Linux and macOS ephemeral
+		// ranges. A peer dialing during startup can otherwise consume a
+		// released listener port before the corresponding node binds it.
+		base := 15000 + 10*rand.IntN(1000)
 		for i := range 10 {
 			l, err := net.Listen("tcp4", fmt.Sprintf("127.0.0.1:%d", base+i))
 			if err != nil {
-				if i == 0 {
-					t.Fatal(err)
-				}
 				break
 			}
 			listeners = append(listeners, l)
-			if i == 0 {
-				base = l.Addr().(*net.TCPAddr).Port
-				if base > 65526 {
-					break
-				}
-			}
 		}
 		if len(listeners) == 10 {
 			t.Cleanup(release)
@@ -61,6 +56,25 @@ func assetTestPorts(t *testing.T) (int, func()) {
 	}
 	t.Fatal("no contiguous loopback port range available")
 	return 0, nil
+}
+
+func TestAssetTestPorts(t *testing.T) {
+	base, _ := assetTestPorts(t)
+	other, _ := assetTestPorts(t)
+	for _, start := range []int{base, other} {
+		if start < 1024 || start+9 >= 32768 {
+			t.Fatalf("unexpected port range starting at %d", start)
+		}
+		for port := start; port < start+10; port++ {
+			if l, err := net.Listen("tcp4", fmt.Sprintf("127.0.0.1:%d", port)); err == nil {
+				l.Close()
+				t.Fatalf("port %d was not reserved", port)
+			}
+		}
+	}
+	if base < other+10 && other < base+10 {
+		t.Fatal("overlapping node port ranges")
+	}
 }
 
 type assetTestNode struct {
