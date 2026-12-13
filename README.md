@@ -15,7 +15,24 @@ The repository contains the devnet specification, the Go UTXO ledger, and a four
 - Stake-weighted Byzantine fault tolerant consensus, initially researched with four equal-weight local validators.
 - Versioned protocol rules and a public proposal process for future changes.
 
-These are design goals subject to specification, implementation, review, and testing. Public-network staking, issuance, allocation, and upgrade activation rules remain to be specified.
+These are design goals subject to specification, implementation, review, and testing. Public-network staking and activation rules remain open.
+
+## Planned mainnet supply
+
+[QIP 161](docs/protocol/mainnet-issuance.md) records a lifetime issuance cap of **21,000,000 QBTC** and a **100-year issuance window** starting at mainnet genesis. One QBTC equals 10^18 atoms. Genesis issuance counts against the global cap and the corresponding budgets.
+
+| Allocation | Budget (QBTC) | Share |
+| --- | ---: | ---: |
+| Community airdrop | 10,000,000 | 47.62% |
+| Proof of Stake security rewards | 6,000,000 | 28.57% |
+| Ecosystem treasury | 2,000,000 | 9.52% |
+| Core contributors | 2,000,000 | 9.52% |
+| Unissued reserve | 1,000,000 | 4.76% |
+| Total cap | 21,000,000 | 100% |
+
+The community airdrop and PoS security rewards together account for 76.19% of the cap. The community budget includes 9,500,000 QBTC for mining with eligible direct referral points and 500,000 QBTC for quizzes. Shares are rounded independently. The reserve requires a public protocol upgrade within the original cap and window.
+
+This plan does not activate mainnet issuance or change existing test networks. Reward timing, vesting and historical claim rules remain under review.
 
 ## Initial development milestone
 
