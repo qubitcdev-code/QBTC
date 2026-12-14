@@ -326,6 +326,40 @@ func (s *Store) Finalize(r *abci.RequestFinalizeBlock) (*abci.ResponseFinalizeBl
 	if r == nil || r.Height < 1 {
 		return nil, errInvalid
 	}
+	// Historical replies are read-only. Never allow a stale Finalize to
+	// pair its Commit with a different pending block.
+	if s.pending == nil && r.Height < s.durable.state.height {
+		raw, err := r.Marshal()
+		if err != nil {
+			return nil, err
+		}
+		var response abci.ResponseFinalizeBlock
+		err = s.db.View(func(tx *bolt.Tx) error {
+			b := tx.Bucket(bucket)
+			if b == nil {
+				return errStore
+			}
+			record := b.Get(heightKey(r.Height))
+			if len(record) < 4 {
+				return errStore
+			}
+			n := int(le.Uint32(record))
+			if n <= 0 || n >= len(record)-4 {
+				return errStore
+			}
+			if !bytes.Equal(raw, record[4:4+n]) {
+				return errConflict
+			}
+			if response.Unmarshal(bytes.Clone(record[4+n:])) != nil || len(response.AppHash) != 32 {
+				return errStore
+			}
+			return nil
+		})
+		if err != nil {
+			return nil, err
+		}
+		return &response, nil
+	}
 	current := s.durable
 	if s.pending != nil {
 		current = *s.pending

@@ -314,3 +314,43 @@ func TestStoreUncertainCommit(t *testing.T) {
 	must(t, s.Commit())
 	verifyState(t, s, 2)
 }
+
+func TestHistoricalResponse(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "history.db")
+	s := openTest(t, path)
+	initTest(t, s)
+	var replies [][]byte
+	for h := 1; h <= 3; h++ {
+		res, err := s.Finalize(request(t, s, h))
+		must(t, err)
+		raw, err := res.Marshal()
+		must(t, err)
+		replies = append(replies, raw)
+		if h > 1 {
+			if _, err = s.Finalize(request(t, s, h-1)); !errors.Is(err, utxo.ErrHeight) {
+				t.Fatal("stale finalize with pending block", err)
+			}
+		}
+		must(t, s.Commit())
+	}
+	must(t, s.Close())
+	s = openTest(t, path)
+	defer s.Close()
+	for _, h := range []int{2, 1, 2} {
+		r := request(t, s, h)
+		res, err := s.Finalize(r)
+		must(t, err)
+		raw, err := res.Marshal()
+		must(t, err)
+		if !bytes.Equal(raw, replies[h-1]) {
+			t.Fatal("changed response", h)
+		}
+		res.AppHash[0] ^= 1
+		must(t, s.Commit())
+		r.Hash[0] ^= 1
+		if _, err = s.Finalize(r); !errors.Is(err, errConflict) {
+			t.Fatal("historical conflict", err)
+		}
+		verifyState(t, s, 3)
+	}
+}
