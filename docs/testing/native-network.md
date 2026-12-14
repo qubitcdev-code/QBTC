@@ -34,3 +34,32 @@ root="$(mktemp -d)/network"
 
 Never publish the fixture root, wallets, signing keys or private homes.
 The Docker subnet option is reserved for an isolated internal bridge.
+
+## Docker acceptance (#181)
+
+Use a local Linux Docker host with Python 3.11+, passwordless access to
+Docker through sudo, a local filesystem for bind mounts and an unused
+private /24. Run as an unprivileged user from a clean checkout. On macOS,
+run the Docker commands inside the local Linux VM, not over a remote
+Docker context. Build for the guest architecture if cross-compiling.
+
+```sh
+rev=$(git rev-parse HEAD)
+work=$(mktemp -d)
+CGO_ENABLED=0 go build -trimpath -ldflags "-X main.revision=$rev" -o "$work/lab" ./cmd/qbtc-nativelab
+python3 -B scripts/testnet-docker/native.py --binary "$work/lab" --revision "$rev" --subnet 172.29.205.0/24 --evidence "$work/evidence"
+```
+
+The harness creates an internal bridge with no published ports. Only
+individual node homes are mounted. Wallets stay on the host. Successful
+runs write result.json after cleanup. Check its revision and digests,
+the two payment reports, consecutive outage reports, resumed vote and
+the five matching node reports. A vote at H-1 determines eligibility
+at H. During the measured outage all three online slots must earn equal
+nonnegative increments and the offline slot must earn zero.
+
+The JSON files summarize live verification. They omit private keys and
+full signed block histories, so they cannot independently replay signatures
+offline. Repeating the run creates fresh keys and a different chain.
+If cleanup is uncertain, inspect the reported resource and its ownership
+label before any manual action. Do not prune shared Docker resources.
