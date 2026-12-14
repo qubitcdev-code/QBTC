@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"cmp"
 	"crypto/sha256"
+	"io"
 	"maps"
 	"math"
 	"slices"
@@ -194,6 +195,12 @@ func (s *State) Apply(b Block) (*State, error) {
 func (s *State) AppHash() utxo.Hash {
 	h := sha256.New()
 	h.Write([]byte("QBTC/QNR1/state\x00"))
+	s.writeState(h)
+	return utxo.Hash(h.Sum(nil))
+}
+
+// writeState targets only in-memory buffers and hash writers.
+func (s *State) writeState(h io.Writer) {
 	h.Write(s.network[:])
 	h.Write(le.AppendUint64(nil, uint64(s.height)))
 	h.Write(s.block[:])
@@ -223,5 +230,4 @@ func (s *State) AppHash() utxo.Hash {
 		h.Write(le.AppendUint32(nil, p.Index))
 		h.Write(s.coins[p].encode())
 	}
-	return utxo.Hash(h.Sum(nil))
 }
