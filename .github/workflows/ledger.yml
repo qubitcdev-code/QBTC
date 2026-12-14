@@ -24,6 +24,7 @@ jobs:
       - run: go mod verify
       - run: go vet ./...
       - run: go test -race -count=1 ./...
+      - run: go test -race -tags=devnet_integration -count=1 -timeout=5m -v -run '^TestNativeLabLoopbackNetwork$' ./cmd/qbtc-nativelab
       - run: python3 scripts/check-transaction-vector.py
       - run: python3 scripts/check-genesis-vector.py
       - run: python3 -B scripts/test_local_testnet.py
