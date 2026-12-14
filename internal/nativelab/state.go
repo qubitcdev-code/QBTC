@@ -140,7 +140,7 @@ func (s *State) transfer(raw []byte, remaining *int) (utxo.Amount, error) {
 
 // Apply returns a fresh immutable snapshot or the original state on failure.
 func (s *State) Apply(b Block) (*State, error) {
-	if b.Height < 1 || b.Height != s.height+1 || b.Height == math.MaxInt64 || b.Hash == (utxo.Hash{}) || len(b.Transactions) > utxo.MaxBlockInputs {
+	if b.Height < 1 || b.Height != s.height+1 || b.Hash == (utxo.Hash{}) || len(b.Transactions) > utxo.MaxBlockInputs {
 		return s, errInvalid
 	}
 	next := *s
@@ -175,6 +175,9 @@ func (s *State) Apply(b Block) (*State, error) {
 		}
 		if gain.IsZero() {
 			continue
+		}
+		if b.Height == math.MaxInt64 {
+			return s, errInvalid
 		}
 		id := digest("reward", s.network[:], le.AppendUint64(nil, uint64(b.Height)), []byte{byte(i)})
 		c := Coin{Value: gain, Owner: s.validators[i].Owner, First: b.Height + 1}

@@ -171,18 +171,33 @@ func TestRejectManifest(t *testing.T) {
 
 func signed(t *testing.T, s *State, inputs []utxo.Outpoint, values []uint64, first byte, swap bool) []byte {
 	t.Helper()
-	pk, sk := mldsa65.NewKeyFromSeed(&[mldsa65.SeedSize]byte{first})
+	amounts := make([]utxo.Amount, len(values))
+	for i, v := range values {
+		amounts[i] = utxo.AmountFromUint64(v)
+	}
+	keys := make([]byte, len(inputs))
+	for i := range keys {
+		keys[i] = first
+	}
+	return signedAmounts(t, s, inputs, amounts, keys, swap)
+}
+
+func signedAmounts(t *testing.T, s *State, inputs []utxo.Outpoint, values []utxo.Amount, keys []byte, swap bool) []byte {
+	t.Helper()
+	pk, _ := mldsa65.NewKeyFromSeed(&[mldsa65.SeedSize]byte{keys[0]})
 	var key [mldsa65.PublicKeySize]byte
 	pk.Pack(&key)
 	tx := utxo.Transaction{Body: utxo.Body{NetworkID: s.network, Inputs: inputs}}
 	for _, v := range values {
-		tx.Outputs = append(tx.Outputs, utxo.Output{ConditionType: 1, Amount: utxo.AmountFromUint64(v), OwnerID: utxo.OwnerID(key)})
+		tx.Outputs = append(tx.Outputs, utxo.Output{ConditionType: 1, Amount: v, OwnerID: utxo.OwnerID(key)})
 	}
 	body, err := utxo.EncodeBody(tx.Body)
 	if err != nil {
 		t.Fatal(err)
 	}
 	for i, p := range inputs {
+		pk, sk := mldsa65.NewKeyFromSeed(&[mldsa65.SeedSize]byte{keys[i]})
+		pk.Pack(&key)
 		index := i
 		if swap {
 			index = 1 - i
@@ -206,6 +221,8 @@ func TestInputPositionsAndSameBlock(t *testing.T) {
 	a := utxo.Outpoint{TxID: digest("grant", s.network[:], le.AppendUint32(nil, 0))}
 	locked := utxo.Outpoint{TxID: digest("grant", s.network[:], le.AppendUint32(nil, 1))}
 	b := block(t, v, s, 1)
+	b.Transactions = [][]byte{signed(t, s, []utxo.Outpoint{a}, []uint64{1}, 2, false)}
+	reject(t, s, b, utxo.ErrAuthorization)
 	for _, values := range [][]uint64{{0}, {100}, {101}} {
 		b.Transactions = [][]byte{signed(t, s, []utxo.Outpoint{a}, values, 1, false)}
 		reject(t, s, b, utxo.ErrAmount)
@@ -260,6 +277,17 @@ func TestWideGrantAndLifetimeLimit(t *testing.T) {
 	want, _ := limit.Sub(utxo.AmountFromUint64(1))
 	if next.Totals().Burned != want || next.Totals().Issued[issuance.Mining] != limit {
 		t.Fatal("wide fee mismatch")
+	}
+	wide := signedAmounts(t, s, []utxo.Outpoint{p}, []utxo.Amount{want}, []byte{1}, false)
+	b.Transactions = [][]byte{wide}
+	tmp, err := s.Apply(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := utxo.Outpoint{TxID: digest("tx", wide[:len(wide)-mldsa65.PublicKeySize-mldsa65.SignatureSize])}
+	b.Transactions = append(b.Transactions, signed(t, tmp, []utxo.Outpoint{out}, []uint64{1}, 1, false))
+	if end, err := s.Apply(b); err != nil || end.Totals().Burned != want {
+		t.Fatal("wide spend", err)
 	}
 	excess, _ := limit.Add(utxo.AmountFromUint64(1))
 	copy(raw[headerSize+1:], amountBytes(excess))
@@ -387,5 +415,55 @@ func TestWeightedPayoutOwnership(t *testing.T) {
 		if paid.Totals().Rewards[i] != utxo.AmountFromUint64(want) {
 			t.Fatal("incorrect reward counter", i)
 		}
+	}
+}
+
+func TestConsecutiveRewardDeltas(t *testing.T) {
+	v, s := fixture(t)
+	for h := 1; h <= 3; h++ {
+		b := block(t, v, s, h)
+		b.Transactions = nil
+		if h == 3 {
+			b.Time = s.at.Add(time.Second)
+		}
+		next, err := s.Apply(b)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if h > 1 {
+			point := utxo.Outpoint{TxID: digest("reward", s.network[:], le.AppendUint64(nil, uint64(h)), []byte{0})}
+			coin, ok := next.Lookup(point)
+			gain, err := next.Totals().Rewards[0].Sub(s.Totals().Rewards[0])
+			if err != nil || !ok || gain.IsZero() || coin.Value != gain {
+				t.Fatal("incorrect reward increment", h, err)
+			}
+		}
+		s = next
+	}
+}
+
+func TestJointSpend(t *testing.T) {
+	v, s := fixture(t)
+	for h := 1; h <= 3; h++ {
+		b := block(t, v, s, h)
+		b.Transactions = nil
+		next, err := s.Apply(b)
+		if err != nil {
+			t.Fatal(err)
+		}
+		s = next
+	}
+	b := block(t, v, s, 3)
+	b.Height, b.Hash, b.Time = 4, utxo.Hash{4}, s.at.Add(time.Second)
+	points := make([]utxo.Outpoint, 2)
+	for i := range points {
+		points[i].TxID = digest("grant", s.network[:], le.AppendUint32(nil, uint32(i)))
+	}
+	values := []utxo.Amount{utxo.AmountFromUint64(99)}
+	b.Transactions = [][]byte{signedAmounts(t, s, points, values, []byte{1, 1}, false)}
+	reject(t, s, b, utxo.ErrAuthorization)
+	b.Transactions = [][]byte{signedAmounts(t, s, points, values, []byte{1, 2}, false)}
+	if _, err := s.Apply(b); err != nil {
+		t.Fatal(err)
 	}
 }
