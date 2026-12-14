@@ -63,3 +63,18 @@ This test constructs votes locally with public test seeds. It uses in-memory
 engine databases, a temporary application database, no network listeners
 and no autonomous consensus rounds. It does not establish network liveness,
 independent participation, engine crash recovery or Docker acceptance.
+
+## Signed engine recovery
+
+Run `go test -race -count=1 -v -run '^TestNativeEngineRecovery$' ./internal/nativelab`.
+Each case uses fresh temporary databases. At height 2 (reward creation)
+and height 3 (reward spending), the parent kills a child after FinalizeBlock,
+after application Commit, or just before the engine state batch is written.
+The parent checks the signed block and interrupted request, then runs the
+CometBFT handshake. Only the first cut should re-execute the application.
+The other cuts require a matching saved response. The test checks the
+recovered commitments and advances through height 4 to verify rewards and fees.
+
+The saved-response preflight is a test assertion. This harness exercises
+the block executor locally and does not establish live validator or observer
+recovery. No production crash controls are introduced.
