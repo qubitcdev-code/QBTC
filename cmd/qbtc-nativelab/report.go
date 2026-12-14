@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/netip"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -35,8 +36,17 @@ func reportCommand(ctx context.Context, command string, args []string, out io.Wr
 	opt := flags.Bool("experimental", false, "enable disposable QNR1 network")
 	path := flags.String("genesis", "", "trusted QNR1 engine genesis")
 	var network labNetwork
-	network.register(flags)
-	endpoint := flags.String("rpc", "", "local HTTP RPC endpoint")
+	var endpoint, archive string
+	var at *int64
+	if command != "verify" {
+		network.register(flags)
+		flags.StringVar(&endpoint, "rpc", "", "local HTTP RPC endpoint")
+	} else {
+		at = flags.Int64("at", 0, "report an earlier execution height after checking the entire archive")
+	}
+	if command != "spend" {
+		flags.StringVar(&archive, "archive", "", "signed history output for report or required input for verify")
+	}
 	height := flags.Int64("height", 0, "execution height with a signed successor")
 	var wallet, recipient string
 	if command == "spend" {
@@ -47,11 +57,10 @@ func reportCommand(ctx context.Context, command string, args []string, out io.Wr
 		return err
 	}
 	if !*opt || flags.NArg() != 0 || *path == "" || *height <= 0 {
-		return errors.New("report requires --experimental --genesis PATH --rpc URL --height H")
+		return errors.New("requires --experimental --genesis PATH --height H")
 	}
-	client, err := network.localRPC(*endpoint)
-	if err != nil {
-		return err
+	if command == "verify" && archive == "" {
+		return errors.New("verify requires --archive")
 	}
 	raw, err := os.ReadFile(*path)
 	if err != nil {
@@ -61,7 +70,36 @@ func reportCommand(ctx context.Context, command string, args []string, out io.Wr
 	if err != nil {
 		return err
 	}
-	report, err := nativelab.Replay(ctx, client, m, *height)
+	if command == "verify" {
+		f, err := os.Open(archive)
+		if err != nil {
+			return err
+		}
+		defer f.Close()
+		target := *height
+		flags.Visit(func(flag *flag.Flag) {
+			if flag.Name == "at" {
+				target = *at
+			}
+		})
+		report, err := nativelab.OfflineAt(ctx, f, m, *height, target)
+		if err != nil {
+			return err
+		}
+		return json.NewEncoder(out).Encode(report)
+	}
+	client, err := network.localRPC(endpoint)
+	if err != nil {
+		return err
+	}
+	var report *nativelab.Report
+	if archive != "" {
+		report, err = publishArchive(archive, func(w io.Writer) (*nativelab.Report, error) {
+			return nativelab.Export(ctx, client, m, *height, w)
+		})
+	} else {
+		report, err = nativelab.Replay(ctx, client, m, *height)
+	}
 	if err != nil {
 		return err
 	}
@@ -69,4 +107,27 @@ func reportCommand(ctx context.Context, command string, args []string, out io.Wr
 		return spend(ctx, client, m, report, wallet, recipient, out)
 	}
 	return json.NewEncoder(out).Encode(report)
+}
+
+// Link the completed file into place without replacing an existing archive.
+func publishArchive(path string, write func(io.Writer) (*nativelab.Report, error)) (*nativelab.Report, error) {
+	f, err := os.CreateTemp(filepath.Dir(path), ".qnr1-history-*")
+	if err != nil {
+		return nil, err
+	}
+	defer os.Remove(f.Name())
+	report, err := write(f)
+	if err == nil {
+		err = f.Sync()
+	}
+	if closeErr := f.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		return nil, err
+	}
+	if err = os.Link(f.Name(), path); err != nil {
+		return nil, err
+	}
+	return report, nil
 }

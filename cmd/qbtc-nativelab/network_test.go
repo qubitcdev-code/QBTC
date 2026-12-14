@@ -341,7 +341,8 @@ func TestNativeLabLoopbackNetwork(t *testing.T) {
 		t.Fatal(err)
 	}
 	for i := range nodes {
-		out := run("report", "--experimental", "--genesis", genesis, "--rpc", nodes[i].endpoint, "--height", strconv.FormatInt(h, 10))
+		path := filepath.Join(dir, fmt.Sprintf("node%d.qnr1", i))
+		out := run("report", "--experimental", "--genesis", genesis, "--rpc", nodes[i].endpoint, "--height", strconv.FormatInt(h, 10), "--archive", path)
 		var report nativelab.Report
 		if err := json.Unmarshal(out, &report); err != nil {
 			t.Fatalf("node%d report: %v", i, err)
@@ -352,5 +353,15 @@ func TestNativeLabLoopbackNetwork(t *testing.T) {
 		}
 	}
 	noSigner()
+	for i := range nodes {
+		nodes[i].stop(t)
+	}
+	for i := range nodes {
+		path := filepath.Join(dir, fmt.Sprintf("node%d.qnr1", i))
+		out := run("verify", "--experimental", "--genesis", genesis, "--height", strconv.FormatInt(h, 10), "--archive", path)
+		if !bytes.Equal(bytes.TrimSpace(out), want) {
+			t.Fatalf("node%d offline report mismatch", i)
+		}
+	}
 	t.Logf("five authenticated reports agree after node3 resumed voting: %s", want)
 }
