@@ -189,6 +189,17 @@ func TestNativeABCIHistory(t *testing.T) {
 		_, err = a.Commit(ctx, nil)
 		must(t, err)
 		verifyState(t, a.store, h)
+		if h > 1 {
+			reply, err := a.FinalizeBlock(ctx, request(t, a.store, h-1))
+			must(t, err)
+			old := expected.States[h-1]
+			if !bytes.Equal(reply.AppHash, decode(t, old.App)) || !bytes.Equal(engine.TxResultsHash(reply.TxResults), decode(t, old.Results)) {
+				t.Fatal("wrong historical response")
+			}
+			_, err = a.Commit(ctx, nil)
+			must(t, err)
+			verifyState(t, a.store, h)
+		}
 	}
 	must(t, a.Close())
 }
