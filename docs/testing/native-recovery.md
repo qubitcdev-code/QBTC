@@ -36,3 +36,30 @@ These tests assume authenticated inputs. Local checksums cannot detect the
 replacement of a whole history by another internally consistent history.
 Compare to signed blocks before trusting recovered state. This exercise
 does not test CometBFT state writes, storage hardware failure or a live network.
+
+## ABCI and signed execution
+
+Run the native application and engine checks with the race detector.
+
+```sh
+go test -race -count=1 -v -run '^(TestEngineBinding|TestNativeABCIHistory|TestConflictingDecisionHalts|TestSignedExecutor)$' ./internal/nativelab
+```
+
+The first three tests cover genesis validation, version negotiation, admission,
+proposal selection, conflicting decisions, request fingerprints and durable
+replay of the published synthetic vectors. The adapter accepts only the
+derived engine profile. Operators must separately agree on a trusted manifest.
+
+TestSignedExecutor builds four blocks using the pinned CometBFT block executor
+and the public example keys. Three validators sign the first block. Their
+votes appear in the second block and create three rewards. The third block
+spends one reward. The fourth authenticates the third block's application
+hash and ordered results. The application is closed and reopened between
+blocks. Each signed block has a real header hash in place of the synthetic
+fixture hash, so compare effects and successor commitments, not the two
+sets of AppHash strings.
+
+This test constructs votes locally with public test seeds. It uses in-memory
+engine databases, a temporary application database, no network listeners
+and no autonomous consensus rounds. It does not establish network liveness,
+independent participation, engine crash recovery or Docker acceptance.
