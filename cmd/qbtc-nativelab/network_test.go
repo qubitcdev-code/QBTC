@@ -64,12 +64,16 @@ type nativeTestNode struct {
 
 func (n *nativeTestNode) start(t *testing.T, binary string) {
 	t.Helper()
+	n.launch(t, exec.Command(binary, "start", "--experimental", "--home", n.home))
+}
+
+func (n *nativeTestNode) launch(t *testing.T, cmd *exec.Cmd) {
+	t.Helper()
 	log, err := os.OpenFile(filepath.Join(n.home, "process.log"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer log.Close()
-	cmd := exec.Command(binary, "start", "--experimental", "--home", n.home)
 	cmd.Stdout, cmd.Stderr = log, log
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
@@ -101,6 +105,10 @@ func (n *nativeTestNode) stop(t *testing.T) {
 }
 
 func TestNativeLabLoopbackNetwork(t *testing.T) {
+	runNativeNetwork(t, nativeCut{})
+}
+
+func runNativeNetwork(t *testing.T, cut nativeCut) {
 	if testing.Short() {
 		t.Skip("starts four validators and an observer")
 	}
@@ -164,7 +172,11 @@ func TestNativeLabLoopbackNetwork(t *testing.T) {
 	})
 	release()
 	for i := range nodes {
-		nodes[i].start(t, binary)
+		if i == 3 && cut.point != "" {
+			cut.start(t, &nodes[i])
+		} else {
+			nodes[i].start(t, binary)
+		}
 	}
 
 	slots := make(map[string]int)
@@ -245,6 +257,8 @@ func TestNativeLabLoopbackNetwork(t *testing.T) {
 
 	// Verify each receipt against the observer's authenticated block, signed
 	// successor and recipient balance. Use separate fresh destinations.
+	var interrupted *nativelab.Report
+	destinations := map[string]utxo.Amount{}
 	spend := func(wallet string, anchor int64, from utxo.Hash, fees uint64) *nativelab.Report {
 		t.Helper()
 		to, err := createWallet(filepath.Join(dir, wallet+".recipient"))
@@ -262,6 +276,10 @@ func TestNativeLabLoopbackNetwork(t *testing.T) {
 		if err := json.Unmarshal(out, &receipt); err != nil || receipt.Height <= anchor || receipt.Amount.IsZero() {
 			t.Fatalf("invalid %s receipt %s: %v", wallet, out, err)
 		}
+		var event crashEvent
+		if cut.wallet == wallet {
+			event = cut.kill(t, &nodes[3], receipt.Height, receipt.Hash)
+		}
 		r := audit(receipt.Height)
 		b := block(receipt.Height)
 		hash, err := hex.DecodeString(receipt.Hash)
@@ -275,6 +293,11 @@ func TestNativeLabLoopbackNetwork(t *testing.T) {
 			r.Balances[recipient] != receipt.Amount || r.Burned != utxo.AmountFromUint64(fees) {
 			t.Fatalf("unexpected %s transfer or fee: %s, %v", wallet, out, err)
 		}
+		destinations[recipient] = receipt.Amount
+		if cut.wallet == wallet {
+			checkNativeCheckpoint(t, nodes[3].home, raw, event, audit(receipt.Height-1), r)
+			interrupted = r
+		}
 		t.Logf("%s spend: %s", wallet, out)
 		return r
 	}
@@ -284,18 +307,26 @@ func TestNativeLabLoopbackNetwork(t *testing.T) {
 	firstOwner := utxo.Hash(manifest[payoutOffset : payoutOffset+32])
 	grantOwner := utxo.Hash(manifest[len(manifest)-40 : len(manifest)-8])
 	wait(3)
-	grant := spend("grant", 2, grantOwner, 1)
+	slot := slots[string(nodes[3].address)]
+	// A grant interruption can take the owner of reward0 offline. Confirm
+	// spendable rewards and the target validator's vote before any payment.
+	anchor := audit(2)
+	for anchor.Rewards[0].Cmp(utxo.AmountFromUint64(1)) <= 0 || anchor.Participation[slot] != "commit" {
+		anchor = audit(anchor.Height + 1)
+	}
+	grant := spend("grant", anchor.Height, grantOwner, 1)
 	initial, err := utxo.ParseQBTC("100")
 	if err != nil || grant.Issued["mining"] != initial || !grant.Balances[hex.EncodeToString(grantOwner[:])].IsZero() {
 		t.Fatal("expected a fully spent 100 QBTC grant")
 	}
-	for grant.Rewards[0].IsZero() {
-		grant = audit(grant.Height + 1)
-	}
+
 	paid := spend("reward0", grant.Height, firstOwner, 2)
 
-	nodes[3].stop(t)
-	slot := slots[string(nodes[3].address)]
+	if cut.point == "" {
+		nodes[3].stop(t)
+	} else if nodes[3].cmd != nil || interrupted == nil {
+		t.Fatal("missed interruption")
+	}
 	// The block after shutdown may still reward the last pre-shutdown vote.
 	start := wait(paid.Height+1) + 2
 	before := audit(start)
@@ -319,6 +350,17 @@ func TestNativeLabLoopbackNetwork(t *testing.T) {
 
 	nodes[3].start(t, binary)
 	h := wait(end + 1)
+	if interrupted != nil {
+		recovered, err := nativelab.Replay(ctx, nodes[3].client, manifest, interrupted.Height)
+		requireOK(t, err)
+		expected, err := json.Marshal(interrupted)
+		requireOK(t, err)
+		actual, err := json.Marshal(recovered)
+		requireOK(t, err)
+		if !bytes.Equal(expected, actual) {
+			t.Fatal("interrupted execution differs on restarted validator")
+		}
+	}
 	var final *nativelab.Report
 	for {
 		h++
@@ -333,6 +375,14 @@ func TestNativeLabLoopbackNetwork(t *testing.T) {
 	total, err := final.Outstanding.Add(final.Burned)
 	if err != nil || total != final.Gross || final.Burned != utxo.AmountFromUint64(2) {
 		t.Fatal("supply or fees changed unexpectedly across restart")
+	}
+	for address, amount := range destinations {
+		if final.Balances[address] != amount {
+			t.Fatalf("recipient %s balance changed after restart", address)
+		}
+	}
+	if final.Issued["mining"] != initial || !final.Issued["reserve"].IsZero() {
+		t.Fatal("genesis charge changed or reserve issued")
 	}
 	// Every CLI invocation authenticates its own replica from genesis to H+1.
 	// Compare the full public report, excluding private replay bookkeeping.
@@ -355,6 +405,9 @@ func TestNativeLabLoopbackNetwork(t *testing.T) {
 	noSigner()
 	for i := range nodes {
 		nodes[i].stop(t)
+	}
+	if interrupted != nil {
+		checkRecoveredHome(t, nodes[3].home, raw, interrupted, final)
 	}
 	for i := range nodes {
 		path := filepath.Join(dir, fmt.Sprintf("node%d.qnr1", i))
