@@ -296,3 +296,96 @@ func TestBlockInputLimit(t *testing.T) {
 	b.Transactions = append(b.Transactions, signed(t, s, []utxo.Outpoint{last}, []uint64{99}, 1, false))
 	reject(t, s, b, utxo.ErrBlockLimit)
 }
+
+// The second grant and the first payment belong to the same owner. Combining
+// them makes the one-atom lock spendable while still paying a positive fee.
+func TestGrantUnlockAtIssuanceCutoff(t *testing.T) {
+	v, s := fixture(t)
+	for h := 1; h <= 2; h++ {
+		next, err := s.Apply(block(t, v, s, h))
+		if err != nil {
+			t.Fatal(err)
+		}
+		s = next
+	}
+	locked := utxo.Outpoint{TxID: digest("grant", s.network[:], le.AppendUint32(nil, 1))}
+	payment := utxo.Outpoint{TxID: utxo.Hash(decode(t, v.Transfer.ID))}
+	raw := signed(t, s, []utxo.Outpoint{payment, locked}, []uint64{98}, 2, false)
+	b := block(t, v, s, 3)
+	b.Transactions = [][]byte{raw}
+	reject(t, s, b, utxo.ErrInput)
+	b.Time = time.Date(2100, 2, 28, 0, 0, 0, 0, time.UTC).Add(-time.Nanosecond)
+	b.Transactions = nil
+	prior, err := s.Apply(b)
+	if err != nil || prior.Totals().Gross.Cmp(s.Totals().Gross) <= 0 {
+		t.Fatal("missing pre-cutoff issuance", err)
+	}
+	b.Height = 4
+	b.Hash = utxo.Hash{4}
+	b.Time = b.Time.Add(time.Nanosecond)
+	b.Transactions = [][]byte{raw}
+	wrong := b
+	wrong.Transactions = [][]byte{signed(t, prior, []utxo.Outpoint{payment, locked}, []uint64{98}, 3, false)}
+	reject(t, prior, wrong, utxo.ErrAuthorization)
+	invalid := b
+	invalid.Votes = invalid.Votes[:3]
+	reject(t, prior, invalid, nil)
+	after, err := prior.Apply(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := prior.Totals()
+	want.Burned = utxo.AmountFromUint64(3)
+	if after.Totals() != want {
+		t.Fatal("unlock changed issuance or miscounted fees")
+	}
+	if _, ok := after.Lookup(locked); ok {
+		t.Fatal("grant still live")
+	}
+	b.Height++
+	b.Time = b.Time.Add(time.Second)
+	b.Hash = utxo.Hash{5}
+	reject(t, after, b, utxo.ErrOutpoint)
+	b.Transactions = nil
+	later, err := after.Apply(b)
+	if err != nil || later.Totals() != want {
+		t.Fatal("post-cutoff issuance", err)
+	}
+}
+
+func TestWeightedPayoutOwnership(t *testing.T) {
+	v, _ := fixture(t)
+	raw := decode(t, v.Manifest)
+	for i, power := range []uint64{4, 3, 2, 1} {
+		le.PutUint64(raw[44+i*validatorSize+validatorSize-40:], power)
+	}
+	s, err := New(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := block(t, v, s, 1)
+	b.Transactions = nil
+	s, err = s.Apply(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b = block(t, v, s, 2)
+	b.Votes[2].Flag = types.BlockIDFlagNil
+	b.Votes[1].Flag = types.BlockIDFlagAbsent
+	reject(t, s, b, nil)
+	b.Votes[1].Flag = types.BlockIDFlagCommit
+	paid, err := s.Apply(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, want := range []uint64{760534929848258, 570401197386193, 0, 0} {
+		point := utxo.Outpoint{TxID: digest("reward", s.network[:], le.AppendUint64(nil, 2), []byte{byte(i)})}
+		c, ok := paid.Lookup(point)
+		if ok != (want > 0) || (ok && (c.Value != utxo.AmountFromUint64(want) || c.First != 3 || c.Owner != s.validators[i].Owner)) {
+			t.Fatalf("incorrect reward for slot %d", i)
+		}
+		if paid.Totals().Rewards[i] != utxo.AmountFromUint64(want) {
+			t.Fatal("incorrect reward counter", i)
+		}
+	}
+}
