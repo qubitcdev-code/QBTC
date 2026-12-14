@@ -4,7 +4,7 @@ Run from the repository root with the Go version in go.mod.
 
 ```sh
 go run ./docs/protocol/native-v1 | cmp docs/protocol/testdata/native-v1/vectors.json -
-go test -race -count=1 -v -run '^TestStore' ./internal/nativelab
+go test -race -count=1 -v -run '^(TestStore|TestHistoricalResponse$)' ./internal/nativelab
 ```
 
 Each process-death case creates an isolated temporary database, initializes the
@@ -68,13 +68,30 @@ independent participation, engine crash recovery or Docker acceptance.
 
 Run `go test -race -count=1 -v -run '^TestNativeEngineRecovery$' ./internal/nativelab`.
 Each case uses fresh temporary databases. At height 2 (reward creation)
-and height 3 (reward spending), the parent kills a child after FinalizeBlock,
+and height 3 (reward spending), the child sends itself SIGKILL after FinalizeBlock,
 after application Commit, or just before the engine state batch is written.
 The parent checks the signed block and interrupted request, then runs the
 CometBFT handshake. Only the first cut should re-execute the application.
 The other cuts require a matching saved response. The test checks the
 recovered commitments and advances through height 4 to verify rewards and fees.
 
-The saved-response preflight is a test assertion. This harness exercises
-the block executor locally and does not establish live validator or observer
-recovery. No production crash controls are introduced.
+Before handshake, Application.CheckInterruptedBlock verifies the single
+outstanding decision against the fixed validator set. It checks the initial
+height, full consensus parameters, historical validator index and the block
+ID in the metadata that handshake will use. Each cut exercises a changed
+initial height, changed vote extension settings, altered part set hash and
+missing validator index. For a durable application
+commit it reconstructs the request and checks both saved engine responses
+against the reopened journal. The test deletes and changes each response in
+the temporary engine database and requires rejection before handshake.
+It restores the original bytes before allowing recovery.
+
+A separate uninterrupted run supplies the expected request, response,
+consensus state, complete checkpoint, outstanding outputs, created IDs and
+accounting totals. The test uses deterministic signatures and compares the
+same signed history through height 4. The ledger CI race suite runs this test.
+
+The offline check assumes an initialized application, one outstanding block,
+retained responses and exclusive access. Live startup integration and Docker
+validator and observer recovery remain separate checks. No production crash
+controls are introduced.

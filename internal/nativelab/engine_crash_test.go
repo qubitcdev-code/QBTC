@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -120,6 +121,8 @@ func (b *cutBatch) WriteSync() error {
 }
 
 type rig struct {
+	stateDB db.DB
+	blockDB db.DB
 	app     *Application
 	hook    *cutApp
 	history sm.Store
@@ -142,7 +145,7 @@ func openRig(t *testing.T, home string, event interruption) *rig {
 	must(t, conns.Start())
 	t.Cleanup(func() { must(t, conns.Stop()); must(t, history.Close()); must(t, blocks.Close()); must(t, a.Close()) })
 	executor := sm.NewBlockExecutor(history, log.NewNopLogger(), conns.Consensus(), &mempool.NopMempool{}, sm.EmptyEvidencePool{}, blocks)
-	return &rig{a, hook, history, blocks, conns, executor}
+	return &rig{stateDB, blockDB, a, hook, history, blocks, conns, executor}
 }
 
 func (r *rig) advance(t *testing.T, chain sm.State, prev *types.Commit) (sm.State, *types.Commit) {
@@ -177,6 +180,16 @@ func TestNativeEngineCrashChild(t *testing.T) {
 		t.Fatal("invalid target")
 	}
 	r := openRig(t, home, target)
+	chain := r.initialize(t)
+	prev := &types.Commit{}
+	for chain.LastBlockHeight < target.Height {
+		chain, prev = r.advance(t, chain, prev)
+	}
+	t.Fatal("missed interruption")
+}
+
+func (r *rig) initialize(t *testing.T) sm.State {
+	t.Helper()
 	chain, err := sm.MakeGenesisState(r.app.doc)
 	must(t, err)
 	_, init := profile(t)
@@ -186,11 +199,7 @@ func TestNativeEngineCrashChild(t *testing.T) {
 	chain.AppHash = first.AppHash
 	chain.LastResultsHash = sm.TxResultsHash(nil)
 	must(t, r.history.Save(chain))
-	prev := &types.Commit{}
-	for chain.LastBlockHeight < target.Height {
-		chain, prev = r.advance(t, chain, prev)
-	}
-	t.Fatal("missed interruption")
+	return chain
 }
 
 func interrupt(t *testing.T, home string, height int64, point string) interruption {
@@ -230,12 +239,117 @@ func checkSaved(c checkpoint, saved *abci.ResponseFinalizeBlock, event interrupt
 	return nil
 }
 
+func (r *rig) recoverDecision(ctx context.Context, chain sm.State) (int, error) {
+	if err := r.app.CheckInterruptedBlock(chain, r.history, r.blocks, r.exec); err != nil {
+		return 0, err
+	}
+	hand := consensus.NewHandshaker(r.history, chain, r.blocks, r.app.doc)
+	err := hand.HandshakeWithContext(ctx, r.proxy)
+	return hand.NBlocks(), err
+}
+
+func (r *rig) checkReplayInputs(t *testing.T, chain sm.State, h int64) {
+	t.Helper()
+	reject := func(candidate sm.State) {
+		t.Helper()
+		n, err := r.recoverDecision(t.Context(), candidate)
+		if !errors.Is(err, errStore) || n != 0 || r.hook.applied != 0 {
+			t.Fatal("accepted inconsistent replay input", err)
+		}
+		after, err := r.history.Load()
+		must(t, err)
+		if !after.Equals(chain) {
+			t.Fatal("engine changed before recovery")
+		}
+	}
+	wrong := chain
+	wrong.InitialHeight++
+	reject(wrong)
+	wrong = chain
+	wrong.ConsensusParams.ABCI.VoteExtensionsEnableHeight = h + 1
+	reject(wrong)
+	key := []byte(fmt.Sprintf("H:%d", h))
+	original, err := r.blockDB.Get(key)
+	must(t, err)
+	meta := r.blocks.LoadBlockMeta(h)
+	meta.BlockID.PartSetHeader.Hash[0] ^= 1
+	damaged, err := meta.ToProto().Marshal()
+	must(t, err)
+	must(t, r.blockDB.SetSync(key, damaged))
+	reject(chain)
+	must(t, r.blockDB.SetSync(key, original))
+	key = []byte(fmt.Sprintf("validatorsKey:%d", h-1))
+	original, err = r.stateDB.Get(key)
+	must(t, err)
+	if len(original) == 0 {
+		t.Fatal("missing validator index")
+	}
+	must(t, r.stateDB.DeleteSync(key))
+	reject(chain)
+	must(t, r.stateDB.SetSync(key, original))
+}
+
+func (r *rig) checkDamage(t *testing.T, chain sm.State, h int64) {
+	t.Helper()
+	for _, k := range []string{"lastABCIResponseKey", fmt.Sprintf("abciResponsesKey:%d", h)} {
+		key := []byte(k)
+		original, err := r.stateDB.Get(key)
+		must(t, err)
+		if len(original) == 0 {
+			t.Fatal("missing original", k)
+		}
+		damaged := bytes.Clone(original)
+		var saved pb.ABCIResponsesInfo
+		var indexed abci.ResponseFinalizeBlock
+		if k == "lastABCIResponseKey" {
+			must(t, saved.Unmarshal(original))
+			saved.ResponseFinalizeBlock.AppHash[0] ^= 1
+			damaged, err = saved.Marshal()
+		} else {
+			must(t, indexed.Unmarshal(original))
+			indexed.Events = []abci.Event{{Type: "unexpected"}}
+			damaged, err = indexed.Marshal()
+		}
+		must(t, err)
+		for _, value := range [][]byte{nil, damaged} {
+			if value == nil {
+				must(t, r.stateDB.DeleteSync(key))
+			} else {
+				must(t, r.stateDB.SetSync(key, value))
+			}
+			n, err := r.recoverDecision(t.Context(), chain)
+			if !errors.Is(err, errStore) || n != 0 || r.hook.applied != 0 {
+				t.Fatal("accepted invalid persisted evidence", k, err)
+			}
+			after, err := r.history.Load()
+			must(t, err)
+			if !after.Equals(chain) {
+				t.Fatal("consensus advanced despite invalid evidence")
+			}
+		}
+		must(t, r.stateDB.SetSync(key, original))
+	}
+}
+
 func TestNativeEngineRecovery(t *testing.T) {
+	baseline := openRig(t, t.TempDir(), interruption{})
+	uninterrupted := baseline.initialize(t)
+	prev := &types.Commit{}
+	var checkpoints [5]checkpoint
+	for i := 1; i <= 4; i++ {
+		uninterrupted, prev = baseline.advance(t, uninterrupted, prev)
+		checkpoints[i] = baseline.app.store.durable
+	}
+
 	for _, height := range []int64{2, 3} {
 		for _, point := range []string{"finalize", "commit", "engine"} {
 			t.Run(fmt.Sprintf("h%d/%s", height, point), func(t *testing.T) {
 				home := t.TempDir()
 				event := interrupt(t, home, height, point)
+				wantCut := checkpoints[height]
+				if !bytes.Equal(wantCut.request, event.Request) || !bytes.Equal(wantCut.response, event.Response) {
+					t.Fatal("interruption differs from uninterrupted history")
+				}
 				r := openRig(t, home, interruption{})
 				chain, err := r.history.Load()
 				must(t, err)
@@ -266,22 +380,20 @@ func TestNativeEngineRecovery(t *testing.T) {
 				if !bytes.Equal(encoded, event.Request) {
 					t.Fatal("wrong interrupted request")
 				}
+				r.checkReplayInputs(t, chain, height)
 				if real == 0 {
 					saved, err := r.history.LoadLastFinalizeBlockResponse(height)
 					must(t, err)
 					must(t, checkSaved(r.app.store.durable, saved, event))
-					saved.AppHash[0] ^= 1
-					if checkSaved(r.app.store.durable, saved, event) == nil || checkSaved(r.app.store.durable, nil, event) == nil {
-						t.Fatal("accepted inconsistent saved response")
-					}
+					r.checkDamage(t, chain, height)
 				} else {
 					if _, err := r.history.LoadLastFinalizeBlockResponse(height); err == nil {
 						t.Fatal("premature engine response")
 					}
 				}
-				hand := consensus.NewHandshaker(r.history, chain, r.blocks, r.app.doc)
-				must(t, hand.HandshakeWithContext(t.Context(), r.proxy))
-				if hand.NBlocks() != 1 || r.hook.applied != real {
+				count, err := r.recoverDecision(t.Context(), chain)
+				must(t, err)
+				if count != 1 || r.hook.applied != real {
 					t.Fatal("unexpected real application replay count", r.hook.applied)
 				}
 				chain, err = r.history.Load()
@@ -297,6 +409,10 @@ func TestNativeEngineRecovery(t *testing.T) {
 				}
 				final, err := r.app.store.Snapshot()
 				must(t, err)
+				ref := checkpoints[4]
+				if !uninterrupted.Equals(chain) || !bytes.Equal(ref.snapshot(), r.app.store.durable.snapshot()) || !maps.Equal(ref.state.coins, final.coins) || !maps.Equal(ref.state.created, final.created) || ref.state.Totals() != final.Totals() {
+					t.Fatal("recovered ledger differs from uninterrupted history")
+				}
 				hash := final.AppHash()
 				if !bytes.Equal(hash[:], chain.AppHash) || final.Totals().Burned.String() != "3" || final.Height() != 4 {
 					t.Fatal("wrong final ledger")
