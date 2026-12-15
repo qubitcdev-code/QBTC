@@ -1,0 +1,234 @@
+package main
+
+import (
+	"bufio"
+	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+
+	abci "github.com/cometbft/cometbft/abci/types"
+	cmtjson "github.com/cometbft/cometbft/libs/json"
+	sm "github.com/cometbft/cometbft/state"
+	"github.com/cometbft/cometbft/types"
+	utxo "github.com/qubitcdev-code/QBTC"
+	"github.com/qubitcdev-code/QBTC/internal/qledger"
+)
+
+type decision struct {
+	Block  *types.Block
+	Commit *types.Commit
+}
+
+type replay struct {
+	doc               *types.GenesisDoc
+	db                *qledger.Store
+	prev              *types.Block
+	results           []byte
+	transfers, claims int
+}
+
+var mismatch = errors.New("QNR2 decision mismatch")
+
+func (r *replay) check(d decision) (qledger.Block, error) {
+	s, root := r.db.Tip()
+	if d.Block == nil || d.Block.Height != s.Height()+1 || !bytes.Equal(d.Block.AppHash, root[:]) || !bytes.Equal(d.Block.LastResultsHash, r.results) {
+		return qledger.Block{}, fmt.Errorf("%w at height %d: application or result commitment", mismatch, s.Height()+1)
+	}
+	return qledger.VerifyBlock(r.doc, r.prev, d.Block, d.Commit)
+}
+
+func (r *replay) apply(b qledger.Block, d decision) error {
+	if _, err := r.db.Apply(b); err != nil {
+		return err
+	}
+	results := make([]*abci.ExecTxResult, len(b.Transactions))
+	for i, raw := range b.Transactions {
+		results[i] = &abci.ExecTxResult{}
+		if bytes.HasPrefix(raw, []byte("QRC2")) {
+			r.claims++
+		} else {
+			r.transfers++
+		}
+	}
+	r.results = sm.TxResultsHash(results)
+	r.prev = d.Block
+	return nil
+}
+
+func (r *replay) report(successor []byte) ([]byte, error) {
+	if err := r.db.Audit(); err != nil {
+		return nil, err
+	}
+	balances, err := r.db.Balances()
+	if err != nil {
+		return nil, err
+	}
+	s, root := r.db.Tip()
+	t, c := s.Totals(), s.Counters()
+	left, err := c.Outstanding(t)
+	if err != nil {
+		return nil, err
+	}
+	var slots [4]utxo.Amount
+	for i, v := range s.Validators() {
+		slots[i] = balances[v.Owner]
+		delete(balances, v.Owner)
+	}
+	if len(balances) != 0 || r.claims == 0 || r.transfers == 0 {
+		return nil, mismatch
+	}
+	return json.Marshal(map[string]any{
+		"chain": r.doc.ChainID, "height": s.Height(), "app_hash": hex.EncodeToString(root[:]), "results_hash": hex.EncodeToString(r.results),
+		"successor": hex.EncodeToString(successor), "live": s.Live(), "balances": slots, "gross": t.Gross, "burned": t.Burned, "issued": t.Issued,
+		"subsidies": t.Rewards, "fees": c.Fees, "redeemed": c.Redeemed, "unclaimed": left, "transfers": r.transfers, "claims": r.claims,
+	})
+}
+
+func save(name string, v any) error {
+	data, err := cmtjson.Marshal(v)
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(name, data, 0600)
+}
+func load(name string, v any) error {
+	data, err := os.ReadFile(name)
+	if err != nil {
+		return err
+	}
+	return cmtjson.Unmarshal(data, v)
+}
+
+func (r *replay) verify(dir string) ([]byte, error) {
+	f, err := os.Open(filepath.Join(dir, "blocks.jsonl"))
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	sc := bufio.NewScanner(f)
+	sc.Buffer(make([]byte, 128<<10), 16<<20)
+	for sc.Scan() {
+		var d decision
+		if err := cmtjson.Unmarshal(sc.Bytes(), &d); err != nil {
+			return nil, err
+		}
+		b, err := r.check(d)
+		if err != nil {
+			return nil, err
+		}
+		if err = r.apply(b, d); err != nil {
+			return nil, err
+		}
+	}
+	if err = sc.Err(); err != nil {
+		return nil, err
+	}
+	var hash []byte
+	for i := 0; i < 5; i++ {
+		var d decision
+		if err = load(filepath.Join(dir, fmt.Sprintf("node%d.json", i)), &d); err != nil {
+			return nil, err
+		}
+		if _, err = r.check(d); err != nil {
+			return nil, err
+		}
+		if i > 0 && !bytes.Equal(hash, d.Block.Hash()) {
+			return nil, mismatch
+		}
+		hash = d.Block.Hash()
+	}
+	return r.report(hash)
+}
+
+func run(args []string) error {
+	if len(args) < 2 {
+		return errors.New("expected mode and evidence directory")
+	}
+	mode, dir := args[0], args[1]
+	if mode == "status" {
+		return status(dir)
+	}
+	manifest, err := os.ReadFile(filepath.Join(dir, "manifest.bin"))
+	if err != nil {
+		return err
+	}
+	doc, err := qledger.EngineGenesis(manifest)
+	if err != nil {
+		return err
+	}
+	temp, err := os.MkdirTemp("", "qnr2-load-")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(temp)
+	if mode == "replica" && len(args) == 3 {
+		var report struct {
+			Height  int64
+			AppHash string `json:"app_hash"`
+		}
+		data, err := os.ReadFile(filepath.Join(dir, "report.json"))
+		if err != nil {
+			return err
+		}
+		if json.Unmarshal(data, &report) != nil || report.Height <= 0 {
+			return mismatch
+		}
+		if _, err = os.Stat(args[2]); err != nil {
+			return err
+		}
+		db, err := qledger.Open(args[2], manifest)
+		if err != nil {
+			return err
+		}
+		defer db.Close()
+		root, err := db.HistoricalRoot(report.Height)
+		if err != nil || hex.EncodeToString(root[:]) != report.AppHash {
+			return mismatch
+		}
+		tip, _ := db.Tip()
+		fmt.Printf("durable=%d verified=%d root=%x\n", tip.Height(), report.Height, root[:])
+		return nil
+	}
+	db, err := qledger.Open(filepath.Join(temp, "state.db"), manifest)
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	r := &replay{doc: doc, db: db, results: sm.TxResultsHash(nil)}
+	var data []byte
+	switch mode {
+	case "verify":
+		data, err = r.verify(dir)
+	case "live":
+		data, err = r.live(dir, args[2:])
+	default:
+		return errors.New("unknown mode")
+	}
+	if err != nil {
+		return err
+	}
+	if mode == "live" {
+		if err = os.WriteFile(filepath.Join(dir, "report.json"), data, 0600); err != nil {
+			return err
+		}
+	} else {
+		expected, err := os.ReadFile(filepath.Join(dir, "report.json"))
+		if err != nil || !bytes.Equal(data, expected) {
+			return mismatch
+		}
+	}
+	fmt.Printf("manifest_sha256=%x\n%s\n", sha256.Sum256(manifest), data)
+	return nil
+}
+
+func main() {
+	if err := run(os.Args[1:]); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+}
