@@ -45,9 +45,10 @@ func run(ctx context.Context, args []string) error {
 	opt := flags.Bool("experimental", false, "enable disposable QNR2 network")
 	var network labNetwork
 	var root, home string
-	var port int
+	var port, grants int
 	if args[0] == "init" {
 		flags.StringVar(&root, "root", "", "new network directory")
+		flags.IntVar(&grants, "bench-grants", 1, "split 100 QBTC across 1..4096 independent mining grants")
 		flags.IntVar(&port, "port-base", 28656, "first of ten consecutive node ports")
 	} else {
 		network.register(flags)
@@ -60,7 +61,7 @@ func run(ctx context.Context, args []string) error {
 		return errors.New("requires --experimental and named options only")
 	}
 	if args[0] == "init" {
-		chain, err := initialize(root, port)
+		chain, err := initialize(root, port, grants)
 		if err == nil {
 			fmt.Println(chain)
 		}
@@ -156,7 +157,11 @@ func (network labNetwork) start(ctx context.Context, home string) error {
 	if _, err = os.Lstat(path); err != nil {
 		return err
 	}
-	app, err := qledger.OpenApplication(path, raw)
+	open := qledger.OpenApplication
+	if network.fair {
+		open = qledger.OpenFairApplication
+	}
+	app, err := open(path, raw)
 	if err != nil {
 		return err
 	}

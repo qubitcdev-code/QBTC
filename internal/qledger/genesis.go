@@ -50,15 +50,24 @@ func amountBytes(a utxo.Amount) []byte {
 	return raw
 }
 
-// New derives the network from the exact binary manifest. Never let the
-// engine replace a zero time with local wall time.
-func New(raw []byte) (*State, error) {
+// GrantCount returns the number of independent grants in a valid manifest.
+func GrantCount(raw []byte) (int, error) {
 	if len(raw) < headerSize || !bytes.HasPrefix(raw, []byte(magic)) {
-		return nil, utxo.ErrGenesis
+		return 0, utxo.ErrGenesis
 	}
 	count := le.Uint32(raw[headerSize-4:])
 	if count == 0 || count > maxGrants || len(raw) != headerSize+int(count)*grantSize {
-		return nil, utxo.ErrGenesis
+		return 0, utxo.ErrGenesis
+	}
+	return int(count), nil
+}
+
+// New derives the network from the exact binary manifest. Never let the
+// engine replace a zero time with local wall time.
+func New(raw []byte) (*State, error) {
+	count, err := GrantCount(raw)
+	if err != nil {
+		return nil, err
 	}
 	t := time.Unix(int64(le.Uint64(raw[36:])), 0).UTC()
 	if t.IsZero() || t.Year() < 1 || t.Year() > 9899 {

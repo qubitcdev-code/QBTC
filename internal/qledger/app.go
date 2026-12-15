@@ -29,6 +29,7 @@ type Application struct {
 	fatal       error
 	failed      chan struct{}
 	pending     *preview
+	fair        bool
 }
 
 var _ abci.Application = (*Application)(nil)
@@ -212,6 +213,13 @@ func (a *Application) PrepareProposal(ctx context.Context, r *abci.RequestPrepar
 	err := a.view(func(tx *bolt.Tx, s State) error {
 		if r == nil || r.Height != s.height+1 || r.MaxTxBytes < 0 {
 			return errInvalid
+		}
+		if a.fair {
+			txs, err := fairProposal(ctx, tx, s, r.Txs, r.MaxTxBytes)
+			if err != nil || txs != nil {
+				out.Txs = txs
+				return err
+			}
 		}
 		p := selection(s)
 		left := r.MaxTxBytes

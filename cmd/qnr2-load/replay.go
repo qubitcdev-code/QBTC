@@ -25,6 +25,7 @@ type decision struct {
 }
 
 type replay struct {
+	grants            int
 	doc               *types.GenesisDoc
 	db                *qledger.Store
 	prev              *types.Block
@@ -79,7 +80,7 @@ func (r *replay) report(successor []byte) ([]byte, error) {
 		slots[i] = balances[v.Owner]
 		delete(balances, v.Owner)
 	}
-	if len(balances) != 0 || r.claims == 0 || r.transfers == 0 {
+	if len(balances) != 0 || (r.grants <= 1 && r.claims == 0) || (r.grants > 1 && (r.claims != 0 || r.transfers != r.grants)) || r.transfers == 0 {
 		return nil, mismatch
 	}
 	return json.Marshal(map[string]any{
@@ -136,6 +137,9 @@ func (r *replay) verify(dir string) ([]byte, error) {
 		}
 		if _, err = r.check(d); err != nil {
 			return nil, err
+		}
+		if len(d.Block.Txs) != 0 {
+			return nil, mismatch
 		}
 		if i > 0 && !bytes.Equal(hash, d.Block.Hash()) {
 			return nil, mismatch
@@ -199,11 +203,17 @@ func run(args []string) error {
 		return err
 	}
 	defer db.Close()
-	r := &replay{doc: doc, db: db, results: sm.TxResultsHash(nil)}
+	grants, err := qledger.GrantCount(manifest)
+	if err != nil {
+		return err
+	}
+	r := &replay{grants: grants, doc: doc, db: db, results: sm.TxResultsHash(nil)}
 	var data []byte
 	switch mode {
 	case "verify":
 		data, err = r.verify(dir)
+	case "bench":
+		data, err = r.bench(dir, args[2:])
 	case "live":
 		data, err = r.live(dir, args[2:])
 	default:
@@ -212,7 +222,7 @@ func run(args []string) error {
 	if err != nil {
 		return err
 	}
-	if mode == "live" {
+	if mode == "live" || mode == "bench" {
 		if err = os.WriteFile(filepath.Join(dir, "report.json"), data, 0600); err != nil {
 			return err
 		}

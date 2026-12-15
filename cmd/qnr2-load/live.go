@@ -163,23 +163,7 @@ func (r *replay) live(dir string, args []string) ([]byte, error) {
 			if len(b.Transactions) != 0 {
 				return nil, mismatch
 			}
-			for i := 0; i < 5; i++ {
-				c, err := endpoint(args[1], i)
-				if err != nil {
-					return nil, err
-				}
-				other, err := fetch(c, h)
-				if err != nil {
-					return nil, err
-				}
-				if _, err = r.check(other); err != nil || !bytes.Equal(other.Block.Hash(), d.Block.Hash()) {
-					return nil, fmt.Errorf("node %d: %w", i, mismatch)
-				}
-				if err = save(filepath.Join(dir, fmt.Sprintf("node%d.json", i)), other); err != nil {
-					return nil, err
-				}
-			}
-			return r.report(d.Block.Hash())
+			return r.finish(dir, args[1], d)
 		}
 		if err = r.apply(b, d); err != nil {
 			return nil, fmt.Errorf("apply %d: %w", h, err)
@@ -255,4 +239,25 @@ func status(subnet string) error {
 		}
 	}
 	return json.NewEncoder(os.Stdout).Encode(heights)
+}
+
+func (r *replay) finish(dir, subnet string, d decision) ([]byte, error) {
+	h := d.Block.Height
+	for i := 0; i < 5; i++ {
+		c, err := endpoint(subnet, i)
+		if err != nil {
+			return nil, err
+		}
+		other, err := fetch(c, h)
+		if err != nil {
+			return nil, err
+		}
+		if _, err = r.check(other); err != nil || !bytes.Equal(other.Block.Hash(), d.Block.Hash()) {
+			return nil, fmt.Errorf("node %d: %w", i, mismatch)
+		}
+		if err = save(filepath.Join(dir, fmt.Sprintf("node%d.json", i)), other); err != nil {
+			return nil, err
+		}
+	}
+	return r.report(d.Block.Hash())
 }
