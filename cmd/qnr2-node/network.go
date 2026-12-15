@@ -10,11 +10,13 @@ import (
 // runtime choice and does not change the genesis or the provisioned homes.
 type labNetwork struct {
 	subnet netip.Prefix
+	soak   bool
 	fair   bool
 }
 
 func (n *labNetwork) register(flags *flag.FlagSet) {
 	flags.BoolVar(&n.fair, "fair", false, "enable experimental fee ordering for independent transfers")
+	flags.BoolVar(&n.soak, "soak", false, "use a five-second commit timeout for endurance tests")
 	flags.Func("docker-subnet", "private IPv4 /24 for the isolated Docker lab", func(value string) error {
 		if n.subnet.IsValid() {
 			return errors.New("specify --docker-subnet only once")

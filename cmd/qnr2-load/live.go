@@ -105,6 +105,8 @@ func (w *workload) next(db *qledger.Store) ([]byte, error) {
 }
 
 type sample struct {
+	SignedAfter                 int64  `json:",omitempty"`
+	SentMS                      *int64 `json:",omitempty"`
 	Kind                        string
 	Hash                        string
 	Height                      int64
@@ -112,12 +114,19 @@ type sample struct {
 	InclusionMS, ConfirmationMS int64
 }
 
-func (r *replay) live(dir string, args []string) ([]byte, error) {
+func validDuration(d time.Duration, soak bool) bool {
+	if soak {
+		return d == 90*time.Second || d == 24*time.Hour
+	}
+	return d >= 10*time.Second && d <= 2*time.Hour
+}
+
+func (r *replay) live(dir string, args []string, soak bool) ([]byte, error) {
 	if len(args) != 3 {
 		return nil, errors.New("expected private coordinator directory, subnet and duration")
 	}
 	duration, err := time.ParseDuration(args[2])
-	if err != nil || duration < 10*time.Second || duration > 2*time.Hour {
+	if err != nil || !validDuration(duration, soak) {
 		return nil, mismatch
 	}
 	observer, err := endpoint(args[1], 4)
@@ -140,6 +149,10 @@ func (r *replay) live(dir string, args []string) ([]byte, error) {
 	}
 	defer stats.Close()
 	var start, sent, lastTry time.Time
+	retry := 8 * time.Second
+	if soak {
+		retry = 30 * time.Second
+	}
 	var pending []byte
 	var rec sample
 	for h := int64(1); ; h++ {
@@ -163,7 +176,12 @@ func (r *replay) live(dir string, args []string) ([]byte, error) {
 			if len(b.Transactions) != 0 {
 				return nil, mismatch
 			}
-			return r.finish(dir, args[1], d)
+			elapsed := time.Since(start)
+			report, err := r.finish(dir, args[1], d)
+			if err == nil && soak {
+				err = os.WriteFile(filepath.Join(dir, "soak-duration-ms"), []byte(fmt.Sprint(elapsed.Milliseconds())), 0600)
+			}
+			return report, err
 		}
 		if err = r.apply(b, d); err != nil {
 			return nil, fmt.Errorf("apply %d: %w", h, err)
@@ -197,6 +215,9 @@ func (r *replay) live(dir string, args []string) ([]byte, error) {
 					return nil, err
 				}
 			}
+			if soak && duration == 24*time.Hour && time.Since(sent) < 30*time.Second {
+				continue
+			}
 			pending, err = w.next(r.db)
 			if err != nil {
 				return nil, err
@@ -204,6 +225,11 @@ func (r *replay) live(dir string, args []string) ([]byte, error) {
 			sent = time.Now()
 			hash := sha256.Sum256(pending)
 			rec = sample{Kind: "transfer", Hash: hex.EncodeToString(hash[:]), Submitted: sent.UTC()}
+			if soak {
+				offset := sent.Sub(start).Milliseconds()
+				rec.SentMS = &offset
+				rec.SignedAfter = h
+			}
 			if bytes.HasPrefix(pending, []byte(qclaims.Magic)) {
 				rec.Kind = "claim"
 			}
@@ -212,7 +238,7 @@ func (r *replay) live(dir string, args []string) ([]byte, error) {
 		if time.Since(sent) > 90*time.Second {
 			return nil, fmt.Errorf("transaction %d timed out", w.seq)
 		}
-		if time.Since(lastTry) > 8*time.Second {
+		if time.Since(lastTry) > retry {
 			lastTry = time.Now()
 			resp, err := observer.BroadcastTxSync(context.Background(), pending)
 			if err != nil {

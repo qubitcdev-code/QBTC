@@ -118,6 +118,9 @@ func (network labNetwork) configuration(home string, id identity) *cfg.Config {
 	cfg.StateSync.Enable = false
 	cfg.Consensus.CreateEmptyBlocks = true
 	cfg.Consensus.TimeoutCommit = time.Second
+	if network.soak {
+		cfg.Consensus.TimeoutCommit = 5 * time.Second
+	}
 	cfg.Storage.DiscardABCIResponses = false
 	return cfg
 }

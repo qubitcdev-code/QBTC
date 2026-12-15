@@ -214,15 +214,15 @@ func run(args []string) error {
 		data, err = r.verify(dir)
 	case "bench":
 		data, err = r.bench(dir, args[2:])
-	case "live":
-		data, err = r.live(dir, args[2:])
+	case "live", "soak":
+		data, err = r.live(dir, args[2:], mode == "soak")
 	default:
 		return errors.New("unknown mode")
 	}
 	if err != nil {
 		return err
 	}
-	if mode == "live" || mode == "bench" {
+	if mode == "soak" || mode == "live" || mode == "bench" {
 		if err = os.WriteFile(filepath.Join(dir, "report.json"), data, 0600); err != nil {
 			return err
 		}
