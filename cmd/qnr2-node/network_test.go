@@ -1,0 +1,162 @@
+//go:build devnet_integration
+
+package main
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"math/rand/v2"
+	"net"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"syscall"
+	"testing"
+	"time"
+
+	rpc "github.com/cometbft/cometbft/rpc/client/http"
+	sm "github.com/cometbft/cometbft/state"
+	"github.com/qubitcdev-code/QBTC/internal/finality"
+	"github.com/qubitcdev-code/QBTC/internal/qledger"
+)
+
+func reservePorts(t *testing.T) (int, func()) {
+	t.Helper()
+	for range 64 {
+		base := 15000 + 10*rand.IntN(1000)
+		var listeners []net.Listener
+		release := func() {
+			for _, l := range listeners {
+				l.Close()
+			}
+			listeners = nil
+		}
+		for i := range 10 {
+			l, err := net.Listen("tcp4", fmt.Sprintf("127.0.0.1:%d", base+i))
+			if err != nil {
+				break
+			}
+			listeners = append(listeners, l)
+		}
+		if len(listeners) == 10 {
+			t.Cleanup(release)
+			return base, release
+		}
+		release()
+	}
+	t.Fatal("failed to reserve ten local ports")
+	return 0, nil
+}
+
+func TestLiveQNR2Restart(t *testing.T) {
+	if testing.Short() {
+		t.Skip("starts five local nodes")
+	}
+	dir := t.TempDir()
+	binary, root := filepath.Join(dir, "qnr2-node"), filepath.Join(dir, "homes")
+	if output, err := exec.CommandContext(t.Context(), "go", "build", "-o", binary, ".").CombinedOutput(); err != nil {
+		t.Fatalf("build: %v %s", err, output)
+	}
+	base, release := reservePorts(t)
+	if _, err := initialize(root, base); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(filepath.Join(root, "coordinator", "genesis.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	doc, _, err := qledger.ParseEngineGenesis(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	genesis, err := sm.MakeGenesisState(doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	verifier := finality.Verifier{ChainID: doc.ChainID, AppVersion: qledger.AppVersion, Validators: genesis.Validators}
+	ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
+	defer cancel()
+	var clients [5]*rpc.HTTP
+	var processes [5]*exec.Cmd
+	start := func(i int) {
+		home := filepath.Join(root, fmt.Sprintf("node%d", i))
+		cmd := exec.CommandContext(ctx, binary, "start", "--experimental", "--home", home)
+		cmd.Stderr = os.Stderr
+		if err := cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		processes[i] = cmd
+	}
+	stop := func(i int) {
+		cmd := processes[i]
+		if cmd == nil {
+			return
+		}
+		processes[i] = nil
+		_ = cmd.Process.Signal(syscall.SIGTERM)
+		if err := cmd.Wait(); err != nil {
+			t.Errorf("node %d stop: %v", i, err)
+		}
+	}
+	defer func() {
+		for i := range processes {
+			stop(i)
+		}
+	}()
+	release()
+	for i := range clients {
+		clients[i], err = rpc.New(fmt.Sprintf("http://127.0.0.1:%d", base+2*i+1), "/websocket")
+		if err != nil {
+			t.Fatal(err)
+		}
+		start(i)
+	}
+	wait := func(h int64) int64 {
+		t.Helper()
+		var high int64
+		for i, c := range clients {
+			if processes[i] == nil {
+				continue
+			}
+			for {
+				status, err := c.Status(ctx)
+				if err == nil && !status.SyncInfo.CatchingUp && status.SyncInfo.LatestBlockHeight >= h {
+					if status.NodeInfo.Network != doc.ChainID || (i == 4 && status.ValidatorInfo.VotingPower != 0) || (i < 4 && status.ValidatorInfo.VotingPower != 1) {
+						t.Fatal("wrong network or power", i)
+					}
+					high = max(high, status.SyncInfo.LatestBlockHeight)
+					break
+				}
+				select {
+				case <-ctx.Done():
+					t.Fatalf("node %d did not reach %d: %v", i, h, err)
+				case <-time.After(100 * time.Millisecond):
+				}
+			}
+		}
+		return high
+	}
+	h := wait(3)
+	stop(3)
+	h = wait(h + 3)
+	start(3)
+	wait(h + 1)
+	var expected []byte
+	for i, c := range clients {
+		signed, err := c.Commit(ctx, &h)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := verifier.VerifyCommit(h, &signed.SignedHeader); err != nil {
+			t.Fatal(i, err)
+		}
+		hash := signed.Header.Hash()
+		if i == 0 {
+			expected = hash
+		}
+		if !bytes.Equal(expected, hash) {
+			t.Fatal("signed header mismatch", i)
+		}
+	}
+}
