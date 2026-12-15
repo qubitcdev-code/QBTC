@@ -1,0 +1,76 @@
+# QNR2 experimental state tree
+
+This is a candidate for [QIP 190](https://github.com/qubitcdev-code/QBTC/issues/190)
+on fresh local networks only. It has no activation height or migration procedure.
+It does not change QNR1, the existing ledger, or earlier commitments.
+
+## Rules
+
+The execution layer supplies nonempty, namespaced binary keys and canonical
+values, including network and version binding, height and monetary records.
+An empty value is present. Deletion is distinct. A block supplies one final
+operation per touched key, after ordered execution. The root commits to the
+resulting map, independent of operation order and database layout.
+
+Use SHA-256 throughout. Define H(tag, fields...) as SHA-256 of the ASCII
+prefix "QNR2/tree/", one ASCII tag byte and the concatenation of the fields.
+There is no terminator. Integers are unsigned and big endian.
+
+* The empty root is H(E).
+* The path is H(K, key), indexed from bit 0 (most significant) to 255.
+  Distinct keys colliding on a path must fail.
+* A singleton has digest H(L, path, H(V, value)).
+* Otherwise find the first bit d at which paths differ. Partition by that
+  bit into left (0) and right (1), recursively applying the same rule.
+  The digest is H(B, uint8(d), prefix, left digest, right digest).
+  The prefix occupies 32 bytes, retaining only the first d bits of a path
+  with all remaining bits zero. Neither child is empty.
+
+This compressed tree uses exactly 2n - 1 nodes for n positive entries. The
+256-bit hash width is an experimental choice, subject to separate review
+before any production use. No external proof or cross-chain format is defined.
+
+## Storage and acceptance
+
+Persist raw records, digest-addressed nodes and the current root in one bbolt
+write transaction together with execution metadata. Abort on any error.
+Check the root against the expected checkpoint. Validate touched paths and
+records, collapse unary branches after deletion and discard superseded nodes.
+Do not enumerate the state for normal reads or updates. Historical retention,
+replay and signed header verification belong to the caller.
+
+An independent full audit sorts paths from raw records, recursively partitions
+them and checks all expected nodes, node count and root. It runs off the normal
+execution path. The caller must separately check application invariants and
+the trusted checkpoint, since a locally consistent tree alone proves neither.
+
+Acceptance requires fixed digest vectors, agreement with full reconstruction
+under mixed edits and permuted insertions, rejection of corrupt records and
+nodes, and identical roots after rollback and reopen. Benchmark one deletion
+plus one insertion at constant live sizes against full reconstruction with the
+same edits and durability settings. Report time and allocations separately
+from end-to-end transaction processing.
+
+```sh
+go test -count=1 ./internal/qtree
+go test -run '^$' -bench BenchmarkTree -benchmem -benchtime=20x -cpu=1 ./internal/qtree
+```
+
+## Component measurements
+
+One Apple M1 Max run with Go 1.25.6 on macOS arm64, using the benchmark
+command above. Each entry is the mean of 20 operations. Each timed
+operation swaps one 41-byte record between two keys and commits once.
+The second mode performs the identical edit and a full audit in the same
+transaction before committing. This isolates the additional cost of the
+audit. It does not compare against a previous chain version.
+
+| Records | Incremental ms | Incremental B/op | With audit ms | With audit B/op |
+| ---: | ---: | ---: | ---: | ---: |
+| 1,000 | 10.00 | 306,012 | 12.21 | 860,402 |
+| 10,000 | 11.92 | 533,106 | 25.72 | 9,317,193 |
+| 100,000 | 12.26 | 949,377 | 226.22 | 109,179,294 |
+
+These are short, warm-path storage measurements. Go heap allocations
+include bbolt work. The fixture excludes signing, execution, replay,
+consensus and network delays. It does not predict throughput or tail latency.
