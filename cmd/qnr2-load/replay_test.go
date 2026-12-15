@@ -1,0 +1,140 @@
+package main
+
+import (
+	"bytes"
+	"encoding/hex"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/cloudflare/circl/sign/mldsa/mldsa65"
+	ml "github.com/cometbft/cometbft/crypto/mldsa65"
+	cmtjson "github.com/cometbft/cometbft/libs/json"
+	sm "github.com/cometbft/cometbft/state"
+	"github.com/cometbft/cometbft/types"
+	utxo "github.com/qubitcdev-code/QBTC"
+	"github.com/qubitcdev-code/QBTC/internal/qledger"
+)
+
+func must(t *testing.T, err error) {
+	t.Helper()
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestLiveEvidence(t *testing.T) {
+	// Reuse only the public fixture validators. Replace payout owners and
+	// create the coordinator files outside the evidence directory.
+	raw, err := os.ReadFile("../../docs/protocol/testdata/native-v1/vectors.json")
+	must(t, err)
+	var fixture struct{ Manifest string }
+	must(t, json.Unmarshal(raw, &fixture))
+	m, err := hex.DecodeString(fixture.Manifest)
+	must(t, err)
+	copy(m, "QNR2")
+	dir, keys := t.TempDir(), t.TempDir()
+	const size = ml.PubKeySize + 8 + 32
+	m = m[:44+4*size+4+57]
+	m[44+4*size] = 1
+	for i := range 4 {
+		seed := [32]byte{byte(i + 64)}
+		pk, _ := mldsa65.NewKeyFromSeed(&seed)
+		owner := utxo.OwnerID([mldsa65.PublicKeySize]byte(pk.Bytes()))
+		copy(m[44+(i+1)*size-32:], owner[:])
+		if i == 0 {
+			copy(m[44+4*size+4+17:], owner[:])
+		}
+		must(t, os.WriteFile(filepath.Join(keys, "slot"+string(rune('0'+i))+".seed"), seed[:], 0600))
+	}
+	must(t, os.WriteFile(filepath.Join(dir, "manifest.bin"), m, 0600))
+	doc, err := qledger.EngineGenesis(m)
+	must(t, err)
+	db, err := qledger.Open(filepath.Join(t.TempDir(), "ledger.db"), m)
+	must(t, err)
+	defer db.Close()
+	state, root := db.Tip()
+	chain, err := sm.MakeGenesisState(doc)
+	must(t, err)
+	chain.Version.Consensus.App = qledger.AppVersion
+	chain.AppHash = root[:]
+	chain.LastResultsHash = sm.TxResultsHash(nil)
+	r := replay{doc: doc, db: db, results: chain.LastResultsHash}
+	var w workload
+	must(t, w.init(keys, state))
+	var archive bytes.Buffer
+	last := &types.Commit{}
+	for h := int64(1); h <= 6; h++ {
+		var txs []types.Tx
+		if h < 6 {
+			raw, err := w.next(db)
+			must(t, err)
+			txs = []types.Tx{raw}
+		}
+		block, err := chain.MakeBlock(h, txs, last, nil, doc.Validators[0].Address)
+		must(t, err)
+		parts, err := block.MakePartSet(types.BlockPartSizeBytes)
+		must(t, err)
+		last = &types.Commit{Height: h, BlockID: types.BlockID{Hash: block.Hash(), PartSetHeader: parts.Header()}, Signatures: make([]types.CommitSig, 4)}
+		for j := range 4 {
+			seed := [32]byte{byte(j + 11)}
+			sk, err := ml.GenPrivKeyFromSeed(seed[:])
+			must(t, err)
+			for i, v := range doc.Validators {
+				if bytes.Equal(v.Address, sk.PubKey().Address()) {
+					last.Signatures[i] = types.CommitSig{BlockIDFlag: types.BlockIDFlagCommit, ValidatorAddress: v.Address, Timestamp: block.Time.Add(time.Second)}
+					last.Signatures[i].Signature, err = sk.Sign(last.VoteSignBytes(doc.ChainID, int32(i)))
+					must(t, err)
+				}
+			}
+		}
+		d := decision{Block: block, Commit: last}
+		b, err := r.check(d)
+		must(t, err)
+		if h == 6 {
+			for i := range 5 {
+				must(t, save(filepath.Join(dir, "node"+string(rune('0'+i))+".json"), d))
+			}
+			break
+		}
+		data, err := cmtjson.Marshal(d)
+		must(t, err)
+		archive.Write(data)
+		archive.WriteByte('\n')
+		must(t, r.apply(b, d))
+		_, next := db.Tip()
+		chain.LastBlockID, chain.LastBlockHeight, chain.LastBlockTime = last.BlockID, h, block.Time
+		chain.LastValidators = chain.Validators
+		chain.AppHash, chain.LastResultsHash = next[:], r.results
+	}
+	report, err := r.report(last.BlockID.Hash)
+	must(t, err)
+	write := func(file string, data []byte) { must(t, os.WriteFile(filepath.Join(dir, file), data, 0600)) }
+	write("report.json", report)
+	write("blocks.jsonl", archive.Bytes())
+	verify := func() error { return run([]string{"verify", dir}) }
+	must(t, verify())
+	write("report.json", []byte("{}"))
+	if verify() == nil {
+		t.Fatal("accepted altered accounting")
+	}
+	write("report.json", report)
+	write("blocks.jsonl", archive.Bytes()[bytes.IndexByte(archive.Bytes(), '\n')+1:])
+	if verify() == nil {
+		t.Fatal("accepted missing block")
+	}
+	write("blocks.jsonl", archive.Bytes())
+	var successor decision
+	must(t, load(filepath.Join(dir, "node4.json"), &successor))
+	successor.Commit.Signatures[3].Signature[0] ^= 1
+	must(t, save(filepath.Join(dir, "node4.json"), successor))
+	if verify() == nil {
+		t.Fatal("accepted corrupted signature")
+	}
+	must(t, save(filepath.Join(dir, "node4.json"), decision{Block: nil, Commit: last}))
+	if verify() == nil {
+		t.Fatal("accepted missing successor")
+	}
+}
