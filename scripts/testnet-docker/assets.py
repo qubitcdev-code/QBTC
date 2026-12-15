@@ -14,6 +14,7 @@ import re
 import secrets
 import shutil
 import signal
+import subprocess
 import tempfile
 import threading
 import time
@@ -119,6 +120,71 @@ def verify_report(report, chain, height, owners, payments):
     require(report["transactions"] == receipts, "wrong transaction order or accounting")
 
 
+OWNER_LABEL = "org.qbtc.rehearsal"
+
+
+def inspect_owned(kind, name, owner, resource_id):
+    """Verify ownership before use and again before removal by full ID."""
+    pattern = r"sha256:[0-9a-f]{64}" if kind == "image" else r"[0-9a-f]{64}"
+    require(re.fullmatch(pattern, resource_id), "invalid Docker resource ID")
+    item, = json.loads(docker(kind, "inspect", resource_id))
+    require(item["Id"] == resource_id, "Docker resource ID mismatch")
+    config = item if kind == "network" else item["Config"]
+    require((config.get("Labels") or {}).get(OWNER_LABEL) == owner, "foreign Docker resource")
+    if kind == "image":
+        require(item["RepoTags"] == [name + ":latest"], "unexpected image tags")
+    elif kind == "network":
+        require(item["Name"] == name, "unexpected network name")
+    else:
+        require(kind == "container" and item["Name"] == "/" + name, "unexpected container name")
+    return item
+
+
+def remove_owned(kind, name, owner, resource_id):
+    inspect_owned(kind, name, owner, resource_id)
+    if kind == "container":
+        docker("rm", "-f", resource_id)
+    else:
+        docker(kind, "rm", resource_id)
+
+
+def recover_creation(kind, name, owner, timed_out):
+    # A CLI timeout can race a successful daemon operation. Allow delayed
+    # visibility, but never guess ownership or report uncertain cleanup as done.
+    options = [] if kind == "network" else ["--all"]
+    for attempt in range(6 if timed_out else 1):
+        if attempt:
+            time.sleep(1)
+        ids = docker(kind, "ls", *options, "--quiet", "--no-trunc",
+                     "--filter", f"label={OWNER_LABEL}={owner}").decode().split()
+        if ids:
+            require(len(ids) == 1, "ambiguous Docker resource ownership")
+            remove_owned(kind, name, owner, ids[0])
+            return
+    if timed_out:
+        raise RuntimeError(f"cannot confirm cleanup of {kind} {name} ({OWNER_LABEL}={owner})")
+
+
+def create_owned(stack, kind, name, *args, timeout=60):
+    # Distinct labels also prevent containers inheriting the image's owner.
+    owner = secrets.token_hex(16)
+    command = {"image": ("build",), "network": ("network", "create"), "container": ("create",)}[kind]
+    try:
+        result = docker(*command, "--label", f"{OWNER_LABEL}={owner}", *args, timeout=timeout)
+        if kind == "image":
+            resource_id = docker("image", "inspect", "--format", "{{.Id}}", name).decode().strip()
+        else:
+            resource_id = result.decode().strip()
+        item = inspect_owned(kind, name, owner, resource_id)
+    except Exception as err:
+        recover_creation(kind, name, owner, isinstance(err, subprocess.TimeoutExpired))
+        raise
+    stack.callback(remove_owned, kind, name, owner, resource_id)
+    if kind == "network":
+        require(item["Internal"] is True, "bridge must be internal")
+    return resource_id
+
+
 class Rehearsal:
     def __init__(self, binary, network, work, evidence):
         self.binary = binary
@@ -149,27 +215,27 @@ class Rehearsal:
             else:
                 require(not (home / "validator").exists(), "unexpected observer signer")
         require(len(set(self.validators)) == 4, "duplicate validator")
+        self.launch(stack)
+
+    def launch(self, stack):
         context = self.work / "image"
         context.mkdir()
         shutil.copyfile(self.binary, context / "lab").chmod(0o755)
         (context / "Dockerfile").write_text('FROM scratch\nCOPY lab /lab\nENTRYPOINT ["/lab"]\n')
         checkpoint()
-        docker("build", "--network=none", "-t", self.name, context, timeout=120)
-        stack.callback(docker, "image", "rm", self.name)
+        image_id = create_owned(stack, "image", self.name, "--network=none", "-t", self.name, context, timeout=120)
         checkpoint()
-        network_id = docker("network", "create", "--internal", "--subnet", self.network, self.name).decode().strip()
-        stack.callback(docker, "network", "rm", network_id)
-        require(json.loads(docker("network", "inspect", network_id))[0]["Internal"], "bridge must be internal")
+        network_id = create_owned(stack, "network", self.name, "--internal", "--subnet", self.network, self.name)
         for i in range(5):
             checkpoint()
-            cid = docker("create", "--name", f"{self.name}-{i}", "--network", self.name,
-                         "--ip", self.network[10+i], "--user", f"{os.getuid()}:{os.getgid()}",
-                         "--log-driver", "json-file", "--read-only", "--cap-drop=ALL",
-                         "--mount", f"type=bind,source={self.homes}/node{i},target=/home",
-                         self.name, "start", "--experimental", "--home", "/home",
-                         "--docker-subnet", self.network).decode().strip()
+            name = f"{self.name}-{i}"
+            cid = create_owned(stack, "container", name, "--name", name, "--network", network_id,
+                               "--ip", self.network[10+i], "--user", f"{os.getuid()}:{os.getgid()}",
+                               "--log-driver", "json-file", "--read-only", "--cap-drop=ALL",
+                               "--mount", f"type=bind,source={self.homes}/node{i},target=/home",
+                               image_id, "start", "--experimental", "--home", "/home",
+                               "--docker-subnet", self.network)
             self.ids.append(cid)
-            stack.callback(docker, "rm", "-f", cid)
         checkpoint()
         docker("start", *self.ids)
         self.check_containers()
