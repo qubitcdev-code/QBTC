@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math/big"
 	"os"
 	"path/filepath"
 	"slices"
@@ -111,7 +112,7 @@ func createWallet(path string) (utxo.Hash, error) {
 }
 
 // Wallet numbers follow the canonical voting order, independent of node directories.
-func createManifest(root string, keys [validators]ml.PubKey) ([]byte, error) {
+func createManifest(root string, keys [validators]ml.PubKey, grants int) ([]byte, error) {
 	slices.SortFunc(keys[:], func(a, b ml.PubKey) int {
 		return bytes.Compare(a.Address(), b.Address())
 	})
@@ -135,19 +136,39 @@ func createManifest(root string, keys [validators]ml.PubKey) ([]byte, error) {
 		raw = le.AppendUint64(raw, 1)
 		raw = append(raw, owner[:]...)
 	}
-	raw = le.AppendUint32(raw, 1)
-	raw = append(raw, byte(issuance.Mining))
-	const grant = 100 * utxo.AtomicUnitsPerQBTC
-	raw = le.AppendUint64(raw, grant&(1<<64-1))
-	raw = le.AppendUint64(raw, grant>>64)
-	raw = append(raw, grantOwner[:]...)
-	return le.AppendUint64(raw, 1), nil
+	return appendMiningGrants(raw, grantOwner, grants), nil
+}
+
+// Split the fixed supply using integer atoms. A single grant exceeds uint64.
+// Convert the quotient and the final share to little-endian 128-bit amounts.
+func appendMiningGrants(raw []byte, owner utxo.Hash, count int) []byte {
+	le := binary.LittleEndian
+	raw = le.AppendUint32(raw, uint32(count))
+	total := new(big.Int).Mul(big.NewInt(100), big.NewInt(utxo.AtomicUnitsPerQBTC))
+	share, remainder := new(big.Int).QuoRem(total, big.NewInt(int64(count)), new(big.Int))
+	var amount [16]byte
+	share.FillBytes(amount[:])
+	slices.Reverse(amount[:])
+	for i := range count {
+		if i == count-1 {
+			share.Add(share, remainder).FillBytes(amount[:])
+			slices.Reverse(amount[:])
+		}
+		raw = append(raw, byte(issuance.Mining))
+		raw = append(raw, amount[:]...)
+		raw = append(raw, owner[:]...)
+		raw = le.AppendUint64(raw, 1)
+	}
+	return raw
 }
 
 // Creation is exclusive. A failed attempt is never resumed or overwritten.
-func initialize(root string, port int) (string, error) {
+func initialize(root string, port, grants int) (string, error) {
 	if root == "" || port < 1024 || port > 65526 {
 		return "", errors.New("init requires a new root and port base 1024..65526")
+	}
+	if grants < 1 || grants > 4096 {
+		return "", errors.New("bench-grants must be between 1 and 4096")
 	}
 	var err error
 	if err = os.Mkdir(root, 0700); err != nil {
@@ -190,7 +211,7 @@ func initialize(root string, port int) (string, error) {
 	if err = os.Mkdir(coordinator, 0700); err != nil {
 		return "", err
 	}
-	manifest, err := createManifest(coordinator, members)
+	manifest, err := createManifest(coordinator, members, grants)
 	if err != nil {
 		return "", err
 	}

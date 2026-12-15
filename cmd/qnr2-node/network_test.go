@@ -59,7 +59,7 @@ func TestLiveQNR2Restart(t *testing.T) {
 		t.Fatalf("build: %v %s", err, output)
 	}
 	base, release := reservePorts(t)
-	if _, err := initialize(root, base); err != nil {
+	if _, err := initialize(root, base, 1); err != nil {
 		t.Fatal(err)
 	}
 	raw, err := os.ReadFile(filepath.Join(root, "coordinator", "genesis.json"))
