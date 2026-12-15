@@ -26,6 +26,10 @@ type History interface {
 // Report describes execution at Height. Balances include locked outputs.
 // Amounts are decimal strings of atoms. Rewards follow genesis slot order.
 type Report struct {
+	ledger        *State
+	receipts      []string
+	Transactions  []string               `json:"transactions"`
+	Participation []string               `json:"participation"`
 	ChainID       string                 `json:"chain_id"`
 	Height        int64                  `json:"height"`
 	BlockHash     string                 `json:"block_hash"`
@@ -43,6 +47,7 @@ type Report struct {
 func (s *State) report(chain sm.State, successor []byte) (*Report, error) {
 	t := s.Totals()
 	r := &Report{
+		ledger:  s,
 		ChainID: chain.ChainID, Height: s.height,
 		BlockHash: hex.EncodeToString(s.block[:]), SuccessorHash: hex.EncodeToString(successor),
 		AppHash: hex.EncodeToString(chain.AppHash), ResultsHash: hex.EncodeToString(chain.LastResultsHash),
@@ -120,6 +125,7 @@ func Replay(ctx context.Context, source History, manifest []byte, height int64) 
 	verifier := finality.Verifier{ChainID: doc.ChainID, AppVersion: AppVersion, Validators: chain.Validators}
 	// Use only the pinned engine's read-only block validation path.
 	executor := sm.NewBlockExecutor(nil, log.NewNopLogger(), nil, nil, sm.EmptyEvidencePool{}, nil)
+	var receipts, participation []string
 	for h := int64(1); ; h++ {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -154,7 +160,13 @@ func Replay(ctx context.Context, source History, manifest []byte, height int64) 
 			return nil, fmt.Errorf("validate block %d: %w", h, err)
 		}
 		if h == height+1 {
-			return state.report(chain, b.Hash())
+			report, err := state.report(chain, b.Hash())
+			if err != nil {
+				return nil, err
+			}
+			report.receipts = receipts
+			report.Transactions, report.Participation = append([]string{}, receipts...), participation
+			return report, nil
 		}
 		input := Block{Height: h, Time: b.Time, Hash: utxo.Hash(b.Hash()), Transactions: b.Txs.ToSliceOfBytes()}
 		for i, sig := range b.LastCommit.Signatures {
@@ -176,6 +188,25 @@ func Replay(ctx context.Context, source History, manifest []byte, height int64) 
 		results, err := finality.ResultCommitment(len(b.Txs), meta.TxsResults)
 		if err != nil {
 			return nil, fmt.Errorf("results %d: %w", h, err)
+		}
+		if h == height {
+			receipts = make([]string, 0, len(b.Txs))
+			participation = make([]string, 0, len(b.LastCommit.Signatures))
+			for _, vote := range b.LastCommit.Signatures {
+				switch vote.BlockIDFlag {
+				case types.BlockIDFlagAbsent:
+					participation = append(participation, "absent")
+				case types.BlockIDFlagCommit:
+					participation = append(participation, "commit")
+				case types.BlockIDFlagNil:
+					participation = append(participation, "nil")
+				default:
+					return nil, errInvalid
+				}
+			}
+			for _, tx := range b.Txs {
+				receipts = append(receipts, hex.EncodeToString(tx.Hash()))
+			}
 		}
 		chain.LastBlockHeight, chain.LastBlockID, chain.LastBlockTime = h, got.BlockID, b.Time
 		chain.LastValidators = chain.Validators

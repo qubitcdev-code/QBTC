@@ -1,0 +1,149 @@
+package main
+
+import (
+	"bytes"
+	"encoding/binary"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"testing"
+
+	"github.com/cloudflare/circl/sign/mldsa/mldsa65"
+	utxo "github.com/qubitcdev-code/QBTC"
+	"github.com/qubitcdev-code/QBTC/internal/issuance"
+	"github.com/qubitcdev-code/QBTC/internal/nativelab"
+)
+
+func TestNativeInitialization(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "lab")
+	chain, err := initialize(root, 26000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	read := func(path string) []byte {
+		t.Helper()
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return raw
+	}
+	err = filepath.Walk(root, func(path string, info os.FileInfo, err error) error {
+		if err != nil {
+			return err
+		}
+		if info.Mode().Perm()&0077 != 0 || (!info.IsDir() && !info.Mode().IsRegular()) {
+			return fmt.Errorf("unexpected file mode for %s", path)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	genesis := read(filepath.Join(root, "node0", "config", "genesis.json"))
+	doc, raw, err := nativelab.ParseEngineGenesis(genesis)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if doc.ChainID != chain || doc.GenesisTime.Nanosecond() != 0 || len(doc.Validators) != validators {
+		t.Fatal("unexpected genesis")
+	}
+	owners := map[utxo.Hash]bool{}
+	wallet := func(name string) utxo.Hash {
+		t.Helper()
+		data := read(filepath.Join(root, name))
+		const tag = "QNR1-LOCAL-WALLET-v1\x00"
+		if len(data) != len(tag)+32 || !bytes.HasPrefix(data, []byte(tag)) {
+			t.Fatalf("invalid wallet format for %s", name)
+		}
+		seed := [32]byte(data[len(tag):])
+		pk, _ := mldsa65.NewKeyFromSeed(&seed)
+		var packed [mldsa65.PublicKeySize]byte
+		pk.Pack(&packed)
+		owner := utxo.OwnerID(packed)
+		if owners[owner] {
+			t.Fatal("reused wallet")
+		}
+		owners[owner] = true
+		return owner
+	}
+	keys := map[string]bool{}
+	off := 44
+	for i, v := range doc.Validators {
+		if v.Power != 1 || i > 0 && bytes.Compare(doc.Validators[i-1].Address, v.Address) >= 0 {
+			t.Fatal("invalid voting order or power")
+		}
+		keys[hex.EncodeToString(v.PubKey.Bytes())] = true
+		off += mldsa65.PublicKeySize + 8
+		if wallet(fmt.Sprintf("reward%d.wallet", i)) != utxo.Hash(raw[off:]) {
+			t.Fatal("wrong payout owner", i)
+		}
+		off += 32
+	}
+	grant := wallet("grant.wallet")
+	for _, v := range doc.Validators {
+		if owners[utxo.OwnerID([mldsa65.PublicKeySize]byte(v.PubKey.Bytes()))] {
+			t.Fatal("consensus key reused")
+		}
+	}
+	le := binary.LittleEndian
+	if le.Uint32(raw[off:]) != 1 || raw[off+4] != byte(issuance.Mining) || utxo.Hash(raw[off+21:]) != grant || le.Uint64(raw[off+53:]) != 1 {
+		t.Fatal("unexpected grant")
+	}
+	state, err := nativelab.New(raw)
+	if err != nil || state.Totals().Gross.QBTCString() != "100" {
+		t.Fatal("unexpected genesis supply", err)
+	}
+	var peers [validators + 1]string
+	for i := 0; i <= validators; i++ {
+		home := filepath.Join(root, fmt.Sprintf("node%d", i))
+		var id identity
+		if err := json.Unmarshal(read(filepath.Join(home, "qnr1.json")), &id); err != nil {
+			t.Fatal(err)
+		}
+		if i == 0 {
+			peers = id.Peers
+		}
+		if !id.valid() || id.Index != i || id.Port != 26000 || id.Peers != peers || id.Chain != chain || !bytes.Equal(read(filepath.Join(home, "config", "genesis.json")), genesis) {
+			t.Fatal("wrong node profile", i)
+		}
+		if i < validators {
+			if !keys[id.Validator] {
+				t.Fatal("wrong validator", i)
+			}
+			delete(keys, id.Validator)
+		} else if _, err := os.Lstat(filepath.Join(home, "validator")); !os.IsNotExist(err) || id.Validator != "" {
+			t.Fatal("observer has signing material")
+		}
+		path := filepath.Join(home, "data", "qnr1.db")
+		if _, err := os.Stat(path); err != nil {
+			t.Fatal(err)
+		}
+		db, err := nativelab.Open(path, raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = db.Snapshot()
+		if closeErr := db.Close(); closeErr != nil || !errors.Is(err, utxo.ErrUninitialized) {
+			t.Fatal("unexpected initial database", err, closeErr)
+		}
+	}
+	if _, err := initialize(root, 26000); !errors.Is(err, os.ErrExist) {
+		t.Fatal("existing root", err)
+	}
+}
+
+func TestNativeInitBounds(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "lab")
+	for _, port := range []int{1023, 65527} {
+		if _, err := initialize(root, port); err == nil {
+			t.Fatal("invalid port", port)
+		}
+	}
+	if _, err := os.Stat(root); !os.IsNotExist(err) {
+		t.Fatal("invalid init created root")
+	}
+}
