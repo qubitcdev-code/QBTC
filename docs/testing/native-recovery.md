@@ -119,3 +119,54 @@ to the separate RPC commit leaves the signed history and report unchanged.
 The tests round-trip CometBFT JSON and exercise a noncanonical latest commit.
 They reject inconsistent signed successors and incomplete responses.
 Live RPC collection and cross-replica comparison require a separate run.
+
+## Live validator commit recovery (#188)
+
+Run on a machine with ten available loopback ports. The tagged suite uses
+six independent fixtures. Each has four equal validators and one non-signing
+observer. No public service, existing home or external operator is needed.
+
+```sh
+go vet -tags=devnet_integration ./cmd/qbtc-nativelab
+go test -race -tags=devnet_integration -run '^(TestNativeLiveRecovery|TestNativeCrashTargetCountsCommittedPayments)$' -count=1 -timeout=10m -v ./cmd/qbtc-nativelab
+```
+
+Each row is exercised once on the first payment (spending the genesis grant)
+and once on the second payment (spending validator rewards). H is the signed
+height containing the selected transaction.
+
+| SIGKILL boundary | Block store | Consensus state | Application | Saved ABCI response |
+| --- | --- | --- | --- | --- |
+| After FinalizeBlock, before it returns | H | H-1 | H-1 | H-1 |
+| After application Commit, before it returns | H | H-1 | H | H |
+| Before the matching state batch WriteSync | H | H-1 | H | H |
+
+Only the tagged test executable can pause at a boundary. It starts validator
+3 from genesis. Before sending funds, confirm its participation in a signed
+commit and sufficient earnings for the reward payment. The parent checks the child PID, boundary, height and
+transaction hash, sends SIGKILL and requires signal termination. A normal
+exit or timeout fails the case. The other three validators and observer
+supply a signed history through H+1. The parent inspects copies of the
+stopped databases and checks the exact transaction, signed parent and
+decision, saved results, AppHash and durable heights. Repeating the decided
+request twice on the copy must produce the same commitments. Only the first
+row permits the application to advance on the first replay.
+
+Restart uses the ordinary binary and original home. Require authenticated
+absence during the outage, renewed voting and increased rewards after
+catch-up. Compare the interrupted report from the restarted validator with
+the observer's original report. At a later common signed height, require
+identical reports on all five endpoints, both recipient balances intact,
+two atoms burned and zero reserve issuance. Stop all processes, reopen
+validator 3's actual ledger and check startup consistency. Query the
+interrupted and final execution records in that journal. Both AppHash and
+results must agree with the signed reports. Repeating historical requests
+must leave the durable tip unchanged. Verify the five archives offline as
+described in [the network guide](native-network.md).
+
+The race detector covers the test controller and the interrupted validator
+child. The other nodes and the restarted validator use a normal CLI build.
+
+This exercises process failure on loopback. Hardware power loss, torn
+writes and cross-host operation are outside the test. The separate
+deterministic executor fixture above uses a different fee schedule.
