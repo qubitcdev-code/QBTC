@@ -1,0 +1,288 @@
+package qledger
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"maps"
+	"sync"
+
+	abci "github.com/cometbft/cometbft/abci/types"
+	cmt "github.com/cometbft/cometbft/proto/tendermint/types"
+	"github.com/cometbft/cometbft/types"
+	utxo "github.com/qubitcdev-code/QBTC"
+	"github.com/qubitcdev-code/QBTC/internal/issuance"
+	"github.com/qubitcdev-code/QBTC/internal/qclaims"
+	bolt "go.etcd.io/bbolt"
+)
+
+// Application publishes QNR2 execution only at Commit. The local CometBFT
+// host authenticates decisions before submitting them through ABCI.
+type Application struct {
+	abci.BaseApplication
+	doc         *types.GenesisDoc
+	store       *Store
+	genesis     utxo.Hash
+	setHash     []byte
+	mu          sync.Mutex
+	initialized bool
+	fatal       error
+	failed      chan struct{}
+	pending     *preview
+}
+
+var _ abci.Application = (*Application)(nil)
+
+func OpenApplication(path string, engineGenesis []byte) (*Application, error) {
+	doc, manifest, err := ParseEngineGenesis(engineGenesis)
+	if err != nil {
+		return nil, err
+	}
+	s, err := Open(path, manifest)
+	if err != nil {
+		return nil, err
+	}
+	var vals []*types.Validator
+	for _, v := range doc.Validators {
+		vals = append(vals, types.NewValidator(v.PubKey, v.Power))
+	}
+	a := &Application{doc: doc, store: s, setHash: types.NewValidatorSet(vals).Hash(), failed: make(chan struct{})}
+	if err = s.db.View(a.loadIndex); err != nil {
+		s.Close()
+		return nil, err
+	}
+	return a, nil
+}
+
+// Store exposes the committed ledger for read-only inspection. The host
+// must not apply blocks directly or close it independently.
+func (a *Application) Store() *Store           { return a.store }
+func (a *Application) GenesisRoot() utxo.Hash  { return a.genesis }
+func (a *Application) Close() error            { a.mu.Lock(); defer a.mu.Unlock(); return a.store.Close() }
+func (a *Application) Failed() <-chan struct{} { return a.failed }
+func (a *Application) Failure() error          { a.mu.Lock(); defer a.mu.Unlock(); return a.fatal }
+
+func (a *Application) halt(err error) error {
+	if a.fatal == nil {
+		a.fatal = err
+		close(a.failed)
+	}
+	return a.fatal
+}
+
+func (a *Application) Info(context.Context, *abci.RequestInfo) (*abci.ResponseInfo, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.fatal != nil {
+		return nil, a.fatal
+	}
+	info := &abci.ResponseInfo{Data: magic, AppVersion: AppVersion}
+	if a.initialized {
+		state, root := a.store.Tip()
+		info.LastBlockHeight = state.height
+		info.LastBlockAppHash = root[:]
+	}
+	return info, nil
+}
+
+func (a *Application) InitChain(_ context.Context, r *abci.RequestInitChain) (*abci.ResponseInitChain, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.fatal != nil {
+		return nil, a.fatal
+	}
+	s := a.store
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !matchesInit(a.doc, r) || s.tip.state.height != 0 || a.pending != nil {
+		return nil, utxo.ErrGenesis
+	}
+	if !a.initialized {
+		err := s.db.Update(func(tx *bolt.Tx) error {
+			if err := s.pinned(tx); err != nil {
+				return err
+			}
+			b, err := tx.CreateBucket(decisions)
+			if err != nil {
+				return err
+			}
+			return b.Put(heightKey(0), a.genesis[:])
+		})
+		if err != nil {
+			return nil, a.halt(err)
+		}
+		a.initialized = true
+	}
+	return &abci.ResponseInitChain{AppHash: bytes.Clone(a.genesis[:])}, nil
+}
+
+// trial is bounded by the block input and byte limits. Clone only the
+// accepted writes to discard partial effects from a rejected candidate.
+type trial struct {
+	state           State
+	claims          qclaims.Batch
+	remaining, size int
+}
+
+func selection(s State) trial {
+	var owners [4]utxo.Hash
+	for i, v := range s.validators {
+		owners[i] = v.Owner
+	}
+	s.height++
+	s.changes = make(map[string][]byte)
+	return trial{s, qclaims.New(s.network, s.height, owners, s.counters, s.Totals()), utxo.MaxBlockInputs, utxo.MaxBlockTxBytes}
+}
+
+func (p *trial) accept(tx *bolt.Tx, raw []byte) bool {
+	if p.remaining <= 0 || len(raw) > p.size || len(raw) > utxo.MaxTransactionBytes {
+		return false
+	}
+	next := *p
+	s := &next.state
+	s.changes = maps.Clone(p.state.changes)
+	create := func(id utxo.Hash, out []Coin) error { return s.create(tx, id, out) }
+	if bytes.HasPrefix(raw, []byte(qclaims.Magic)) {
+		o, err := next.claims.Accept(raw)
+		if err != nil || create(o.ID, []Coin{{Value: o.Value, Owner: o.Owner, First: o.First}}) != nil {
+			return false
+		}
+		next.remaining--
+	} else {
+		lookup := func(pt utxo.Outpoint) (Coin, error) {
+			raw, err := s.get(tx, coinKey(pt))
+			if err != nil {
+				return Coin{}, err
+			}
+			coin, err := decodeCoin(raw)
+			if err != nil {
+				return Coin{}, err
+			}
+			s.live, err = s.live.Sub(coin.Value)
+			return coin, err
+		}
+		spend := func(pt utxo.Outpoint) { s.changes[string(coinKey(pt))] = nil }
+		if _, err := transfer(raw, s.network, s.height, &next.remaining, lookup, spend, create); err != nil {
+			return false
+		}
+	}
+	next.size -= len(raw)
+	*p = next
+	return true
+}
+
+// view serializes a proposal against a single published checkpoint.
+func (a *Application) view(fn func(*bolt.Tx, State) error) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.fatal != nil {
+		return a.fatal
+	}
+	if !a.initialized {
+		return utxo.ErrUninitialized
+	}
+	s := a.store
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.db.View(func(tx *bolt.Tx) error {
+		if err := s.pinned(tx); err != nil {
+			return err
+		}
+		return fn(tx, s.tip.state)
+	})
+}
+
+func (a *Application) CheckTx(_ context.Context, r *abci.RequestCheckTx) (*abci.ResponseCheckTx, error) {
+	out := &abci.ResponseCheckTx{Code: 1}
+	err := a.view(func(tx *bolt.Tx, s State) error {
+		p := selection(s)
+		if r != nil && p.accept(tx, r.Tx) {
+			out.Code = 0
+		}
+		return nil
+	})
+	if errors.Is(err, utxo.ErrUninitialized) {
+		return out, nil
+	}
+	return out, err
+}
+
+func (a *Application) PrepareProposal(ctx context.Context, r *abci.RequestPrepareProposal) (*abci.ResponsePrepareProposal, error) {
+	out := &abci.ResponsePrepareProposal{}
+	err := a.view(func(tx *bolt.Tx, s State) error {
+		if r == nil || r.Height != s.height+1 || r.MaxTxBytes < 0 {
+			return errInvalid
+		}
+		p := selection(s)
+		left := r.MaxTxBytes
+		for _, raw := range r.Txs {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if p.remaining == 0 {
+				break
+			}
+			size := types.ComputeProtoSizeForTxs([]types.Tx{raw})
+			if size <= left && p.accept(tx, raw) {
+				out.Txs = append(out.Txs, raw)
+				left -= size
+			}
+		}
+		return nil
+	})
+	return out, err
+}
+
+func (a *Application) block(r *abci.RequestFinalizeBlock) (Block, error) {
+	if r == nil || r.Height < 1 || len(r.Hash) != 32 || !bytes.Equal(r.NextValidatorsHash, a.setHash) || r.DecidedLastCommit.Round < 0 || len(r.DecidedLastCommit.Votes) > 4 || (r.Height == 1 && r.DecidedLastCommit.Round != 0) {
+		return Block{}, errInvalid
+	}
+	found := false
+	for _, v := range a.doc.Validators {
+		if bytes.Equal(v.Address, r.ProposerAddress) {
+			found = true
+			break
+		}
+	}
+	if !found {
+		return Block{}, errInvalid
+	}
+	b := Block{Height: r.Height, Hash: utxo.Hash(r.Hash), Time: r.Time, Transactions: r.Txs}
+	for _, vote := range r.DecidedLastCommit.Votes {
+		if len(vote.Validator.Address) != 20 || vote.BlockIdFlag < cmt.BlockIDFlagAbsent || vote.BlockIdFlag > cmt.BlockIDFlagNil {
+			return Block{}, errInvalid
+		}
+		b.Votes = append(b.Votes, issuance.Vote{Address: [20]byte(vote.Validator.Address), Power: vote.Validator.Power, Flag: types.BlockIDFlag(vote.BlockIdFlag)})
+	}
+	return b, nil
+}
+
+func (a *Application) ProcessProposal(_ context.Context, r *abci.RequestProcessProposal) (*abci.ResponseProcessProposal, error) {
+	out := &abci.ResponseProcessProposal{Status: abci.ResponseProcessProposal_REJECT}
+	if r == nil {
+		return out, nil
+	}
+	b, err := a.block(&abci.RequestFinalizeBlock{Height: r.Height, Hash: r.Hash, Time: r.Time, NextValidatorsHash: r.NextValidatorsHash, ProposerAddress: r.ProposerAddress, Txs: r.Txs, DecidedLastCommit: r.ProposedLastCommit})
+	if err != nil {
+		return out, nil
+	}
+	err = a.view(func(tx *bolt.Tx, s State) error {
+		if _, _, err := s.execute(tx, b); err == nil {
+			out.Status = abci.ResponseProcessProposal_ACCEPT
+		}
+		return nil
+	})
+	return out, err
+}
+func (a *Application) InsertTx(context.Context, *abci.RequestInsertTx) (*abci.ResponseInsertTx, error) {
+	return &abci.ResponseInsertTx{Code: 1}, nil
+}
+func (a *Application) Query(context.Context, *abci.RequestQuery) (*abci.ResponseQuery, error) {
+	return &abci.ResponseQuery{Code: 1, Log: "unsupported QNR2 query"}, nil
+}
+func (a *Application) OfferSnapshot(context.Context, *abci.RequestOfferSnapshot) (*abci.ResponseOfferSnapshot, error) {
+	return &abci.ResponseOfferSnapshot{Result: abci.ResponseOfferSnapshot_REJECT}, nil
+}
+func (a *Application) VerifyVoteExtension(context.Context, *abci.RequestVerifyVoteExtension) (*abci.ResponseVerifyVoteExtension, error) {
+	return &abci.ResponseVerifyVoteExtension{Status: abci.ResponseVerifyVoteExtension_REJECT}, nil
+}
