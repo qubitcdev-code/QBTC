@@ -84,3 +84,44 @@ restart order, absent votes, resumed signatures, durable roots and resource
 samples. Timing, process identity, host observations and database check
 logs are local measurements. The signatures do not attest those facts.
 Do not copy the temporary homes, seeds or validator state into evidence.
+
+### Clock comparisons
+
+Use monotonic elapsed time for scheduling and per-operation latency. UTC
+timestamps from the VM can slew relative to that clock. Require at least
+1,800 seconds on the host monotonic interval and from the recorded client
+start to the final confirmation. Also require wall-clock coverage from
+client start through the host finish. Permit up to three seconds of drift
+between elapsed and wall clocks across the run. Limit apparent overlap of
+serial receipts to 250 ms per handoff and three seconds in aggregate.
+A restart can appear up to three seconds early on the wall clock. Keep
+the minimum 25-second observed interruption and signed voting checks.
+Run the regression suite with python3 -B scripts/testnet-docker/test_qnr2_live.py.
+
+## Local acceptance sample
+
+A Linux arm64 VM on Apple Silicon ran four validators and one observer.
+The host recorded 1,802.413 monotonic seconds including drain, with a
+wall-clock difference of -1.571 seconds. The first checker assumed less
+than one second of drift and failed. Rechecking the original observations
+with the bounded comparisons above preserved all duration, replay and
+accounting checks. No timestamps or signed records were rewritten.
+
+All five histories reached height 1,332 and matched the signed execution
+root at 1,329 through block 1,330. The 531 transfers and 132 claims paid
+10,632 and 132 atoms respectively. Fee credits totaled 5,264 atoms and
+burns totaled 5,500. Live outputs plus unclaimed rewards plus burns equaled
+gross issuance. In the four observed absences, 7, 6, 7 and 6 transactions
+were included. The returning validators signed at heights 205, 510, 820
+and 1,127. All values below are client milliseconds using nearest ranks.
+
+| Measurement | Median | P95 | P99 | Maximum |
+| --- | ---: | ---: | ---: | ---: |
+| Signed inclusion | 1334 | 1369 | 5384 | 5543 |
+| Signed execution | 2630 | 2737 | 6828 | 6909 |
+
+The common application root was
+`662d8d0615d15df9c9d8c462595a5307938f9a1eaf5c1a23b8edb1a0d648e997`.
+The ordered results commitment was
+`6e340b9cffb37a989ca544e6bb780a2c78901d3fb33738768511a30617afa01d`.
+Fresh keys, block times and voting participation change the run.

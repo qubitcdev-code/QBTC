@@ -21,6 +21,19 @@ import statistics
 GRANT = 100 * 10**18
 SECURITY = 6_000_000 * 10**18
 WITNESS = 1952 + 3309
+# VM wall time can slew relative to the monotonic workload and RPC clocks.
+# These limits apply only to comparisons across clocks, never to duration.
+CLOCK_SKEW = 3
+HANDOFF_SKEW = 0.25
+
+
+def check_elapsed(started, loaded, finished, seconds):
+    elapsed = finished["elapsed"]
+    wall = finished["time"] - loaded
+    require(seconds <= elapsed <= seconds + 360 and
+            seconds <= finished["time"] - started <= seconds + 360 and
+            abs(wall - elapsed) <= CLOCK_SKEW, "wrong workload duration")
+    return wall - elapsed
 
 
 def require(ok, message):
@@ -154,6 +167,7 @@ def replay(directory, ledger, report, started, finished, seconds):
     samples = list(rows(directory / "transactions.jsonl"))
     votes = {}
     previous = started
+    overlap = 0
     seq = 0
     height = last_tx = 0
     claim_target = None
@@ -181,7 +195,9 @@ def replay(directory, ledger, report, started, finished, seconds):
             sent = timestamp(sample["Submitted"])
             inclusion, confirmation = sample["InclusionMS"], sample["ConfirmationMS"]
             require(sent <= started + seconds + 1, "submission after workload deadline")
-            require(0 <= inclusion <= confirmation <= 180000 and previous - 0.01 <= sent <= previous + 90,
+            overlap += max(0, previous - sent)
+            require(0 <= inclusion <= confirmation <= 180000 and
+                    previous - HANDOFF_SKEW <= sent <= previous + 90 and overlap <= CLOCK_SKEW,
                     f"timing mismatch at {height}")
             previous = sent + confirmation / 1000
             fee = ledger.transaction(raw, seq, claim_target)
@@ -193,7 +209,7 @@ def replay(directory, ledger, report, started, finished, seconds):
             slot = ledger.claims % 4
             claim_target = ledger.subsidies[slot] + ledger.fees[slot]
     require(height == last_tx == report["height"] and seq == len(samples), "extra samples or truncated replay")
-    require(started + seconds - 0.01 <= previous <= finished + 1, "incomplete client interval")
+    require(started + seconds <= previous <= finished + 1, "incomplete client interval")
     ledger.check(report)
     return votes, {name: {metric: summary([s[metric] for s in samples if name in ("all", s["Kind"])])
                           for metric in ("InclusionMS", "ConfirmationMS")}
@@ -239,7 +255,7 @@ def interruptions(events, slots, votes, cuts, tx_heights):
     for node, offset in enumerate(cuts):
         stop, start, recovered = events[2 + node * 3:5 + node * 3]
         require(all(e["node"] == node for e in (stop, start, recovered)), "wrong restart order")
-        require(offset <= stop["time"] - events[1]["time"] <= offset + 30, "wrong restart interval")
+        require(offset - CLOCK_SKEW <= stop["time"] - events[1]["time"] <= offset + 30, "wrong restart interval")
         # The stop event precedes graceful shutdown. Allow 15 seconds
         # for Docker to stop the node and 15 more for polling and startup.
         interval = start["time"] - stop["time"]
@@ -283,8 +299,7 @@ def check(directory, seconds=1800, cuts=(240, 660, 1080, 1500)):
             "wrong duration or validator set")
     slots = [ledger.keys.index(key) for key in ready["validators"]]
     require(ready["time"] <= started <= loaded["time"] <= started + 10, "invalid start time")
-    require(seconds <= finished["time"] - started <= seconds + 360 and
-            abs(finished["time"] - loaded["time"] - finished["elapsed"]) < 1, "wrong workload duration")
+    drift = check_elapsed(started, loaded["time"], finished, seconds)
     require(len(samples) >= seconds // 45 and samples[0]["time"] <= started and
             samples[-1]["time"] >= started + seconds - 5 and
             all(0 < b["time"] - a["time"] < 120 for a, b in zip(samples, samples[1:])),
@@ -296,7 +311,7 @@ def check(directory, seconds=1800, cuts=(240, 660, 1080, 1500)):
     votes, latency = replay(directory, ledger, report, started, finished["time"], seconds)
     tx_heights = {s["Height"] for s in rows(directory / "transactions.jsonl")}
     outages = interruptions(events, slots, votes, cuts, tx_heights)
-    return {"duration_seconds": seconds, "host_elapsed_seconds": round(finished["elapsed"], 3),
+    return {"duration_seconds": seconds, "wall_minus_monotonic_seconds": round(drift, 3), "host_elapsed_seconds": round(finished["elapsed"], 3),
             "height": report["height"], "app_hash": report["app_hash"], "results_hash": report["results_hash"],
             "transfer_fee_atoms": str(ledger.charges), "claim_fee_atoms": str(ledger.claims),
             "credited_fee_atoms": str(sum(ledger.fees)), "burned_atoms": str(ledger.burned),

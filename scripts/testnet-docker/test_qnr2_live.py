@@ -3,7 +3,7 @@
 import copy
 import unittest
 
-from check_qnr2_live import GRANT, Ledger, WITNESS, interruptions, summary
+from check_qnr2_live import GRANT, Ledger, WITNESS, check_elapsed, interruptions, summary
 
 
 class Acceptance(unittest.TestCase):
@@ -17,6 +17,19 @@ class Acceptance(unittest.TestCase):
 
     def check(self):
         return interruptions(self.events, [2, 1, 3, 0], self.votes, [240], self.receipts)
+
+    def test_monotonic_duration(self):
+        self.assertEqual(check_elapsed(0, 1, {"elapsed": 1802, "time": 1801}, 1800), -2)
+        for elapsed, wall in [(1799.99, 1801), (1800, 1799), (1805, 1801)]:
+            with self.assertRaises(ValueError):
+                check_elapsed(0, 1, {"elapsed": elapsed, "time": wall}, 1800)
+
+    def test_restart_clock_skew(self):
+        self.events[2]["time"] = 239
+        self.check()
+        self.events[2]["time"] = 236
+        with self.assertRaises(ValueError):
+            self.check()
 
     def test_absence(self):
         outage, = self.check()
