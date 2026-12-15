@@ -95,3 +95,27 @@ The offline check assumes an initialized application, one outstanding block,
 retained responses and exclusive access. Live startup integration and Docker
 validator and observer recovery remain separate checks. No production crash
 controls are introduced.
+
+## Signed supply audit
+
+Run the offline verifier tests with the race detector.
+
+```sh
+go test -race -count=1 -v -run '^(TestSignedSupplyAudit|TestSignedWrongSuccessor|TestAuditRejectsIncompleteHistory)$' ./internal/nativelab
+```
+
+Replay starts from the trusted binary manifest and uses the native state
+transition without opening the replica journal. It checks the signed block,
+full parent ID, embedded votes, time and ordered results at each step.
+A report at H requires a signed block H+1. Its balances include locked coins.
+All amounts are strings of atoms, with 10^18 atoms per QBTC. The six issued
+amounts cover mining, quizzes, validator security, treasury, contributors
+and the inactive reserve. Rewards use the original validator slot order.
+
+At height 3 the signed fixture has 1426002993465584 atoms of gross issuance,
+1426002993465581 outstanding and 3 burned. The first three validators each
+earned 475334331155161 atoms. The fourth earned zero. Adding its valid vote
+to the separate RPC commit leaves the signed history and report unchanged.
+The tests round-trip CometBFT JSON and exercise a noncanonical latest commit.
+They reject inconsistent signed successors and incomplete responses.
+Live RPC collection and cross-replica comparison require a separate run.
