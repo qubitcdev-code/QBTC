@@ -38,6 +38,7 @@ class NativeTests(unittest.TestCase):
         self.control = self.stack.enter_context(patch.object(native, "docker"))
         self.lab.ready = lambda target, *args: target
         self.lab.check_containers = lambda: None
+        self.verified = []
         self.lab.report = self.report
         self.lab.provision(self.stack)
 
@@ -57,6 +58,26 @@ class NativeTests(unittest.TestCase):
                     (home / "qnr1.json").write_text(json.dumps({"Validator": self.keys[self.order[i]].hex()}))
             (self.lab.homes / "grant.wallet").write_text("never export this")
             return b"test"
+        if args[1] in ("report", "verify"):
+            height = args[args.index("--height") + 1]
+            archive = args[args.index("--archive") + 1]
+            if args[1] == "report":
+                endpoint = args[args.index("--rpc") + 1]
+                node = self.lab.addresses.index(endpoint.removeprefix("http://"))
+                raw = self.lab.report(node, height)
+                with archive.open("xb") as f:
+                    f.write(raw)
+                return raw
+            self.assertNotIn("--rpc", args)
+            self.assertNotIn("--docker-subnet", args)
+            self.assertEqual(args[args.index("--genesis") + 1], self.lab.genesis)
+            self.assertEqual(json.loads(archive.read_bytes())["height"], height)
+            at = args[args.index("--at") + 1] if "--at" in args else None
+            self.verified.append((archive.name, at))
+            if at:
+                self.assertEqual(archive.name, f"node4-{height}.qnr1")
+                return self.report(4, at)
+            return archive.read_bytes()
         self.assertEqual(args[1], "spend")
         index = len(self.lab.payments)
         self.assertEqual(args[args.index("--wallet") + 1].name, ["grant.wallet", "reward0.wallet"][index])
@@ -96,8 +117,163 @@ class NativeTests(unittest.TestCase):
             self.assertEqual((self.lab.evidence / f"node{i}.json").read_bytes(), self.report(i, result["height"]))
         self.assertEqual(len(json.loads((self.lab.evidence / "outage.json").read_text())), 2)
         for path in self.lab.evidence.iterdir():
+            if path.is_dir():
+                self.assertEqual(path.name, "archives")
+                continue
             self.assertEqual(path.suffix, ".json")
             self.assertNotIn("never export this", path.read_text())
+
+    def prepared(self):
+        result = self.lab.exercise()
+        self.evidence = self.lab.evidence
+        self.archive = self.evidence / "archives"
+        native.save(self.evidence / "result.json", result)
+        self.control.reset_mock()
+        return result
+
+    def verify(self, pin=None, height=14):
+        return native.verify_evidence(self.lab.binary, self.evidence, pin or self.lab.genesis_sha256, height)
+
+    def test_offline_replay_and_final_chain(self):
+        result = self.prepared()
+        self.assertEqual(self.verify(), 10)
+        self.control.assert_not_called()
+        self.assertEqual({name for name, at in self.verified if not at}, set(result["archives"]))
+        self.assertEqual([at for _, at in self.verified if at], [4, 6, 9, 10, 11])
+        self.assertEqual({f"node{i}-14.qnr1" for i in range(5)},
+                         {n for n in result["archives"] if n.endswith("-14.qnr1")})
+
+    def test_verify_command_has_no_live_dependencies(self):
+        self.prepared()
+        self.lab.binary.write_bytes(b"fake")
+        args = ["native.py", "--binary", str(self.lab.binary), "--verify-evidence", str(self.evidence),
+                "--genesis-sha256", self.lab.genesis_sha256, "--height", "14"]
+        with patch("sys.argv", args), patch.object(native.signal, "signal"), patch.object(native.os, "umask"):
+            native.main()
+        self.assertEqual(len(self.verified), 15)
+        self.control.assert_not_called()
+
+    def test_failure_after_cleanup_does_not_publish_result(self):
+        self.lab.binary.write_bytes(b"fake")
+        evidence = self.root / "new"
+        revision = "1" * 40
+        args = ["native.py", "--binary", str(self.lab.binary), "--evidence", str(evidence),
+                "--subnet", str(self.lab.network), "--revision", revision]
+
+        def reject(binary, directory, pin, height, result):
+            self.assertFalse(lab.work.exists())
+            self.assertFalse((directory / "result.json").exists())
+            raise ValueError("offline rejection")
+
+        with ExitStack() as stack:
+            stack.enter_context(patch("sys.argv", args))
+            stack.enter_context(patch.object(native.signal, "signal"))
+            stack.enter_context(patch.object(native.os, "umask"))
+            stack.enter_context(patch.object(native, "run", return_value=revision.encode()))
+            stack.enter_context(patch.object(native, "verify_evidence", reject))
+            mock = stack.enter_context(patch.object(native, "Rehearsal"))
+            lab = mock.return_value
+            lab.execute.return_value = {"height": 14}
+
+            def build(binary, subnet, work, directory):
+                lab.work = work
+                return lab
+
+            mock.side_effect = build
+            with self.assertRaisesRegex(ValueError, "offline rejection"):
+                native.main()
+        lab.execute.assert_called_once_with()
+        self.assertFalse((evidence / "result.json").exists())
+
+    def test_untrusted_pins(self):
+        self.prepared()
+        with self.assertRaisesRegex(ValueError, "genesis digest"):
+            self.verify(pin="00" * 32)
+        with self.assertRaisesRegex(ValueError, "final height"):
+            self.verify(height=13)
+        self.assertFalse(self.verified)
+
+    def test_missing_or_changed_archive(self):
+        self.prepared()
+        path = self.archive / "node2-14.qnr1"
+        path.write_bytes(b"changed")
+        with self.assertRaisesRegex(ValueError, "damaged archive"):
+            self.verify()
+        path.unlink()
+        with self.assertRaisesRegex(ValueError, "regular file"):
+            self.verify()
+
+    def test_omitted_checkpoint(self):
+        self.prepared()
+        path = self.evidence / "outage.json"
+        native.save(path, json.loads(path.read_bytes())[1:])
+        with self.assertRaisesRegex(ValueError, "incomplete outage"):
+            self.verify()
+
+    def test_final_report_must_be_byte_identical(self):
+        self.prepared()
+        path = self.evidence / "node3.json"
+        path.write_bytes(path.read_bytes() + b"\n")
+        with self.assertRaisesRegex(ValueError, "final report bytes differ for node3"):
+            self.verify()
+
+    def test_normalized_checkpoints_preserve_json_types(self):
+        self.prepared()
+        self.assertNotEqual(native.canonical({"key": True}), native.canonical({"key": 1}))
+        for name in ("grant", "outage-start", "outage", "rejoined"):
+            path = self.evidence / (name + ".json")
+            path.write_text(json.dumps(json.loads(path.read_bytes()), sort_keys=True, separators=(",", ":")))
+        self.assertEqual(self.verify(), 10)
+        for name in ("grant", "outage-start", "rejoined"):
+            path = self.evidence / (name + ".json")
+            original = path.read_bytes()
+            report = json.loads(original)
+            report["height"] = float(report["height"])
+            native.save(path, report)
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, "offline report mismatch"):
+                self.verify()
+            path.write_bytes(original)
+
+    def test_duplicate_checkpoint_keys(self):
+        self.prepared()
+        path = self.evidence / "grant.json"
+        path.write_bytes(b'{"height":4,' + path.read_bytes()[1:])
+        with self.assertRaisesRegex(ValueError, "duplicate evidence field"):
+            self.verify()
+
+    def test_wrong_saved_report(self):
+        self.prepared()
+        path = self.evidence / "reward0.json"
+        native.save(path, dict(json.loads(path.read_bytes()), block_hash="ee" * 32))
+        with self.assertRaisesRegex(ValueError, "offline report mismatch"):
+            self.verify()
+
+    def test_forked_observer_checkpoint(self):
+        result = self.prepared()
+        path = self.archive / "node4-4.qnr1"
+        changed = dict(json.loads(path.read_bytes()), app_hash="ab" * 32)
+        native.save(path, changed)
+        native.save(self.evidence / "grant.json", changed)
+        result["archives"][path.name] = native.digest(path)
+        native.save(self.evidence / "result.json", result)
+        with self.assertRaisesRegex(ValueError, "differs from final observer history"):
+            self.verify()
+
+    def test_omitted_endpoint(self):
+        result = self.prepared()
+        name = "node1-14.qnr1"
+        del result["archives"][name]
+        (self.archive / name).unlink()
+        native.save(self.evidence / "result.json", result)
+        with self.assertRaisesRegex(ValueError, "missing or damaged archive"):
+            self.verify()
+
+    def test_relabelled_payment(self):
+        result = self.prepared()
+        result["payments"][1]["amount"] = "8"
+        native.save(self.evidence / "result.json", result)
+        with self.assertRaisesRegex(ValueError, "owner balances"):
+            self.verify()
 
     def reject_change(self, change, message):
         def altered(node, height):

@@ -48,12 +48,12 @@ func run(ctx context.Context, args []string) error {
 			}
 			_, err := fmt.Fprintln(os.Stdout, revision)
 			return err
-		case "report", "spend":
+		case "report", "spend", "verify":
 			return reportCommand(ctx, args[0], args[1:], os.Stdout)
 		}
 	}
 	if len(args) == 0 || (args[0] != "init" && args[0] != "start") {
-		return errors.New("usage: qbtc-nativelab init|start|report|spend|revision --experimental [options]")
+		return errors.New("usage: qbtc-nativelab init|start|report|verify|spend|revision --experimental [options]")
 	}
 	flags := flag.NewFlagSet(args[0], flag.ContinueOnError)
 	opt := flags.Bool("experimental", false, "enable disposable QNR1 network")
