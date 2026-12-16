@@ -7,8 +7,51 @@ import (
 
 	db "github.com/cometbft/cometbft-db"
 	ctypes "github.com/cometbft/cometbft/rpc/core/types"
+	"github.com/cometbft/cometbft/store"
+	"github.com/cometbft/cometbft/types"
 	utxo "github.com/qubitcdev-code/QBTC"
 )
+
+func TestStoppedBlockHistory(t *testing.T) {
+	for _, mode := range []string{"complete", "missing part", "wrong part root", "malformed part"} {
+		t.Run(mode, func(t *testing.T) {
+			dir := t.TempDir()
+			// A single retained block spans two parts. Its metadata and
+			// first part can both survive an incomplete write or restore.
+			block := types.MakeBlock(1, []types.Tx{make(types.Tx, types.BlockPartSizeBytes)}, &types.Commit{}, nil)
+			block.ProposerAddress = make([]byte, 20)
+			block.ValidatorsHash = make([]byte, 32)
+			parts, err := block.MakePartSet(types.BlockPartSizeBytes)
+			must(t, err)
+			if parts.Total() != 2 {
+				t.Fatal("expected a two-part block")
+			}
+			meta := types.NewBlockMeta(block, parts)
+			handle, err := db.NewGoLevelDB("blockstore", dir)
+			must(t, err)
+			blocks := store.NewBlockStore(handle)
+			blocks.SaveBlock(block, parts, &types.Commit{Height: 1, BlockID: meta.BlockID})
+			switch mode {
+			case "missing part":
+				must(t, handle.DeleteSync([]byte("P:1:1")))
+			case "wrong part root":
+				meta.BlockID.PartSetHeader.Hash[0] ^= 1
+				raw, err := meta.ToProto().Marshal()
+				must(t, err)
+				must(t, handle.SetSync([]byte("H:1"), raw))
+			case "malformed part":
+				must(t, handle.SetSync([]byte("P:1:1"), []byte{0xff}))
+			}
+			must(t, blocks.Close())
+			err = history(dir)
+			if mode == "complete" {
+				must(t, err)
+			} else if err == nil {
+				t.Fatal("accepted incomplete or inconsistent block history")
+			}
+		})
+	}
+}
 
 func TestRetainedPartKeys(t *testing.T) {
 	mem := db.NewMemDB()

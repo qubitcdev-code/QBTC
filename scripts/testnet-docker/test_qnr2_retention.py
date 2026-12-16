@@ -81,6 +81,10 @@ class RetentionChecks(unittest.TestCase):
         row["bytes"]["tx_index.db"] = 4096
         with self.assertRaises(RuntimeError):
             validate_store(row, signed, False)
+        row = store(1, 100)
+        del row["bytes"]["tx_index.db"]
+        with self.assertRaisesRegex(RuntimeError, "incomplete observer archive"):
+            validate_store(row, signed, True)
         for name in store(1, 100)["bytes"]:
             row = store(1, 100)
             row["bytes"][name] = 0
@@ -208,6 +212,35 @@ class Observations(unittest.TestCase):
         write_rows(path, events)
         with self.assertRaisesRegex(RuntimeError, "missing disk samples"):
             verify(self.directory)
+
+    def test_missing_middle_store(self):
+        path = self.directory / "events.jsonl"
+        events = list(rows(path))
+        samples = [e["stores"] for e in events if e["kind"] == "stats"]
+        del samples[len(samples)//2][2]["state.db"]
+        write_rows(path, events)
+        with self.assertRaisesRegex(RuntimeError, "incomplete disk sample"):
+            verify(self.directory)
+
+    def test_storage_growth_and_peak(self):
+        path = self.directory / "events.jsonl"
+        events = list(rows(path))
+        samples = [e["stores"][2] for e in events if e["kind"] == "stats"]
+        samples[0]["cs.wal"] = 8192
+        samples[1]["cs.wal"] = 16384
+        samples[-1]["qnr2.db"] = 12288
+        write_rows(path, events)
+        path = self.directory / "history.json"
+        history = json.loads(path.read_text())
+        history["stores"][2]["bytes"]["qnr2.db"] = 12288
+        path.write_text(json.dumps(history))
+        stores = verify(self.directory)["stores"]
+        self.assertEqual(stores[2]["initial_bytes"], samples[0])
+        self.assertEqual(stores[2]["growth_bytes"],
+                         {"cs.wal": -4096, "qnr2.db": 8192, "blockstore.db": 0, "state.db": 0})
+        # The WAL and ledger reach their respective maxima at different times.
+        self.assertEqual(stores[2]["peak_sampled_bytes"], 16384 + 3 * 4096)
+        self.assertEqual(stores[4]["peak_sampled_bytes"], 5 * 4096)
 
     def test_unconfirmed_outage(self):
         path = self.directory / "history.json"

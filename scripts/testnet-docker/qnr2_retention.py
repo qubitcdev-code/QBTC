@@ -17,6 +17,7 @@ from qnr2_live import docker, require, run
 SECONDS = 900
 CUTS = (400, 465, 530, 595)
 DOWNTIMES = (20, 20, 20, 240)
+REQUIRED_STORES = {"cs.wal", "qnr2.db", "blockstore.db", "state.db"}
 
 
 def sealed(root, index):
@@ -61,10 +62,10 @@ def validate_store(store, signed, archive):
     first, tip = store["base"], store["tip"]
     count = tip - first + 1
     require(tip >= len(signed) >= first >= 1 and len(store["hashes"]) == count, "wrong retained heights")
-    require(all(store["bytes"].get(name, 0) > 0 for name in ("cs.wal", "qnr2.db", "blockstore.db", "state.db")),
+    require(all(store["bytes"].get(name, 0) > 0 for name in REQUIRED_STORES),
             "missing store allocation")
     if archive:
-        require(first == 1 and store["bytes"]["tx_index.db"] > 0, "incomplete observer archive")
+        require(first == 1 and store["bytes"].get("tx_index.db", 0) > 0, "incomplete observer archive")
     else:
         require(first > 1 and first % 16 == 1 and 64 <= count <= 79, "wrong pruning boundary")
         require("tx_index.db" not in store["bytes"], "unexpected validator index")
@@ -95,8 +96,7 @@ def storage_growth(events, stores):
         first = samples[0][i]
         require(all(all(type(n) is int and n >= 0 for n in s[i].values()) for s in samples),
                 "bad disk allocation")
-        require(all(name in first for name in ("blockstore.db", "cs.wal", "qnr2.db", "state.db")),
-                "incomplete disk baseline")
+        require(all(REQUIRED_STORES <= s[i].keys() for s in samples), "incomplete disk sample")
         require(all(("tx_index.db" in s[i]) == (i == 4) for s in samples), "unexpected live index")
         store["initial_bytes"] = first
         store["growth_bytes"] = {k: v - first.get(k, 0) for k, v in store["bytes"].items()}
