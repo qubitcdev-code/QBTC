@@ -178,6 +178,16 @@ The test starts four independent CometBFT processes with disposable keys, separa
 
 Use the [18-decimal acceptance instructions](docs/testing/devnet-v2-precision.md) for a same-height comparison after binary validator recovery. Use the [four-validator matrix](docs/testing/devnet-quorum-matrix.md) for all individual outages and quorum-loss pairs. The [devnet acceptance plan](docs/testing/devnet-acceptance-v0.1.md) defines the evidence and independent operator gates for the testnet.
 
+## Experimental QNR2 lab
+
+Use [fresh QNR2 homes](docs/testing/qnr2-node.md) on one private host. The lab runs four equal validators and one non-signing observer. It has a separate manifest and state format. Keep the existing wire v2 testnet and its keys separate.
+
+- [Bound recent validator history](docs/testing/qnr2-retention.md) and verify recovery after downtime beyond the retained window. Preserve the archive and plan capacity for the remaining ledger history.
+- [Measure sustained signed transfers](docs/testing/qnr2-sustained.md) on a disposable Docker bridge. The optional throughput setting changes local block timing. Results describe one test host.
+- [Run the light wallet](docs/testing/qnr2-wallet.md) against the archive. Pin the manifest separately and verify [outpoint proofs and receipts](docs/protocol/qnr2-wallet.md). The loopback API accepts signed transfers and reports balances for supplied outpoints only.
+
+These experiments do not activate a public network or issue mainnet assets.
+
 ## Participate
 
 Use Issues for reproducible bugs and scoped proposals, and pull requests for changes. Read [CONTRIBUTING.md](CONTRIBUTING.md), [GOVERNANCE.md](GOVERNANCE.md), and [MAINTAINERS.md](MAINTAINERS.md) before contributing. Follow [SECURITY.md](SECURITY.md) for sensitive vulnerability reports.
