@@ -285,9 +285,6 @@ func (a *Application) ProcessProposal(_ context.Context, r *abci.RequestProcessP
 func (a *Application) InsertTx(context.Context, *abci.RequestInsertTx) (*abci.ResponseInsertTx, error) {
 	return &abci.ResponseInsertTx{Code: 1}, nil
 }
-func (a *Application) Query(context.Context, *abci.RequestQuery) (*abci.ResponseQuery, error) {
-	return &abci.ResponseQuery{Code: 1, Log: "unsupported QNR2 query"}, nil
-}
 func (a *Application) OfferSnapshot(context.Context, *abci.RequestOfferSnapshot) (*abci.ResponseOfferSnapshot, error) {
 	return &abci.ResponseOfferSnapshot{Result: abci.ResponseOfferSnapshot_REJECT}, nil
 }
