@@ -117,6 +117,8 @@ func (w *workload) next(db *qledger.Store) ([]byte, error) {
 }
 
 type sample struct {
+	SentNS                      *int64 `json:",omitempty"`
+	ConfirmedNS                 *int64 `json:",omitempty"`
 	SignedAfter                 int64  `json:",omitempty"`
 	SentMS                      *int64 `json:",omitempty"`
 	Kind                        string
@@ -206,15 +208,22 @@ func (r *replay) live(dir string, args []string, mode string) ([]byte, error) {
 		if err != nil {
 			return nil, fmt.Errorf("height %d: %w", h, err)
 		}
+		// Use the same instant for the signed confirmation and the
+		// deadline decision. Console timestamps can slew in a VM.
+		observed := time.Now()
 		if rec.Height != 0 {
-			rec.ConfirmationMS = time.Since(sent).Milliseconds()
+			rec.ConfirmationMS = observed.Sub(sent).Milliseconds()
+			if mode == "retention" {
+				ns := observed.Sub(start).Nanoseconds()
+				rec.ConfirmedNS = &ns
+			}
 			if err = json.NewEncoder(stats).Encode(rec); err != nil {
 				return nil, err
 			}
 			rec = sample{}
 			pending = nil
 		}
-		if !start.IsZero() && time.Since(start) >= duration && pending == nil {
+		if !start.IsZero() && observed.Sub(start) >= duration && pending == nil {
 			if len(b.Transactions) != 0 {
 				return nil, mismatch
 			}
@@ -271,6 +280,10 @@ func (r *replay) live(dir string, args []string, mode string) ([]byte, error) {
 			sent = time.Now()
 			hash := sha256.Sum256(pending)
 			rec = sample{Kind: "transfer", Hash: hex.EncodeToString(hash[:]), Submitted: sent.UTC()}
+			if mode == "retention" {
+				offset := sent.Sub(start).Nanoseconds()
+				rec.SentNS = &offset
+			}
 			if soak {
 				offset := sent.Sub(start).Milliseconds()
 				rec.SentMS = &offset

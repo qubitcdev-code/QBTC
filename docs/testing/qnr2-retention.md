@@ -14,13 +14,21 @@ Keep each offline for at least 20 seconds and the last for at least
 240 seconds. Require a gap beyond the validators' complete block window
 for the last interruption. Keep the observer online throughout. Require
 continued execution, subsequent voting and transfers after recovery.
+Use monotonic nanoseconds since the start of the driver's offer period for
+each send and authenticated confirmation. Require nonoverlapping transfers,
+exact agreement with the reported millisecond confirmations after truncation,
+and a final confirmation at or beyond 900 seconds. The independent harness
+must also observe at least 900 seconds. Compare wall timestamps separately
+with the live workload's clock drift limit. Never subtract drift from the
+required monotonic duration.
 Record sealed WAL sizes and SHA-256 digests while stopped and after recovery. Require removal
 of an old prefix and preservation of the latest sealed file on each restart.
 
 After shutdown check the five historical roots at the same signed execution
-height, each surviving full block against the signed history through that
-height, and the absence of pruned block bodies. Open the block stores
-read-only. Require 64 to 79 recent full blocks per validator and all
+height H, each surviving full block against the signed history through
+H+1 and the absence of pruned block bodies. Compare all overlapping hashes
+from the later local tails as a consistency check. This comparison alone
+does not establish finality. Open the block stores read-only. Require 64 to 79 recent full blocks per validator and all
 blocks on the observer, with the transaction index only on the observer.
 Record the initial allocation and sample the five stores along with resource
 measurements during the run. Report the growth in allocated bytes from the

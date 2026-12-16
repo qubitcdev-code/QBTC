@@ -163,10 +163,11 @@ class Ledger:
                 "transaction count mismatch")
 
 
-def replay(directory, ledger, report, started, finished, seconds, alternate=False):
+def replay(directory, ledger, report, started, finished, seconds, retention=False):
     samples = list(rows(directory / "transactions.jsonl"))
     votes = {}
     previous = started
+    confirmed_ns = 0
     overlap = 0
     seq = 0
     height = last_tx = 0
@@ -194,7 +195,16 @@ def replay(directory, ledger, report, started, finished, seconds, alternate=Fals
                     sample["Hash"] == sha256(raw).hexdigest(), f"receipt mismatch at {height}")
             sent = timestamp(sample["Submitted"])
             inclusion, confirmation = sample["InclusionMS"], sample["ConfirmationMS"]
-            require(sent <= started + seconds + 1, "submission after workload deadline")
+            if retention:
+                offset, current = sample.get("SentNS"), sample.get("ConfirmedNS")
+                require(type(offset) is int and type(current) is int and
+                        confirmed_ns <= offset <= current and offset <= (seconds+1) * 10**9 and
+                        (current - offset) // 10**6 == confirmation and
+                        abs(sent - started - offset / 10**9) <= CLOCK_SKEW,
+                        f"invalid monotonic timing at {height}")
+                confirmed_ns = current
+            else:
+                require(sent <= started + seconds + 1, "submission after workload deadline")
             overlap += max(0, previous - sent)
             require(0 <= inclusion <= confirmation <= 180000 and
                     previous - HANDOFF_SKEW <= sent <= previous + 90 and overlap <= CLOCK_SKEW,
@@ -207,7 +217,7 @@ def replay(directory, ledger, report, started, finished, seconds, alternate=Fals
             # Sign immediately after the previous operation's successor.
             # Empty blocks during a delayed inclusion do not change that target.
             slot = ledger.claims % 4
-            if alternate:
+            if retention:
                 for _ in range(4):
                     if ledger.subsidies[slot] + ledger.fees[slot] > ledger.redeemed[slot] + 1:
                         break
@@ -215,7 +225,11 @@ def replay(directory, ledger, report, started, finished, seconds, alternate=Fals
             claim_slot = slot
             claim_target = ledger.subsidies[slot] + ledger.fees[slot]
     require(height == last_tx == report["height"] and seq == len(samples), "extra samples or truncated replay")
-    require(started + seconds <= previous <= finished + 1, "incomplete client interval")
+    if retention:
+        require(seconds * 10**9 <= confirmed_ns <= (seconds+180) * 10**9 and
+                previous <= finished + CLOCK_SKEW, "incomplete monotonic client interval")
+    else:
+        require(started + seconds <= previous <= finished + 1, "incomplete client interval")
     ledger.check(report)
     return votes, {name: {metric: summary([s[metric] for s in samples if name in ("all", s["Kind"])])
                           for metric in ("InclusionMS", "ConfirmationMS")}

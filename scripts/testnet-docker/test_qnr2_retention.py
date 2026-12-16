@@ -168,6 +168,7 @@ def rehearsal(directory):
             raw, kind, fee = operation(ledger, h//2)
             txs.append(base64.b64encode(raw).decode())
             samples.append(dict(Height=h, Submitted=utc(h-2), InclusionMS=1000, ConfirmationMS=2000,
+                                SentNS=(h-2)*10**9, ConfirmedNS=h*10**9,
                                 Hash=sha256(raw).hexdigest(), Kind=kind))
         ledger.advance(utc(h-1), flags, fee)
         block = dict(header=dict(height=str(h), time=utc(h-1), chain_id=ledger.chain),
@@ -204,6 +205,40 @@ class Observations(unittest.TestCase):
         self.assertEqual([r["wal_reclaimed_bytes"] for r in result["restarts"]], [100]*4)
         self.assertEqual(result["stores"][4]["base"], 1)
         self.assertGreater(result["restarts"][3]["absent_decisions"], 79)
+
+    def test_overlapping_tail(self):
+        path = self.directory / "history.json"
+        history = json.loads(path.read_text())
+        for value, error in (("0"*64, "local block hash disagreement"), ("0", "invalid local block hash")):
+            history["stores"][2]["hashes"][-1] = value
+            path.write_text(json.dumps(history))
+            with self.subTest(value=value), self.assertRaisesRegex(RuntimeError, error):
+                verify(self.directory)
+
+    def test_monotonic_deadline(self):
+        path = self.directory / "transactions.jsonl"
+        samples = list(rows(path))
+        # Host wall time can lag a monotonic 900-second run by 180 ms.
+        samples[-1]["Submitted"] = datetime.fromtimestamp(SECONDS-2.18, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+        write_rows(path, samples)
+        verify(self.directory)
+        # Even one nanosecond short fails, irrespective of wall time.
+        samples[-1]["Submitted"] = datetime.fromtimestamp(SECONDS-2, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        samples[-1]["ConfirmedNS"] -= 1
+        samples[-1]["ConfirmationMS"] -= 1
+        write_rows(path, samples)
+        with self.assertRaisesRegex(ValueError, "incomplete monotonic"):
+            verify(self.directory)
+
+    def test_receipt_clock(self):
+        path = self.directory / "transactions.jsonl"
+        samples = list(rows(path))
+        for change in (dict(SentNS=None), dict(SentNS=True), dict(SentNS=1),
+                       dict(ConfirmedNS=None), dict(ConfirmedNS=10**13)):
+            altered = dict(samples[1], **change)
+            write_rows(path, samples[:1] + [altered] + samples[2:])
+            with self.subTest(change=change), self.assertRaisesRegex(ValueError, "monotonic timing"):
+                verify(self.directory)
 
     def test_missing_storage_sample(self):
         path = self.directory / "events.jsonl"

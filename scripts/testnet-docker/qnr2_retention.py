@@ -60,6 +60,10 @@ def reclaimed(before, after):
 
 def validate_store(store, signed, archive):
     first, tip = store["base"], store["tip"]
+    require(type(first) is int and type(tip) is int and 1 <= first <= tip <= 100000,
+            "invalid inventory bounds")
+    require(type(store["bytes"]) is dict and all(type(size) is int and size >= 0
+                                                for size in store["bytes"].values()), "invalid store allocation")
     count = tip - first + 1
     require(tip >= len(signed) >= first >= 1 and len(store["hashes"]) == count, "wrong retained heights")
     require(all(store["bytes"].get(name, 0) > 0 for name in REQUIRED_STORES),
@@ -71,6 +75,16 @@ def validate_store(store, signed, archive):
         require("tx_index.db" not in store["bytes"], "unexpected validator index")
     require(store["hashes"][:len(signed)-first+1] == signed[first-1:], "block hash mismatch")
     return dict(base=first, tip=tip, count=count, bytes=store["bytes"])
+
+
+def check_overlap(stores):
+    # Signed evidence stops at H+1. Compare all later overlapping local
+    # blocks as well, even if some engines stopped a few heights earlier.
+    seen = {}
+    for store in stores:
+        for height, value in enumerate(store["hashes"], store["base"]):
+            require(type(value) is str and re.fullmatch("[0-9a-f]{64}", value), "invalid local block hash")
+            require(seen.setdefault(height, value) == value, "local block hash disagreement")
 
 
 def allocation(path, active):
@@ -147,6 +161,7 @@ def verify(directory):
     signed.append(successor["Commit"]["block_id"]["hash"].lower())
     require(len(history["stores"]) == 5 and len(history["stops"]) == 4, "missing storage measurements")
     metrics["stores"] = [validate_store(store, signed, i == 4) for i, store in enumerate(history["stores"])]
+    check_overlap(history["stores"])
     events = list(rows(directory / "events.jsonl"))
     storage_growth(events, metrics["stores"])
     replicas = [e for e in events if e["kind"] == "replica"]
