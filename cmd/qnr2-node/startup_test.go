@@ -20,7 +20,7 @@ func TestQNR2Bootstrap(t *testing.T) {
 		}
 	}
 	root := filepath.Join(t.TempDir(), "lab")
-	_, err := initialize(root, 28656, 1)
+	_, err := initialize(root, 28656, 1, false)
 	must(err)
 	raw, err := os.ReadFile(filepath.Join(root, "node0", "config", "genesis.json"))
 	must(err)

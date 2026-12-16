@@ -104,9 +104,9 @@ class Ledger:
         self.redeemed = [0] * 4
         self.burned = self.charges = self.transfers = self.claims = 0
 
-    def transaction(self, raw, seq, claim_target=None):
+    def transaction(self, raw, seq, claim_target=None, claim_slot=None):
         if seq % 5 == 0:
-            slot = self.claims % 4
+            slot = self.claims % 4 if claim_slot is None else claim_slot
             require(len(raw) == 69 + WITNESS and raw[:37] == b"QRC2" + self.network + bytes([slot]),
                     f"claim order at transaction {seq}")
             old, target = (int.from_bytes(raw[j:j + 16], "little") for j in (37, 53))
@@ -163,14 +163,15 @@ class Ledger:
                 "transaction count mismatch")
 
 
-def replay(directory, ledger, report, started, finished, seconds):
+def replay(directory, ledger, report, started, finished, seconds, retention=False):
     samples = list(rows(directory / "transactions.jsonl"))
     votes = {}
     previous = started
+    confirmed_ns = 0
     overlap = 0
     seq = 0
     height = last_tx = 0
-    claim_target = None
+    claim_slot = claim_target = None
     for height, item in enumerate(rows(directory / "blocks.jsonl"), 1):
         block = item["Block"]
         header = block["header"]
@@ -194,22 +195,41 @@ def replay(directory, ledger, report, started, finished, seconds):
                     sample["Hash"] == sha256(raw).hexdigest(), f"receipt mismatch at {height}")
             sent = timestamp(sample["Submitted"])
             inclusion, confirmation = sample["InclusionMS"], sample["ConfirmationMS"]
-            require(sent <= started + seconds + 1, "submission after workload deadline")
+            if retention:
+                offset, current = sample.get("SentNS"), sample.get("ConfirmedNS")
+                require(type(offset) is int and type(current) is int and
+                        confirmed_ns <= offset <= current and offset <= (seconds+1) * 10**9 and
+                        (current - offset) // 10**6 == confirmation and
+                        abs(sent - started - offset / 10**9) <= CLOCK_SKEW,
+                        f"invalid monotonic timing at {height}")
+                confirmed_ns = current
+            else:
+                require(sent <= started + seconds + 1, "submission after workload deadline")
             overlap += max(0, previous - sent)
             require(0 <= inclusion <= confirmation <= 180000 and
                     previous - HANDOFF_SKEW <= sent <= previous + 90 and overlap <= CLOCK_SKEW,
                     f"timing mismatch at {height}")
             previous = sent + confirmation / 1000
-            fee = ledger.transaction(raw, seq, claim_target)
+            fee = ledger.transaction(raw, seq, claim_target, claim_slot)
             claim_target = None
         ledger.advance(header["time"], flags, fee)
         if height == last_tx + 1 and seq % 5 == 4:
             # Sign immediately after the previous operation's successor.
             # Empty blocks during a delayed inclusion do not change that target.
             slot = ledger.claims % 4
+            if retention:
+                for _ in range(4):
+                    if ledger.subsidies[slot] + ledger.fees[slot] > ledger.redeemed[slot] + 1:
+                        break
+                    slot = (slot + 1) % 4
+            claim_slot = slot
             claim_target = ledger.subsidies[slot] + ledger.fees[slot]
     require(height == last_tx == report["height"] and seq == len(samples), "extra samples or truncated replay")
-    require(started + seconds <= previous <= finished + 1, "incomplete client interval")
+    if retention:
+        require(seconds * 10**9 <= confirmed_ns <= (seconds+180) * 10**9 and
+                previous <= finished + CLOCK_SKEW, "incomplete monotonic client interval")
+    else:
+        require(started + seconds <= previous <= finished + 1, "incomplete client interval")
     ledger.check(report)
     return votes, {name: {metric: summary([s[metric] for s in samples if name in ("all", s["Kind"])])
                           for metric in ("InclusionMS", "ConfirmationMS")}
@@ -249,10 +269,12 @@ def resources(samples):
     return output
 
 
-def interruptions(events, slots, votes, cuts, tx_heights):
+def interruptions(events, slots, votes, cuts, tx_heights, downtimes=None):
     outages = []
     minimum = 25 if events[0]["duration"] == 1800 else 10
     for node, offset in enumerate(cuts):
+        if downtimes is not None:
+            minimum = downtimes[node]
         stop, start, recovered = events[2 + node * 3:5 + node * 3]
         require(all(e["node"] == node for e in (stop, start, recovered)), "wrong restart order")
         require(offset - CLOCK_SKEW <= stop["time"] - events[1]["time"] <= offset + 30, "wrong restart interval")
@@ -284,7 +306,7 @@ def interruptions(events, slots, votes, cuts, tx_heights):
     return outages
 
 
-def check(directory, seconds=1800, cuts=(240, 660, 1080, 1500)):
+def check(directory, seconds=1800, cuts=(240, 660, 1080, 1500), downtimes=None):
     ledger = Ledger((directory / "manifest.bin").read_bytes())
     report = json.loads((directory / "report.json").read_text())
     started = timestamp((directory / "started").read_text().strip())
@@ -300,17 +322,23 @@ def check(directory, seconds=1800, cuts=(240, 660, 1080, 1500)):
     slots = [ledger.keys.index(key) for key in ready["validators"]]
     require(ready["time"] <= started <= loaded["time"] <= started + 10, "invalid start time")
     drift = check_elapsed(started, loaded["time"], finished, seconds)
-    require(len(samples) >= seconds // 45 and samples[0]["time"] <= started and
+    # Four-node outage samples cannot include process RSS for a stopped replica.
+    stops = [e["time"] for e in events if e["kind"] == "stop"]
+    def gap_ok(a, b):
+        interrupted = sum(seconds for stop, seconds in zip(stops, downtimes or ()) if a <= stop <= b)
+        return 0 < b - a < 120 + interrupted
+
+    require(len(samples) >= (seconds - sum(downtimes or ())) // 45 and samples[0]["time"] <= started and
             samples[-1]["time"] >= started + seconds - 5 and
-            all(0 < b["time"] - a["time"] < 120 for a, b in zip(samples, samples[1:])),
+            all(gap_ok(a["time"], b["time"]) for a, b in zip(samples, samples[1:])),
             "incomplete sampling interval")
     for i, event in enumerate(events[-5:]):
         match = re.fullmatch(r"durable=(\d+) verified=(\d+) root=([0-9a-f]{64})", event["result"])
         require(event["node"] == i and match and int(match[1]) >= int(match[2]) == report["height"]
                 and match[3] == report["app_hash"], "durable replica disagreement")
-    votes, latency = replay(directory, ledger, report, started, finished["time"], seconds)
+    votes, latency = replay(directory, ledger, report, started, finished["time"], seconds, downtimes is not None)
     tx_heights = {s["Height"] for s in rows(directory / "transactions.jsonl")}
-    outages = interruptions(events, slots, votes, cuts, tx_heights)
+    outages = interruptions(events, slots, votes, cuts, tx_heights, downtimes)
     return {"duration_seconds": seconds, "wall_minus_monotonic_seconds": round(drift, 3), "host_elapsed_seconds": round(finished["elapsed"], 3),
             "height": report["height"], "app_hash": report["app_hash"], "results_hash": report["results_hash"],
             "transfer_fee_atoms": str(ledger.charges), "claim_fee_atoms": str(ledger.claims),

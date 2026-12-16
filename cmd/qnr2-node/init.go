@@ -34,9 +34,13 @@ type identity struct {
 	Index     int
 	Peers     [validators + 1]string
 	Port      int
+	Retention string `json:",omitempty"`
 }
 
 func (id identity) valid() bool {
+	if id.Retention != "" && (id.Retention != compactProfile || id.Index == validators) {
+		return false
+	}
 	if id.Port < 1024 || id.Port > 65526 || id.Index < 0 || id.Index > validators {
 		return false
 	}
@@ -163,7 +167,7 @@ func appendMiningGrants(raw []byte, owner utxo.Hash, count int) []byte {
 }
 
 // Creation is exclusive. A failed attempt is never resumed or overwritten.
-func initialize(root string, port, grants int) (string, error) {
+func initialize(root string, port, grants int, compact bool) (string, error) {
 	if root == "" || port < 1024 || port > 65526 {
 		return "", errors.New("init requires a new root and port base 1024..65526")
 	}
@@ -256,6 +260,17 @@ func initialize(root string, port, grants int) (string, error) {
 	for i, home := range homes {
 		id.Index = i
 		id.Validator = keys[i]
+		id.Retention = ""
+		if compact && i < validators {
+			id.Retention = compactProfile
+			dir := filepath.Join(home, "data")
+			if err = writeNew(filepath.Join(dir, retentionFile), id.retentionMarker()); err != nil {
+				return "", err
+			}
+			if err = cometnode.SyncDirectory(dir); err != nil {
+				return "", err
+			}
+		}
 		data, err := json.Marshal(id)
 		if err != nil {
 			return "", err

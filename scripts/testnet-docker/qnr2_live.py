@@ -4,6 +4,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+from hashlib import sha256
 import secrets
 import shutil
 import subprocess
@@ -22,9 +23,9 @@ def require(value, message):
         raise RuntimeError(message)
 
 
-def run(args, work):
+def run(args, work, retention=None):
     tag = "qnr2-live-" + secrets.token_hex(8)
-    subnet = "172.29.195.0/24"
+    subnet = "172.29.202.0/24" if retention else "172.29.195.0/24"
     image = work / "image"
     image.mkdir()
     for name in ("node", "load"):
@@ -63,16 +64,22 @@ def run(args, work):
         require(len(pids) == 5 and all(int(pid) > 0 for pid in pids), "missing validator PID")
         rss = [int(next(line for line in Path(f"/proc/{pid}/status").read_text().splitlines()
                         if line.startswith("VmRSS:")).split()[1]) for pid in pids]
-        event("stats", rss_kib=rss, usage=stats.splitlines(), log_bytes=list(map(int, sizes.split())), heights=heights())
+        extra = {"stores": retention.sample(root)} if retention else {}
+        event("stats", rss_kib=rss, usage=stats.splitlines(), log_bytes=list(map(int, sizes.split())),
+              heights=heights(), **extra)
 
     try:
         network = docker("network", "create", "--internal", "--subnet", subnet, tag)
         docker("run", "--rm", *common, "--network=none", "-v", f"{work}:/work",
-               tag, "/node", "init", "--experimental", "--root", "/work/homes")
+               tag, "/node", "init", "--experimental", "--root", "/work/homes",
+               *(["--compact-validators"] if retention else []))
         shutil.copyfile(wallet / "manifest.bin", evidence / "manifest.bin")
+        if retention:
+            pin = sha256((wallet / "manifest.bin").read_bytes()).hexdigest()
+            print("Pinned manifest SHA-256", pin, flush=True)
         for i in range(5):
             name = f"{tag}-{i}"
-            docker("run", "-d", *common, "--network", tag, "--ip", f"172.29.195.{10+i}",
+            docker("run", "-d", *common, "--network", tag, "--ip", f"{subnet.rsplit('.', 1)[0]}.{10+i}",
                    "--name", name, "--log-driver=json-file", "-v", f"{root}/node{i}:/home",
                    tag, "/node", "start", "--experimental", "--home", "/home", "--docker-subnet", subnet)
             nodes.append(name)
@@ -88,7 +95,7 @@ def run(args, work):
         sample()
         driver = tag + "-load"
         docker("run", "-d", *common, "--network", tag, "--name", driver, *ev,
-               "-v", f"{wallet}:/keys:ro", tag, "/load", "live", "/out", "/keys", subnet, f"{args.seconds}s")
+               "-v", f"{wallet}:/keys:ro", tag, "/load", "retention" if retention else "live", "/out", "/keys", subnet, f"{args.seconds}s")
         live.append(driver)
         start = None
         born = time.monotonic()
@@ -105,7 +112,11 @@ def run(args, work):
                 require(min(before) > 0 and max(before)-min(before) <= 3, "node behind before restart")
                 event("stop", node=restart, heights=before)
                 docker("stop", "-t", 15, nodes[restart])
-                time.sleep(25 if args.seconds == 1800 else 10)
+                if retention:
+                    require(docker("wait", nodes[restart]) == "0", "unclean stop")
+                    retention.offline(root, restart, heights)
+                else:
+                    time.sleep(25 if args.seconds == 1800 else 10)
                 after = heights()
                 require(after[4] > before[4], "no progress during outage")
                 docker("start", nodes[restart])
@@ -118,6 +129,8 @@ def run(args, work):
                 else:
                     raise RuntimeError("catch-up timeout")
                 event("recovered", node=restart, heights=current)
+                if retention:
+                    retention.recovered(root, restart)
                 restart += 1
             if now >= next_sample:
                 sample()
@@ -128,7 +141,12 @@ def run(args, work):
         sample()
         event("finished", heights=heights(), elapsed=time.monotonic()-start)
         docker("stop", "-t", 20, *nodes)
-        docker("run", "--rm", *common, "--network=none", *ev, tag, "/load", "verify", "/out", timeout=600)
+        if retention:
+            require(docker("wait", *nodes).splitlines() == ["0"] * 5, "unclean shutdown")
+            retention.inspect(root, tag, common)
+        replay = docker("run", "--rm", *common, "--network=none", *ev, tag, "/load", "verify", "/out", timeout=600)
+        if retention:
+            require(replay.startswith(f"manifest_sha256={pin}\n"), "manifest changed")
         for i in range(5):
             result = docker("run", "--rm", *common, "--network=none", *ev, "-v", f"{root}/node{i}/data:/data",
                             tag, "/load", "replica", "/out", "/data/qnr2.db", timeout=600)

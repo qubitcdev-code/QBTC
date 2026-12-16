@@ -19,7 +19,7 @@ import (
 
 func TestLiveInitialization(t *testing.T) {
 	root := filepath.Join(t.TempDir(), "lab")
-	chain, err := initialize(root, 26000, 1)
+	chain, err := initialize(root, 26000, 1, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -138,7 +138,7 @@ func TestLiveInitialization(t *testing.T) {
 			t.Fatal("unexpected initial database", err, closeErr)
 		}
 	}
-	if _, err := initialize(root, 26000, 1); !errors.Is(err, os.ErrExist) {
+	if _, err := initialize(root, 26000, 1, false); !errors.Is(err, os.ErrExist) {
 		t.Fatal("existing root", err)
 	}
 }
@@ -146,7 +146,7 @@ func TestLiveInitialization(t *testing.T) {
 func TestLiveInitBounds(t *testing.T) {
 	root := filepath.Join(t.TempDir(), "lab")
 	for _, port := range []int{1023, 65527} {
-		if _, err := initialize(root, port, 1); err == nil {
+		if _, err := initialize(root, port, 1, false); err == nil {
 			t.Fatal("invalid port", port)
 		}
 	}

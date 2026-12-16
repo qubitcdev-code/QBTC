@@ -154,6 +154,9 @@ func run(args []string) error {
 		return errors.New("expected mode and evidence directory")
 	}
 	mode, dir := args[0], args[1]
+	if mode == "history" && len(args) == 2 {
+		return history(dir)
+	}
 	if mode == "status" {
 		return status(dir)
 	}
@@ -214,15 +217,15 @@ func run(args []string) error {
 		data, err = r.verify(dir)
 	case "bench":
 		data, err = r.bench(dir, args[2:])
-	case "live", "soak":
-		data, err = r.live(dir, args[2:], mode == "soak")
+	case "live", "soak", "retention":
+		data, err = r.live(dir, args[2:], mode)
 	default:
 		return errors.New("unknown mode")
 	}
 	if err != nil {
 		return err
 	}
-	if mode == "soak" || mode == "live" || mode == "bench" {
+	if mode == "retention" || mode == "soak" || mode == "live" || mode == "bench" {
 		if err = os.WriteFile(filepath.Join(dir, "report.json"), data, 0600); err != nil {
 			return err
 		}

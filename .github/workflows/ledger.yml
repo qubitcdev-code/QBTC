@@ -12,7 +12,7 @@ jobs:
   ledger:
     name: Ledger validation
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
@@ -30,6 +30,8 @@ jobs:
       - run: python3 -B scripts/test_local_testnet.py
       - run: python3 -B scripts/testnet-docker/test_assets.py
       - run: python3 -B scripts/testnet-docker/test_native.py
+      - run: python3 -B -m unittest discover -s scripts/testnet-docker -p 'test_*qnr2*.py'
+      - run: go test -tags devnet_integration -count=1 -timeout=6m -run '^TestCompactQNR2Restart$' ./cmd/qnr2-node
       - name: Check testnet genesis handoff
         run: |
           go build -o "$RUNNER_TEMP/qbtc-node-handoff" ./cmd/qbtc-node

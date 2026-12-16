@@ -50,6 +50,14 @@ func reservePorts(t *testing.T) (int, func()) {
 }
 
 func TestLiveQNR2Restart(t *testing.T) {
+	testLiveQNR2Restart(t, false)
+}
+
+func TestCompactQNR2Restart(t *testing.T) {
+	testLiveQNR2Restart(t, true)
+}
+
+func testLiveQNR2Restart(t *testing.T, compact bool) {
 	if testing.Short() {
 		t.Skip("starts five local nodes")
 	}
@@ -59,7 +67,7 @@ func TestLiveQNR2Restart(t *testing.T) {
 		t.Fatalf("build: %v %s", err, output)
 	}
 	base, release := reservePorts(t)
-	if _, err := initialize(root, base, 1); err != nil {
+	if _, err := initialize(root, base, 1, compact); err != nil {
 		t.Fatal(err)
 	}
 	raw, err := os.ReadFile(filepath.Join(root, "coordinator", "genesis.json"))
@@ -75,7 +83,7 @@ func TestLiveQNR2Restart(t *testing.T) {
 		t.Fatal(err)
 	}
 	verifier := finality.Verifier{ChainID: doc.ChainID, AppVersion: qledger.AppVersion, Validators: genesis.Validators}
-	ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 4*time.Minute)
 	defer cancel()
 	var clients [5]*rpc.HTTP
 	var processes [5]*exec.Cmd
@@ -138,10 +146,46 @@ func TestLiveQNR2Restart(t *testing.T) {
 		return high
 	}
 	h := wait(3)
-	stop(3)
+	if compact {
+		h = wait(82)
+		if err := processes[3].Process.Kill(); err != nil {
+			t.Fatal(err)
+		}
+		if err := processes[3].Wait(); err == nil {
+			t.Fatal("validator unexpectedly exited cleanly")
+		}
+		processes[3] = nil
+	} else {
+		stop(3)
+	}
 	h = wait(h + 3)
 	start(3)
+	if compact {
+		h = wait(max(98, h+1))
+	}
 	wait(h + 1)
+	if compact {
+		for i, c := range clients {
+			status, err := c.Status(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			old := int64(1)
+			block, queryErr := c.Block(ctx, &old)
+			if i == validators {
+				if status.SyncInfo.EarliestBlockHeight != 1 || queryErr != nil || block == nil || block.Block == nil || block.Block.Height != 1 {
+					t.Fatalf("observer lost its archive: %v", queryErr)
+				}
+				continue
+			}
+			if status.SyncInfo.EarliestBlockHeight < 33 || queryErr == nil {
+				t.Fatalf("validator %d did not prune: %+v", i, status.SyncInfo)
+			}
+			if _, err := os.Lstat(filepath.Join(root, fmt.Sprintf("node%d", i), "data", "tx_index.db")); !os.IsNotExist(err) {
+				t.Fatalf("unexpected validator index: %d", i)
+			}
+		}
+	}
 	var expected []byte
 	for i, c := range clients {
 		signed, err := c.Commit(ctx, &h)
