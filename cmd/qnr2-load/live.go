@@ -17,6 +17,7 @@ import (
 	"github.com/cloudflare/circl/sign/mldsa/mldsa65"
 	cmtjson "github.com/cometbft/cometbft/libs/json"
 	rpc "github.com/cometbft/cometbft/rpc/client/http"
+	ctypes "github.com/cometbft/cometbft/rpc/core/types"
 	utxo "github.com/qubitcdev-code/QBTC"
 	"github.com/qubitcdev-code/QBTC/internal/qclaims"
 	"github.com/qubitcdev-code/QBTC/internal/qledger"
@@ -53,9 +54,10 @@ func fetch(c *rpc.HTTP, h int64) (decision, error) {
 }
 
 type workload struct {
-	keys       [4]*mldsa65.PrivateKey
-	point      utxo.Outpoint
-	owner, seq int
+	keys           [4]*mldsa65.PrivateKey
+	point          utxo.Outpoint
+	owner, seq     int
+	allowAlternate bool
 }
 
 func (w *workload) init(dir string, s qledger.State) error {
@@ -80,13 +82,23 @@ func (w *workload) next(db *qledger.Store) ([]byte, error) {
 	s, _ := db.Tip()
 	w.seq++
 	if w.seq%5 == 0 {
-		i := (w.seq/5 - 1) % 4
 		c := s.Counters()
-		e, err := s.Totals().Rewards[i].Add(c.Fees[i])
-		if err != nil {
-			return nil, err
+		for off := 0; off < 4; off++ {
+			i := (w.seq/5 - 1 + off) % 4
+			e, err := s.Totals().Rewards[i].Add(c.Fees[i])
+			if err != nil {
+				return nil, err
+			}
+			credit, err := e.Sub(c.Redeemed[i])
+			if err != nil {
+				return nil, err
+			}
+			if w.allowAlternate && credit.Cmp(utxo.AmountFromUint64(1)) <= 0 {
+				continue
+			}
+			return qclaims.Sign(w.keys[i], s.NetworkID(), byte(i), c.Redeemed[i], e)
 		}
-		return qclaims.Sign(w.keys[i], s.NetworkID(), byte(i), c.Redeemed[i], e)
+		return nil, errors.New("no claimable credit")
 	}
 	coin, err := db.Lookup(w.point)
 	if err != nil {
@@ -121,7 +133,37 @@ func validDuration(d time.Duration, soak bool) bool {
 	return d >= 10*time.Second && d <= 2*time.Hour
 }
 
-func (r *replay) live(dir string, args []string, soak bool) ([]byte, error) {
+// The block store can expose H before CheckTx sees its published state.
+// This gate is only for admission. It never authenticates execution.
+func waitForPublication(c interface {
+	ABCIInfo(context.Context) (*ctypes.ResultABCIInfo, error)
+}, height int64, root utxo.Hash) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	for {
+		st, err := c.ABCIInfo(ctx)
+		if err != nil {
+			return err
+		}
+		if st == nil || st.Response.LastBlockHeight < 0 {
+			return mismatch
+		}
+		if st.Response.LastBlockHeight >= height {
+			if st.Response.LastBlockHeight == height && !bytes.Equal(st.Response.LastBlockAppHash, root[:]) {
+				return mismatch
+			}
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(25 * time.Millisecond):
+		}
+	}
+}
+
+func (r *replay) live(dir string, args []string, mode string) ([]byte, error) {
+	soak := mode == "soak"
 	if len(args) != 3 {
 		return nil, errors.New("expected private coordinator directory, subnet and duration")
 	}
@@ -133,7 +175,7 @@ func (r *replay) live(dir string, args []string, soak bool) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	var w workload
+	w := workload{allowAlternate: mode == "retention"}
 	s, _ := r.db.Tip()
 	if err = w.init(args[0], s); err != nil {
 		return nil, err
@@ -217,6 +259,10 @@ func (r *replay) live(dir string, args []string, soak bool) ([]byte, error) {
 			}
 			if soak && duration == 24*time.Hour && time.Since(sent) < 30*time.Second {
 				continue
+			}
+			_, root := r.db.Tip()
+			if err = waitForPublication(observer, h, root); err != nil {
+				return nil, err
 			}
 			pending, err = w.next(r.db)
 			if err != nil {
