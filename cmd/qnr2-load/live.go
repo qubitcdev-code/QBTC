@@ -344,5 +344,12 @@ func (r *replay) finish(dir, subnet string, d decision) ([]byte, error) {
 			return nil, err
 		}
 	}
+	// All live RPC work is complete. The controller can stop the nodes
+	// before the private audit so a slow replay cannot age out H+1.
+	if r.sustainedSeconds != 0 {
+		if err := os.WriteFile(filepath.Join(dir, "collected"), nil, 0600); err != nil {
+			return nil, err
+		}
+	}
 	return r.report(d.Block.Hash())
 }

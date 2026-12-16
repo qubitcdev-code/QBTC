@@ -76,18 +76,33 @@ def check(directory):
             "unknown profile")
     n = rate * seconds
     receipts = list(rows(directory / "transactions.jsonl"))
-    report = read("report.json")
     result = timings(receipts, rate, seconds, bench["elapsed_us"])
+
+    def spend(row, net, owners):
+        _, body, slot, amount, fee = transaction(row["Index"], n, net, owners)
+        return body, 0, slot, amount, fee
+
+    return reconcile(directory, receipts, n, spend, result)
+
+
+def reconcile(directory, receipts, grants, spend, result):
+    """Check an exact transfer plan in signed execution order."""
+    n = len(receipts)
+    report = json.loads((directory / "report.json").read_text())
     manifest = (directory / "manifest.bin").read_bytes()
     offset = 44 + 4 * (1952 + 8 + 32)
-    require(len(manifest) == offset + 4 + n * 57 and
-            int.from_bytes(manifest[offset:offset+4], "little") == n, "invalid grants")
+    require(len(manifest) == offset + 4 + grants * 57 and
+            int.from_bytes(manifest[offset:offset+4], "little") == grants, "invalid grants")
     # The single-grant oracle uses the same initial per-owner totals.
     owner = manifest[44 + 1960:44 + 1992]
     ledger = Ledger(manifest[:offset] + (1).to_bytes(4, "little") + b"\0" +
                     GRANT.to_bytes(16, "little") + owner + (1).to_bytes(8, "little"))
     net = digest(b"network", manifest)
     require(report["chain"] == "qnr2-" + base64.urlsafe_b64encode(net).decode().rstrip("="), "wrong chain")
+    for i in range(grants):
+        j = offset + 4 + i * 57
+        grant = transaction(i, grants, net, ledger.owners)[0]
+        require(grant == manifest[j:j+57], "invalid grant allocation")
     pending = {r["Hash"]: r for r in receipts}
     require(len(pending) == n, "duplicate receipt")
     height = peak = verified = 0
@@ -109,12 +124,10 @@ def check(directory):
             require(observed <= row["IncludedUS"], "out-of-order inclusion")
             observed = row["IncludedUS"]
             verified = row["ConfirmedUS"]
-            i = row["Index"]
-            grant, body, slot, amount, fee = transaction(i, n, net, ledger.owners)
-            j = offset + 4 + i * 57
-            require(grant == manifest[j:j+57] and tx[:-WITNESS] == body and
-                    row["Fee"] == fee and height == row["Height"], "unexpected spend")
-            ledger.balances[0] -= amount
+            body, source, slot, amount, fee = spend(row, net, ledger.owners)
+            require(tx[:-WITNESS] == body and row["Fee"] == fee and
+                    height == row["Height"], "unexpected spend")
+            ledger.balances[source] -= amount
             ledger.balances[slot] += amount - fee
             ledger.charges += fee
             total += fee

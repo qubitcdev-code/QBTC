@@ -55,19 +55,26 @@ func (w *workload) presign(db *qledger.Store, n int) ([][]byte, []receipt, error
 
 // The scheduler writes admission fields only. The replay loop owns the
 // inclusion fields. Join every worker before serializing receipts.
-func offer(ctx context.Context, c *rpc.HTTP, start time.Time, rate int, txs [][]byte, rows []receipt, done chan struct{}) {
-	defer close(done)
+func offer(ctx context.Context, c *rpc.HTTP, start time.Time, rate int, lanes []chan []byte, rows []receipt) error {
 	slots := make(chan struct{}, 32)
 	var wg sync.WaitGroup
 	defer wg.Wait()
-	for i, tx := range txs {
+	for i := range rows {
 		due := start.Add(time.Second * time.Duration(i) / time.Duration(rate))
 		if delay := time.Until(due); delay > 0 {
 			time.Sleep(delay)
 		}
+		// A ready lane contains exactly one spend, published by the replay
+		// loop. Never stall the offer clock to wait for an unconfirmed output.
+		var tx []byte
+		select {
+		case tx = <-lanes[i%len(lanes)]:
+		default:
+			return fmt.Errorf("no confirmed input for transfer %d", i)
+		}
 		select {
 		case <-ctx.Done():
-			return
+			return ctx.Err()
 		case slots <- struct{}{}:
 		}
 		wg.Add(1)
@@ -90,11 +97,12 @@ func offer(ctx context.Context, c *rpc.HTTP, start time.Time, rate int, txs [][]
 			}
 		}()
 	}
+	return nil
 }
 
 func txHash(tx []byte) []byte { h := sha256.Sum256(tx); return h[:] }
 
-func (r *replay) bench(dir string, args []string) (report []byte, failure error) {
+func (r *replay) bench(dir string, args []string) ([]byte, error) {
 	if len(args) != 4 {
 		return nil, mismatch
 	}
@@ -103,26 +111,38 @@ func (r *replay) bench(dir string, args []string) (report []byte, failure error)
 	if rate*seconds != r.grants || e1 != nil || e2 != nil || (rate != 10 && rate != 50 && rate != 100) || (seconds != 5 && seconds != 30) {
 		return nil, mismatch
 	}
-	observer, err := endpoint(args[1], 4)
+	return r.measure(dir, args[0], args[1], rate, seconds)
+}
+
+func (r *replay) measure(dir, keys, subnet string, rate, seconds int) (report []byte, failure error) {
+	observer, err := endpoint(subnet, 4)
 	if err != nil {
 		return nil, err
 	}
-	sender, err := endpoint(args[1], 4)
+	sender, err := endpoint(subnet, 4)
 	if err != nil {
 		return nil, err
 	}
 	var w workload
 	s, _ := r.db.Tip()
-	if err = w.init(args[0], s); err != nil {
+	if err = w.init(keys, s); err != nil {
 		return nil, err
 	}
-	txs, rows, err := w.presign(r.db, rate*seconds)
+	txs, initial, err := w.presign(r.db, r.grants)
 	if err != nil {
 		return nil, err
 	}
-	index := make(map[string]int, len(rows))
-	for i, row := range rows {
+	rows := make([]receipt, rate*seconds)
+	copy(rows, initial)
+	for i := len(initial); i < len(rows); i++ {
+		rows[i].Index = i
+	}
+	index := make(map[string]int, len(initial))
+	lanes := make([]chan []byte, len(initial))
+	for i, row := range initial {
 		index[row.Hash] = i
+		lanes[i] = make(chan []byte, 1)
+		lanes[i] <- txs[i]
 	}
 	archive, err := os.OpenFile(filepath.Join(dir, "blocks.jsonl"), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 	if err != nil {
@@ -131,6 +151,7 @@ func (r *replay) bench(dir string, args []string) (report []byte, failure error)
 	defer archive.Close()
 	var start time.Time
 	done := make(chan struct{})
+	var offerErr error
 	ctx, cancel := context.WithCancel(context.Background())
 	saved := false
 	defer func() {
@@ -161,9 +182,30 @@ func (r *replay) bench(dir string, args []string) (report []byte, failure error)
 		}
 		if !start.IsZero() {
 			now := time.Since(start)
-			for _, i := range pending {
+			select {
+			case <-done:
+				if offerErr != nil {
+					return nil, offerErr
+				}
+			default:
+			}
+			for pos, i := range pending {
 				rows[i].ConfirmedUS = now.Microseconds()
 				confirmed++
+				next := i + r.grants
+				if next < len(rows) {
+					raw, row, err := w.follow(r.db, r.prev.Txs[pos], next)
+					if err != nil {
+						return nil, err
+					}
+					rows[next] = row
+					index[row.Hash] = next
+					select {
+					case lanes[i%r.grants] <- raw:
+					default:
+						return nil, mismatch
+					}
+				}
 			}
 			pending = nil
 			if now >= window && (confirmed == len(rows) || now > window+150*time.Second) {
@@ -176,21 +218,23 @@ func (r *replay) bench(dir string, args []string) (report []byte, failure error)
 					return nil, err
 				}
 				for _, row := range rows {
-					if row.Status != "admitted" && row.Status != "unknown" {
+					if row.Status != "admitted" && (r.sustainedSeconds != 0 || row.Status != "unknown") {
 						return nil, fmt.Errorf("transaction %d: %s", row.Index, row.Status)
 					}
 				}
 				if len(b.Transactions) > 0 {
 					return nil, fmt.Errorf("drain incomplete: %d/%d", confirmed, len(rows))
 				}
-				return r.finish(dir, args[1], d)
+				return r.finish(dir, subnet, d)
 			}
 		}
 		if err = r.apply(b, d); err != nil {
 			return nil, err
 		}
 		for _, raw := range b.Transactions {
-			i, ok := index[hex.EncodeToString(txHash(raw))]
+			hash := hex.EncodeToString(txHash(raw))
+			i, ok := index[hash]
+			delete(index, hash)
 			if !ok || rows[i].Height != 0 || start.IsZero() {
 				return nil, mismatch
 			}
@@ -218,7 +262,10 @@ func (r *replay) bench(dir string, args []string) (report []byte, failure error)
 				return nil, err
 			}
 			start = t
-			go offer(ctx, sender, start, rate, txs, rows, done)
+			go func() {
+				defer close(done)
+				offerErr = offer(ctx, sender, start, rate, lanes, rows)
+			}()
 		}
 	}
 }
