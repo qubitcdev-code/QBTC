@@ -71,11 +71,8 @@ func transfer(raw []byte, network utxo.Hash, height int64, remaining *int,
 		if c.First < 1 || c.First > height || c.Value.IsZero() {
 			return zero, utxo.ErrInput
 		}
-		w := tx.Witnesses[i]
 		d := spendDigest(body, uint32(i), c)
-		var pk mldsa65.PublicKey
-		pk.Unpack(&w.PublicKey)
-		if utxo.OwnerID(w.PublicKey) != c.Owner || !mldsa65.Verify(&pk, d[:], []byte(spendContext), w.Signature[:]) {
+		if !decodedSpenders.verify(c.Owner, d, &tx.Witnesses[i]) {
 			return zero, utxo.ErrAuthorization
 		}
 		available, err = available.Add(c.Value)

@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """Validate the disposable QNR2 benchmark harness without starting Docker."""
 from argparse import Namespace
+from hashlib import sha256
 import io
 import json
 from pathlib import Path
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -72,6 +74,7 @@ class Benchmark(unittest.TestCase):
                         home = homes / f"node{i}"
                         home.mkdir()
                         (home / "qnr2.json").write_text(json.dumps({"Validator": str(i)}))
+                        (home / "data").mkdir()
                 if "start" in parts:
                     self.assertEqual("--fair" in parts, policy == "fair")
                 if "bench" in parts:
@@ -114,6 +117,249 @@ class Benchmark(unittest.TestCase):
 
     def test_failed_workload_cleanup(self):
         self.simulate("fifo", fail=True)
+
+
+class Sustained(unittest.TestCase):
+    def test_cli(self):
+        with tempfile.TemporaryDirectory() as temp:
+            args = ["benchmark", "--node", "node", "--load", "load", "--evidence", str(Path(temp) / "out")]
+            for bad in (["--sustain", "--seconds", "300", "--cold-restart"],
+                        ["--sustain", "--compact-validators"], ["--rate", "100", "--compact-validators"],
+                        ["--sustain", "--seconds", "5"], ["--sustain", "--policy", "fair"],
+                        ["--rate", "100", "--seconds", "300"], ["--sustain", "--rate", "100"]):
+                with patch("sys.argv", args + bad), patch("sys.stderr", io.StringIO()), self.assertRaises(SystemExit):
+                    bench.main()
+            with patch("sys.argv", args + ["--sustain", "--seconds", "300"]), patch.object(bench.os, "umask"), \
+                    patch.object(bench.shutil, "disk_usage", return_value=Namespace(free=12 << 30)), \
+                    patch.object(bench, "run") as run:
+                bench.main()
+            cfg = run.call_args.args[0]
+            self.assertEqual((cfg.sustain, cfg.rate, cfg.seconds, cfg.policy), (True, 110, 300, "fifo"))
+
+    def test_completed_log_retry(self):
+        timeout = subprocess.TimeoutExpired(["docker", "logs"], 15, output=b"partial")
+        for second, failure, now in [
+                ("complete", None, 2),
+                (timeout, subprocess.TimeoutExpired, 2),
+                ("too late", RuntimeError, 3),
+                (RuntimeError("failed"), RuntimeError, 2)]:
+            with self.subTest(second=second), patch.object(bench, "docker", side_effect=[timeout, second]) as docker, \
+                    patch.object(bench.time, "monotonic", side_effect=[1, now]):
+                checked = []
+                if failure is None:
+                    self.assertEqual(bench.completed_logs("done", 3, lambda: checked.append(1)), "complete")
+                else:
+                    with self.assertRaises(failure):
+                        bench.completed_logs("done", 3, lambda: checked.append(1))
+                self.assertEqual(checked, [1])
+                self.assertEqual(docker.call_count, 1 if now == 3 else 2)
+                for call in docker.call_args_list:
+                    self.assertEqual(call.args, ("logs", "done"))
+                    self.assertEqual(call.kwargs, {"timeout": 15})
+        with patch.object(bench, "docker", side_effect=RuntimeError("failed")) as docker, \
+                patch.object(bench.time, "monotonic", return_value=1), self.assertRaisesRegex(RuntimeError, "failed"):
+            try:
+                bench.completed_logs("done", 3, lambda: self.fail("unexpected retry"))
+            finally:
+                self.assertEqual(docker.call_count, 1)
+
+    def test_disk_reserve(self):
+        for minimum in (3, 4, 12):
+            required = minimum << 30
+            with patch.object(bench.subprocess, "check_output") as df, patch.object(bench.shutil, "disk_usage") as work:
+                df.return_value = f"Avail\n{required}"
+                work.return_value = Namespace(free=required)
+                self.assertEqual(bench.check_space("work", "/docker", minimum), required)
+                for local, engine in ((required-1, required), (required, required-1)):
+                    work.return_value = Namespace(free=local)
+                    df.return_value = str(engine)
+                    with self.assertRaisesRegex(RuntimeError, "GiB free"):
+                        bench.check_space("work", "/docker", minimum)
+
+    def simulate(self, seconds=30, fault=None, expected=None, compact=False, collected=False):
+        with tempfile.TemporaryDirectory() as temp, patch("sys.stdout", io.StringIO()) as output:
+            work = Path(temp).resolve()
+            evidence = work / "out"
+            evidence.mkdir()
+            binary = work / "fixture"
+            binary.touch()
+            args = Namespace(node=binary, load=binary, evidence=evidence, rate=110, seconds=seconds,
+                             policy="fifo", sustain=True, compact_validators=compact, cold_restart=fault == "audit")
+            root, pin = "a" * 64, sha256(b"coordinator").hexdigest()
+            report = json.dumps({"height": 51, "app_hash": root})
+            calls, scratch = [], set()
+            now, free = 0, 12 << 30
+            running = iter(["true", "collected", "false"] if collected else ["true", "false"])
+            wallet = work / "homes" / "coordinator"
+
+            def docker(*parts, **options):
+                nonlocal now, free
+                calls.append(parts)
+                if parts[0] == "info":
+                    return "/docker"
+                if parts[:2] == ("network", "create"):
+                    self.assertIn("--internal", parts)
+                    return "private-network"
+                if parts[0] == "run":
+                    volume, = [v for v in parts if isinstance(v, str) and v.endswith(":/tmp")]
+                    self.assertNotIn(volume, scratch)
+                    scratch.add(volume)
+                    self.assertNotIn("-p", parts)
+                if "init" in parts:
+                    self.assertEqual("--compact-validators" in parts, compact)
+                    self.assertEqual(parts[-2:], ("--bench-grants", 1024))
+                    wallet.mkdir(parents=True)
+                    (wallet / "manifest.bin").write_bytes(b"coordinator")
+                    for i in range(5):
+                        home = wallet.parent / f"node{i}"
+                        home.mkdir()
+                        (home / "qnr2.json").write_text(json.dumps({"Validator": str(i)}))
+                        (home / "data").mkdir()
+                if "start" in parts:
+                    self.assertIn("--throughput", parts)
+                if "sustain" in parts:
+                    self.assertEqual(parts[-5:], ("sustain", "/out", "/keys", bench.SUBNET, seconds))
+                    self.assertIn(f"{wallet}:/keys:ro", parts)
+                    self.assertIn(f"Pinned manifest SHA-256 {pin}", output.getvalue())
+                    (evidence / "started").touch()
+                    (evidence / "report.json").write_text(report)
+                    (evidence / "benchmark.json").write_text(json.dumps({"rate": 110, "seconds": seconds}))
+                    if fault == "manifest":
+                        (evidence / "manifest.bin").write_bytes(b"changed")
+                    if fault == "event":
+                        path = evidence / "events.jsonl"
+                        path.write_text(path.read_text().replace(pin, "b" * 64))
+                    if fault == "reserve":
+                        free = (3 << 30) - 1
+                if "history" in parts:
+                    self.assertIn("--network=none", parts)
+                    self.assertTrue(any(str(v).endswith(":/data:ro") for v in parts))
+                    return "history-check"
+                if parts == ("logs", "history-check"):
+                    return '{"hashes":[]}'
+                if "verify-sustain" in parts or "replica" in parts:
+                    self.assertIn(f"{evidence}:/out:ro", parts)
+                    self.assertIn("--network=none", parts)
+                    return "replay" if "verify-sustain" in parts else "replica-check"
+                if parts[0] == "inspect":
+                    if parts[-1].endswith("-load"):
+                        state = next(running)
+                        if state == "collected":
+                            (evidence / "collected").touch()
+                            return "true"
+                        if state == "false" and fault == "late":
+                            now += seconds + 361
+                        return state
+                    return "false"
+                if parts[0] == "wait":
+                    if fault == "audit" and parts[1].endswith("-load"):
+                        return "1"
+                    if len(parts) == 6:
+                        return "0\n0\n137\n0\n0" if fault == "dirty" else "0\n0\n0\n0\n0"
+                    return "0"
+                if parts == ("logs", "replay"):
+                    if fault == "timeout":
+                        now += 1801
+                    free = (3 << 30) - int(fault == "residual")
+                    digest = "b" * 64 if fault == "pin" else pin
+                    if fault == "extra":
+                        digest += "0"
+                    body = "{}" if fault == "report" else report
+                    return f"manifest_sha256={digest}\n{body}"
+                if parts == ("logs", "replica-check"):
+                    return f"durable=52 verified=51 root={root}"
+                if parts[0] == "ps":
+                    return "owned"
+                return ""
+
+            with patch("check_qnr2_sustained.check", return_value={}) as check, \
+                    patch.object(bench, "docker", side_effect=docker), patch.object(bench, "wait_ready", return_value=[53]*5), \
+                    patch.object(bench, "measure", side_effect=lambda *_: sample(4096)), patch.object(bench.time, "sleep"), \
+                    patch.object(bench.time, "monotonic", side_effect=lambda: now), \
+                    patch.object(bench.shutil, "disk_usage", side_effect=lambda _: Namespace(free=free)), \
+                    patch.object(bench.subprocess, "check_output", return_value=str(12 << 30)):
+                if expected:
+                    with self.assertRaisesRegex(RuntimeError, expected):
+                        bench.run(args, work)
+                else:
+                    bench.run(args, work)
+            self.assertIn(("rm", "-f", "owned"), calls)
+            self.assertIn(("network", "rm", "private-network"), calls)
+            self.assertEqual((evidence / "summary.json").exists(), not fault)
+            if fault == "audit":
+                self.assertTrue((evidence / "collected").exists())
+                self.assertEqual(sum(c[0] == "stop" for c in calls), 1)
+                self.assertFalse(any("verify-sustain" in c or c[0] == "start" for c in calls))
+                self.assertFalse((evidence / "cold.json").exists())
+                self.assertFalse((evidence / "resources.json").exists())
+            if fault:
+                check.assert_not_called()
+                return
+            if collected:
+                stops = [i for i, call in enumerate(calls) if call[0] == "stop"]
+                joined = next(i for i, call in enumerate(calls) if call[0] == "wait" and call[1].endswith("-load"))
+                self.assertEqual(len(stops), 1)
+                self.assertLess(stops[0], joined)
+            if compact:
+                check.assert_called_once_with(evidence, seconds, compact=True, cold=False)
+                self.assertEqual(len(json.loads((evidence / "compact.json").read_text())), 5)
+            else:
+                check.assert_called_once_with(evidence, seconds)
+            self.assertEqual(sum("replica" in c for c in calls), 5)
+            resources = json.loads((evidence / "resources.json").read_text())
+            self.assertEqual(resources["manifest_sha256"], pin)
+            self.assertEqual(resources["min_free_bytes"], 3 << 30)
+
+    def test_sustained_profiles(self):
+        for seconds in (30, 300):
+            with self.subTest(seconds=seconds):
+                self.simulate(seconds=seconds)
+
+    def test_restart_stopped_containers(self):
+        nodes = [f"n{i}" for i in range(5)]
+        tips = [dict(tip=100+i) for i in range(5)]
+        with tempfile.TemporaryDirectory() as tmp:
+            evidence = Path(tmp)
+            homes = [evidence / "homes" / name for name in nodes]
+            audit = []
+
+            def exercise(last, returncode):
+                with patch.object(bench, "heights", side_effect=[[105]*5, [107]*5]), \
+                        patch.object(bench, "docker", side_effect=["", "", returncode]) as docker, \
+                        patch.object(bench.time, "monotonic_ns", side_effect=[0, 1, last]), \
+                        patch.object(bench.time, "sleep"):
+                    bench.restart_compact(nodes, homes, tips, evidence, lambda: None,
+                                          lambda i, kind: audit.append((i, kind)))
+                    self.assertEqual(docker.call_args_list[0].args, ("start", *nodes))
+                    self.assertEqual(docker.call_args_list[1].args, ("stop", "-t", 20, *nodes))
+
+            with self.assertRaisesRegex(RuntimeError, "recovery timeout"):
+                exercise(600_000_000_001, "")
+            with self.assertRaisesRegex(RuntimeError, "unclean cold"):
+                exercise(5, "0\n0\n1\n0\n0")
+            self.assertFalse((evidence / "cold.json").exists())
+            exercise(5, "0\n0\n0\n0\n0")
+            self.assertEqual(audit, [(i, "cold_replica") for i in range(5)])
+            record = json.loads((evidence / "cold.json").read_text())
+            self.assertEqual(record["heights"], [107]*5)
+            self.assertEqual(record["elapsed_ns"], 5)
+
+    def test_stop_before_driver_audit(self):
+        self.simulate(seconds=300, compact=True, collected=True)
+        self.simulate(seconds=300, compact=True, collected=True, fault="late", expected="benchmark timeout")
+        self.simulate(seconds=300, compact=True, collected=True, fault="audit", expected="driver failed")
+
+    def test_sustained_compact(self):
+        self.simulate(seconds=300, compact=True)
+
+    def test_failed_gates(self):
+        for fault, reason in (("manifest", "changed evidence"), ("event", "recorded manifest"),
+                              ("pin", "replay manifest"), ("extra", "replay manifest"),
+                              ("report", "replay report"), ("dirty", "unclean node shutdown"),
+                              ("reserve", "3 GiB free"), ("residual", "3 GiB free"),
+                              ("late", "benchmark timeout"), ("timeout", "offline replay timeout")):
+            with self.subTest(fault=fault):
+                self.simulate(fault=fault, expected=reason)
 
 
 if __name__ == "__main__":

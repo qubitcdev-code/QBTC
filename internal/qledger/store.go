@@ -19,8 +19,11 @@ var journal = []byte("QNR2/journal/1")
 var errStore = errors.New("inconsistent QNR2 store")
 
 type checkpoint struct {
-	state            State
-	root, chain, row utxo.Hash
+	state       State
+	root, chain utxo.Hash
+	// record allocates this slice independently of the database and
+	// caller. Keep exactly the most recent row for byte-for-byte pinning.
+	row []byte
 }
 
 // Store publishes a new checkpoint only after the durable write succeeds.
@@ -114,7 +117,7 @@ func seed(tx *bolt.Tx, g State) (checkpoint, error) {
 	if err != nil {
 		return checkpoint{}, err
 	}
-	return checkpoint{g, root, chain, digest("row", data)}, bucket.Put(heightKey(0), data)
+	return checkpoint{g, root, chain, data}, bucket.Put(heightKey(0), data)
 }
 
 // Publish a fully initialized database without replacing another file.
@@ -266,7 +269,7 @@ func (s *Store) recover(g State) (checkpoint, error) {
 					return errStore
 				}
 				st.changes = nil
-				c = checkpoint{st, root, chain, digest("row", data)}
+				c = checkpoint{st, root, chain, data}
 				return nil
 			})
 			if err != nil {
@@ -296,7 +299,7 @@ func (s *Store) Audit() error {
 	if err != nil {
 		return err
 	}
-	if c.root != s.tip.root || c.chain != s.tip.chain || c.row != s.tip.row {
+	if c.root != s.tip.root || c.chain != s.tip.chain || !bytes.Equal(c.row, s.tip.row) {
 		return errStore
 	}
 	return nil
@@ -320,7 +323,7 @@ func (s *Store) pinned(tx *bolt.Tx) error {
 		return errStore
 	}
 	key, raw := b.Cursor().Last()
-	if !bytes.Equal(key, heightKey(s.tip.state.height)) || len(raw) < 64 || digest("row", raw) != s.tip.row {
+	if !bytes.Equal(key, heightKey(s.tip.state.height)) || len(raw) < 64 || !bytes.Equal(raw, s.tip.row) {
 		return errStore
 	}
 	return nil
@@ -411,7 +414,7 @@ func (s *Store) Apply(b Block) (utxo.Hash, error) {
 			return err
 		}
 		st.changes = nil
-		next = checkpoint{st, root, chain, digest("row", data)}
+		next = checkpoint{st, root, chain, data}
 		committing = true
 		return nil
 	})

@@ -69,6 +69,9 @@ func run(ctx context.Context, args []string) error {
 		}
 		return err
 	}
+	if network.throughput && network.soak {
+		return errors.New("choose only one of --throughput and --soak")
+	}
 	if home == "" {
 		return errors.New("start requires --home")
 	}
@@ -122,6 +125,8 @@ func (network labNetwork) configuration(home string, id identity) *cfg.Config {
 	cfg.Consensus.TimeoutCommit = time.Second
 	if network.soak {
 		cfg.Consensus.TimeoutCommit = 5 * time.Second
+	} else if network.throughput {
+		cfg.Consensus.TimeoutCommit = 250 * time.Millisecond
 	}
 	cfg.Storage.DiscardABCIResponses = false
 	if id.Retention == compactProfile {

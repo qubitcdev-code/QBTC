@@ -67,7 +67,6 @@ type preview struct {
 	request utxo.Hash
 	next    checkpoint
 	changes map[string][]byte
-	row     []byte
 }
 
 // CheckDecision compares a host-authenticated historical decision without
@@ -148,12 +147,12 @@ func (a *Application) FinalizeBlock(_ context.Context, r *abci.RequestFinalizeBl
 		return response(root, len(b.Transactions)), nil
 	}
 	// Execute once. The staged values and encoded journal row own their
-	// bytes, independent of the request, response and rollback transaction.
+	// bytes, independent of the request, response and read transaction.
 	inputs, err := encodeBlock(b)
 	if err != nil {
 		return nil, a.halt(err)
 	}
-	tx, err := s.db.Begin(true)
+	tx, err := s.db.Begin(false)
 	if err != nil {
 		return nil, a.halt(err)
 	}
@@ -165,12 +164,12 @@ func (a *Application) FinalizeBlock(_ context.Context, r *abci.RequestFinalizeBl
 	if err != nil {
 		return nil, a.halt(err)
 	}
-	root, err := qtree.Apply(tx, changes)
+	root, err := qtree.Preview(tx, changes)
 	if err != nil {
 		return nil, a.halt(err)
 	}
 	row, chain := record(s.tip.chain, root, b.Height, inputs)
-	a.pending = &preview{request: req, next: checkpoint{st, root, chain, digest("row", row)}, changes: changes, row: row}
+	a.pending = &preview{request: req, next: checkpoint{st, root, chain, row}, changes: changes}
 	return response(root, len(b.Transactions)), nil
 }
 
@@ -206,10 +205,10 @@ func (a *Application) Commit(context.Context, *abci.RequestCommit) (*abci.Respon
 		if root != p.next.root {
 			return errStore
 		}
-		if err := tx.Bucket(journal).Put(heightKey(h), p.row); err != nil {
+		if err := tx.Bucket(journal).Put(heightKey(h), p.next.row); err != nil {
 			return err
 		}
-		return idx.Put(heightKey(h), fingerprint(p.request, p.row))
+		return idx.Put(heightKey(h), fingerprint(p.request, p.next.row))
 	})
 	if err != nil {
 		s.failure = errors.Join(utxo.ErrCommitUncertain, err)

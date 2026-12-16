@@ -32,14 +32,17 @@ the entire ordered block against the proposed embedded commit without
 publishing changes. Reject invalid blocks in full.
 
 FinalizeBlock independently executes the decision. Compute the predicted
-AppHash by staging the touched records and rolling back the database
-transaction. Return one empty successful ExecTxResult per transaction and
-no validator updates. Commit publishes the checked root, ledger edits,
+AppHash by staging the touched paths in memory against a pinned read-only
+snapshot. Verify that the durable update produces the same root. Return
+one empty successful ExecTxResult per transaction and no validator
+updates. Commit publishes the checked root, ledger edits,
 journal row and request fingerprint atomically. Only the committed state is
 visible through Info and admission. Record a fingerprint binding the exact
 marshaled ABCI request to the local journal row. Historical retries return
 the corresponding root and results without advancing the tip. Conflicting
 finalizations and uncertain durable writes halt the application until reopen.
+Pin the latest journal row by comparing its full contents to the privately
+encoded checkpoint row. Never borrow memory from a closed transaction.
 On restart replay the journal and check the decision index before handshake.
 The index supports local replay and does not replace signed finality evidence.
 At height H+1 verify the header's AppHash and LastResultsHash for execution H.

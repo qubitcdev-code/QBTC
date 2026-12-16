@@ -91,7 +91,85 @@ def check_replica(result, report):
             "wrong durable checkpoint")
 
 
+def check_replay(evidence, pin, output):
+    # The live driver had a writable evidence mount. Only the original
+    # coordinator digest, held by this process, is an independent anchor.
+    require(digest(evidence / "manifest.bin") == pin, "changed evidence manifest")
+    with (evidence / "events.jsonl").open() as rows:
+        ready = json.loads(next(rows))
+    require(ready["kind"] == "ready" and ready["manifest_sha256"] == pin, "wrong recorded manifest pin")
+    lines = output.splitlines()
+    require(len(lines) == 2 and lines[0] == f"manifest_sha256={pin}", "wrong replay manifest pin")
+    require(lines[1] == (evidence / "report.json").read_text(), "wrong replay report")
+
+
+def check_space(work, docker_root, minimum=3):
+    prefix = [] if os.geteuid() == 0 else ["sudo", "-n"]
+    free = subprocess.check_output([*prefix, "df", "-B1", "--output=avail", "--", docker_root],
+                                   text=True, timeout=10).split()[-1]
+    value = min(shutil.disk_usage(work).free, int(free))
+    require(value >= minimum << 30, f"need {minimum} GiB free")
+    return value
+
+
+def completed_logs(handle, deadline, reserve):
+    # Only called after a successful exit. Read the same immutable log
+    # from the beginning on retry, without rerunning the container.
+    require(time.monotonic() < deadline, "offline replay timeout")
+    try:
+        return docker("logs", handle, timeout=15)
+    except subprocess.TimeoutExpired:
+        reserve()
+        require(time.monotonic() < deadline, "offline replay timeout")
+        return docker("logs", handle, timeout=15)
+
+
+def restart_compact(nodes, homes, inventory, evidence, reserve, audit):
+    from qnr2_retention import sealed
+    tails = []
+    for i in range(4):
+        sizes, digests = sealed(homes[i].parent, i)
+        tails.append(dict(before=sizes, before_sha256=digests))
+    target = max(s["tip"] for s in inventory) + 3
+    reserve()
+    start = time.monotonic_ns()
+    docker("start", *nodes)
+    while True:
+        reserve()
+        current = heights(nodes)
+        elapsed = time.monotonic_ns() - start
+        require(elapsed <= 600 * 10**9, "cold recovery timeout")
+        if healthy(current) and min(current) >= target:
+            break
+        time.sleep(1)
+    docker("stop", "-t", 20, *nodes)
+    require(docker("wait", *nodes).splitlines() == ["0"] * 5, "unclean cold shutdown")
+    for i, stop in enumerate(tails):
+        stop["after"], stop["after_sha256"] = sealed(homes[i].parent, i)
+    stores = [audit(i, "cold_replica") for i in range(5)]
+    record = dict(tails=tails, stores=stores, elapsed_ns=elapsed, heights=current)
+    (evidence / "cold.json").write_text(json.dumps(record, indent=2) + "\n")
+
+
 def run(args, work):
+    sustained = getattr(args, "sustain", False)
+    compact = getattr(args, "compact_validators", False)
+    cold = getattr(args, "cold_restart", False)
+    require(not cold or compact, "cold recovery requires compact validators")
+    if compact:
+        require(sustained and args.seconds == 300, "compact storage needs a full sustained run")
+        from qnr2_retention import allocation
+    free_bytes = []
+
+    def reserve(minimum=3):
+        free_bytes.append(check_space(work, docker_root, minimum))
+        return free_bytes[-1]
+
+    if sustained:
+        from check_qnr2_sustained import check as sustained_check, LANES
+        docker_root = docker("info", "--format", "{{.DockerRootDir}}")
+        reserve(12 if args.seconds == 300 else 4)
+
     tag = "qnr2-rate-" + secrets.token_hex(8)
     evidence = args.evidence.resolve()
     image = work / "image"
@@ -101,8 +179,13 @@ def run(args, work):
         (image / name).chmod(0o755)
     (image / "Dockerfile").write_text("FROM scratch\nCOPY node load /\n")
     label = "qbtc.qnr2.concurrent=" + tag
-    common = ["--label", label, "--read-only", "--tmpfs", "/tmp:rw,nosuid,nodev,mode=1777",
-              "--user", f"{os.getuid()}:{os.getgid()}", "--pull=never"]
+    common = ["--label", label, "--read-only", "--user", f"{os.getuid()}:{os.getgid()}", "--pull=never"]
+
+    def scratch():
+        if not sustained:
+            return ["--tmpfs", "/tmp:rw,nosuid,nodev,mode=1777"]
+        path = tempfile.mkdtemp(dir=work)
+        return ["-v", f"{path}:/tmp"]
     homes = [work / "homes" / f"node{i}" for i in range(5)]
     wallet = work / "homes" / "coordinator"
     nodes, samples = [], []
@@ -118,20 +201,44 @@ def run(args, work):
 
     def sample(phase):
         values = measure(nodes, homes)
+        if sustained:
+            values["free_bytes"] = reserve()
         samples.append(values)
         event("stats", phase=phase, **values)
+
+    def offline(*command):
+        opts = [*common, *scratch(), "--network=none", "-v", f"{evidence}:/out:ro"]
+        if not sustained:
+            return docker("run", "--rm", *opts, *command, timeout=600)
+        reserve()
+        deadline = time.monotonic() + 1800
+        handle = docker("run", "-d", *opts, *command)
+        while docker("inspect", "-f", "{{.State.Running}}", handle, timeout=15) == "true":
+            require(time.monotonic() < deadline, "offline replay timeout")
+            reserve()
+            time.sleep(2)
+        require(docker("wait", handle, timeout=15) == "0", "offline replay failed")
+        output = completed_logs(handle, deadline, reserve)
+        require(time.monotonic() < deadline, "offline replay timeout")
+        reserve()
+        return output
 
     docker("build", "--network=none", "-t", tag, image)
     try:
         network = docker("network", "create", "--internal", "--subnet", SUBNET, tag)
-        docker("run", "--rm", *common, "--network=none", "-v", f"{work}:/work",
+        docker("run", "--rm", *common, *scratch(), "--network=none", "-v", f"{work}:/work",
                tag, "/node", "init", "--experimental", "--root", "/work/homes",
-               "--bench-grants", args.rate * args.seconds)
+               *(["--compact-validators"] if compact else []),
+               "--bench-grants", LANES if sustained else args.rate * args.seconds)
+        pin = digest(wallet / "manifest.bin")
         shutil.copyfile(wallet / "manifest.bin", evidence / "manifest.bin")
+        require(digest(evidence / "manifest.bin") == pin, "wrong manifest copy")
         policy = ["--fair"] if args.policy == "fair" else []
+        if sustained:
+            policy = ["--throughput"]
         for i, home in enumerate(homes):
             name = f"{tag}-{i}"
-            docker("run", "-d", *common, "--network", tag, "--ip", f"172.29.198.{10+i}",
+            docker("run", "-d", *common, *scratch(), "--network", tag, "--ip", f"172.29.198.{10+i}",
                    "--name", name, "--log-driver=json-file", "-v", f"{home}:/home", tag, "/node",
                    "start", "--experimental", "--home", "/home", "--docker-subnet", SUBNET, *policy)
             nodes.append(name)
@@ -139,47 +246,86 @@ def run(args, work):
         validators = [json.loads((home / "qnr2.json").read_text())["Validator"] for home in homes[:4]]
         event("ready", heights=current, duration=args.seconds, rate=args.rate, policy=args.policy,
               validators=validators, node_sha256=digest(image / "node"), load_sha256=digest(image / "load"),
-              manifest_sha256=digest(evidence / "manifest.bin"))
+              manifest_sha256=pin, compact_validators=compact, cold_restart=cold)
+        print("Pinned manifest SHA-256", pin, flush=True)
         sample("before")
         driver = tag + "-load"
-        docker("run", "-d", *common, "--network", tag, "--name", driver, "-v", f"{evidence}:/out",
-               "-v", f"{wallet}:/keys:ro", tag, "/load", "bench", "/out", "/keys",
-               SUBNET, args.rate, args.seconds)
         deadline = time.monotonic() + args.seconds + 360
+        docker("run", "-d", *common, *scratch(), "--network", tag, "--name", driver, "-v", f"{evidence}:/out",
+               "-v", f"{wallet}:/keys:ro", tag, "/load",
+               "sustain" if sustained else "bench", "/out", "/keys", SUBNET,
+               *([] if sustained else [args.rate]), args.seconds)
         started = None
+
+        def stop_nodes():
+            require(started is not None and len(samples) > 1, "missing load interval")
+            current = wait_ready(nodes)
+            sample("after")
+            event("finished", heights=current, observed_seconds=time.monotonic() - started)
+            docker("stop", "-t", 20, *nodes)
+
+        stopped = False
         next_sample = 0
-        while docker("inspect", "-f", "{{.State.Running}}", driver) == "true":
+        while docker("inspect", "-f", "{{.State.Running}}", driver, timeout=15) == "true":
             now = time.monotonic()
             require(now < deadline, "benchmark timeout")
             if started is None and (evidence / "started").exists():
                 started = now
+                next_sample = now
                 event("load", rate=args.rate, seconds=args.seconds, policy=args.policy)
-            if started is not None and now >= next_sample:
-                sample("running")
+            if sustained and not stopped and (evidence / "collected").exists():
+                stop_nodes()
+                stopped = True
+            if now >= next_sample:
+                if started is not None and not stopped:
+                    sample("running")
+                elif sustained:
+                    reserve()
                 next_sample = now + 3
             time.sleep(0.2)
-        require(docker("wait", driver) == "0", "driver failed")
-        require(started is not None and len(samples) > 1, "missing load interval")
-        current = wait_ready(nodes)
-        sample("after")
-        event("finished", heights=current, observed_seconds=time.monotonic() - started)
-        docker("stop", "-t", 20, *nodes)
-        offline = ["run", "--rm", *common, "--network=none", "-v", f"{evidence}:/out:ro"]
-        docker(*offline, tag, "/load", "verify", "/out", timeout=600)
+        require(docker("wait", driver, timeout=15) == "0", "driver failed")
+        require(time.monotonic() < deadline, "benchmark timeout")
+        if not stopped:
+            stop_nodes()
+        if sustained:
+            require(docker("wait", *nodes, timeout=30).splitlines() == ["0"] * 5, "unclean node shutdown")
+            require(digest(evidence / "manifest.bin") == pin, "changed evidence manifest")
+            output = offline(tag, "/load", "verify-sustain", "/out", args.seconds)
+            check_replay(evidence, pin, output)
+        else:
+            offline(tag, "/load", "verify", "/out")
         report = json.loads((evidence / "report.json").read_text())
         benchmark = json.loads((evidence / "benchmark.json").read_text())
         require(benchmark["rate"] == args.rate and benchmark["seconds"] == args.seconds,
                 "wrong workload profile")
-        for i, home in enumerate(homes):
-            result = docker(*offline, "-v", f"{home}/data:/data", tag, "/load", "replica",
-                            "/out", "/data/qnr2.db", timeout=600)
+
+        def audit(i, kind):
+            home = homes[i]
+            item = None
+            if compact:
+                data = home / "data"
+                item = json.loads(offline("-v", f"{data}:/data:ro", tag, "/load", "history", "/data"))
+                item["bytes"] = allocation(data, active=False)
+            result = offline("-v", f"{home}/data:/data", tag, "/load", "replica", "/out", "/data/qnr2.db")
             check_replica(result, report)
-            event("replica", node=i, result=result)
-        metrics = check(evidence)
-        (evidence / "summary.json").write_text(json.dumps(metrics, indent=2, allow_nan=False) + "\n")
+            event(kind, node=i, result=result)
+            return item
+
+        inventory = [audit(i, "replica") for i in range(5)]
+        if compact:
+            (evidence / "compact.json").write_text(json.dumps(inventory, indent=2) + "\n")
+            if cold:
+                restart_compact(nodes, homes, inventory, evidence, reserve, audit)
+            metrics = sustained_check(evidence, args.seconds, compact=True, cold=cold)
+        else:
+            metrics = sustained_check(evidence, args.seconds) if sustained else check(evidence)
         summary = {"rate": args.rate, "seconds": args.seconds, "policy": args.policy,
                    "height": report["height"], "app_hash": report["app_hash"],
                    "resources": summarize(samples)}
+        if sustained:
+            reserve()
+            summary.update(manifest_sha256=pin, min_free_bytes=min(free_bytes))
+        (evidence / "summary.json").write_text(json.dumps(metrics, indent=2, allow_nan=False) + "\n")
         (evidence / "resources.json").write_text(json.dumps(summary, indent=2, allow_nan=False) + "\n")
     except Exception:
         for name in docker("ps", "-aq", "--filter", "label=" + label).split():
@@ -197,10 +343,27 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for option in ("node", "load", "evidence"):
         parser.add_argument("--" + option, type=Path, required=True)
-    parser.add_argument("--rate", type=int, required=True, choices=(10, 50, 100))
-    parser.add_argument("--seconds", type=int, default=30, choices=(5, 30))
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--rate", type=int, choices=(10, 50, 100))
+    mode.add_argument("--sustain", action="store_true", help="measure signed execution at 110 offered TPS")
+    parser.add_argument("--seconds", type=int, default=30, choices=(5, 30, 300))
+    parser.add_argument("--compact-validators", action="store_true",
+                        help="require pruned validators during the 300-second sustained test")
+    parser.add_argument("--cold-restart", action="store_true",
+                        help="restart and audit all compact-profile nodes after the benchmark")
     parser.add_argument("--policy", choices=("fifo", "fair"), default="fifo")
     args = parser.parse_args()
+    if args.cold_restart and not args.compact_validators:
+        parser.error("--cold-restart requires --compact-validators")
+    if args.compact_validators and (not args.sustain or args.seconds != 300):
+        parser.error("--compact-validators requires --sustain --seconds 300")
+    if args.sustain:
+        from check_qnr2_sustained import RATE
+        if args.seconds == 5 or args.policy != "fifo":
+            parser.error("--sustain requires 30 or 300 seconds and FIFO")
+        args.rate = RATE
+    elif args.seconds == 300:
+        parser.error("300 seconds requires --sustain")
     os.umask(0o077)
     require(shutil.disk_usage(args.evidence.resolve().parent).free >= 4 << 30, "need 4 GiB free")
     args.evidence.mkdir(mode=0o700)

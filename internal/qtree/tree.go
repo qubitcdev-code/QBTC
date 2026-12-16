@@ -64,14 +64,18 @@ func leaf(path digest, value []byte) node {
 }
 
 func (n node) encode() []byte {
+	return n.encodeInto(new([98]byte))
+}
+
+func (n node) encodeInto(buf *[98]byte) []byte {
 	if n.depth == 256 {
-		b := make([]byte, 65)
+		b := buf[:65]
 		b[0] = 'L'
 		copy(b[1:], n.path[:])
 		copy(b[33:], n.child[0][:])
 		return b
 	}
-	b := make([]byte, 98)
+	b := buf[:]
 	b[0] = 'B'
 	b[1] = byte(n.depth)
 	copy(b[2:], n.path[:])
@@ -137,36 +141,62 @@ func Walk(tx *bolt.Tx, visit func([]byte, []byte) error) error {
 	return nil
 }
 
-// Stage changed paths so large initial loads write sorted node IDs to bbolt.
+// A node superseded inside this batch never reached storage. Only
+// retire nodes from the snapshot. Keep the two sets separate because
+// an edit can also restore a retired node by its original digest.
 type batch struct {
-	tree  *bolt.Bucket
-	edits map[digest][]byte
+	tree    *bolt.Bucket
+	staged  map[digest]node
+	retired map[digest]struct{}
+}
+
+func newBatch(tree *bolt.Bucket) batch {
+	return batch{tree: tree, staged: make(map[digest]node), retired: make(map[digest]struct{})}
 }
 
 func (b batch) read(id digest) (node, error) {
-	raw, ok := b.edits[id]
-	if !ok {
-		raw = b.tree.Get(id[:])
+	if n, ok := b.staged[id]; ok {
+		// Private, immutable copy hashed by save.
+		return n, nil
 	}
-	return decode(raw, id)
+	if _, gone := b.retired[id]; gone || b.tree == nil {
+		return node{}, corrupt
+	}
+	return decode(b.tree.Get(id[:]), id)
 }
 
 func (b batch) save(n node) digest {
-	raw := n.encode()
+	var buf [98]byte
+	raw := n.encodeInto(&buf)
 	id := hash(raw[0], raw[1:])
-	b.edits[id] = raw
+	b.staged[id] = n
 	return id
 }
 
+func (b batch) retire(id digest) {
+	if _, ok := b.staged[id]; ok {
+		delete(b.staged, id)
+		return
+	}
+	b.retired[id] = struct{}{}
+}
+
 func (b batch) flush() error {
-	ids := make([]digest, 0, len(b.edits))
-	for id := range b.edits {
-		ids = append(ids, id)
+	ids := make([]digest, 0, len(b.staged)+len(b.retired))
+	for id := range b.retired {
+		if _, restored := b.staged[id]; !restored {
+			ids = append(ids, id)
+		}
+	}
+	for id := range b.staged {
+		if _, restored := b.retired[id]; !restored {
+			ids = append(ids, id)
+		}
 	}
 	slices.SortFunc(ids, func(a, c digest) int { return bytes.Compare(a[:], c[:]) })
 	for _, id := range ids {
-		if raw := b.edits[id]; raw != nil {
-			if err := b.tree.Put(id[:], raw); err != nil {
+		if n, ok := b.staged[id]; ok {
+			if err := b.tree.Put(id[:], n.encode()); err != nil {
 				return err
 			}
 		} else if err := b.tree.Delete(id[:]); err != nil {
@@ -181,7 +211,7 @@ type edit struct {
 	before, after []byte
 }
 
-// update verifies the old record while descending. A nil edits map makes
+// update verifies the old record while descending. A nil staging map makes
 // this a read-only lookup, with no pending nodes.
 func (b batch) update(id digest, e edit, minDepth int) (digest, error) {
 	var n node
@@ -205,7 +235,7 @@ func (b batch) update(id digest, e edit, minDepth int) (digest, error) {
 			if next == n.child[side] {
 				return id, nil
 			}
-			b.edits[id] = nil
+			b.retire(id)
 			if next == empty {
 				return n.child[1-side], nil
 			}
@@ -220,11 +250,11 @@ func (b batch) update(id digest, e edit, minDepth int) (digest, error) {
 	} else if e.before != nil {
 		return digest{}, corrupt
 	}
-	if b.edits == nil || (e.before == nil && e.after == nil) {
+	if b.staged == nil || (e.before == nil && e.after == nil) {
 		return id, nil
 	}
 	if e.before != nil {
-		b.edits[id] = nil
+		b.retire(id)
 	}
 	if e.after == nil {
 		return empty, nil
@@ -259,9 +289,20 @@ func Get(tx *bolt.Tx, key []byte) ([]byte, error) {
 	return bytes.Clone(v), nil
 }
 
+// Preview returns the same digest as Apply without modifying the
+// transaction. Each raw key has just one final edit, so its previous
+// value comes from the snapshot. Intermediate paths live in the private batch.
+func Preview(tx *bolt.Tx, changes map[string][]byte) (digest, error) {
+	return updateRoot(tx, changes, false)
+}
+
 // Apply writes one final value per key. Nil removes a record. The caller
 // must roll back the entire transaction on error.
 func Apply(tx *bolt.Tx, changes map[string][]byte) (digest, error) {
+	return updateRoot(tx, changes, true)
+}
+
+func updateRoot(tx *bolt.Tx, changes map[string][]byte, write bool) (digest, error) {
 	root, err := Root(tx)
 	if err != nil {
 		return digest{}, err
@@ -274,19 +315,30 @@ func Apply(tx *bolt.Tx, changes map[string][]byte) (digest, error) {
 		keys = append(keys, k)
 	}
 	slices.Sort(keys)
-	for _, name := range [][]byte{records, nodes, meta} {
-		if _, err := tx.CreateBucketIfNotExists(name); err != nil {
-			return digest{}, err
+	if write {
+		for _, name := range [][]byte{records, nodes, meta} {
+			if _, err := tx.CreateBucketIfNotExists(name); err != nil {
+				return digest{}, err
+			}
 		}
 	}
 	data := tx.Bucket(records)
-	b := batch{tree: tx.Bucket(nodes), edits: make(map[digest][]byte)}
+	b := newBatch(tx.Bucket(nodes))
 	for _, key := range keys {
 		k, v := []byte(key), changes[key]
-		old := data.Get(k)
+		var old []byte
+		if data != nil {
+			old = data.Get(k)
+			if old == nil && data.Bucket(k) != nil {
+				return digest{}, corrupt
+			}
+		}
 		root, err = b.update(root, edit{path: hash('K', k), before: old, after: v}, 0)
 		if err != nil {
 			return digest{}, err
+		}
+		if !write {
+			continue
 		}
 		if v == nil {
 			err = data.Delete(k)
@@ -296,6 +348,9 @@ func Apply(tx *bolt.Tx, changes map[string][]byte) (digest, error) {
 		if err != nil {
 			return digest{}, err
 		}
+	}
+	if !write {
+		return root, nil
 	}
 	if err := b.flush(); err != nil {
 		return digest{}, err

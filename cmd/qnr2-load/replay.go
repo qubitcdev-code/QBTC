@@ -26,6 +26,7 @@ type decision struct {
 
 type replay struct {
 	grants            int
+	sustainedSeconds  int
 	doc               *types.GenesisDoc
 	db                *qledger.Store
 	prev              *types.Block
@@ -80,7 +81,7 @@ func (r *replay) report(successor []byte) ([]byte, error) {
 		slots[i] = balances[v.Owner]
 		delete(balances, v.Owner)
 	}
-	if len(balances) != 0 || (r.grants <= 1 && r.claims == 0) || (r.grants > 1 && (r.claims != 0 || r.transfers != r.grants)) || r.transfers == 0 {
+	if len(balances) != 0 || !r.complete() {
 		return nil, mismatch
 	}
 	return json.Marshal(map[string]any{
@@ -213,6 +214,16 @@ func run(args []string) error {
 	r := &replay{grants: grants, doc: doc, db: db, results: sm.TxResultsHash(nil)}
 	var data []byte
 	switch mode {
+	case "verify-sustain":
+		if len(args) != 3 || !r.selectSustained(args[2]) {
+			return mismatch
+		}
+		data, err = r.verify(dir)
+	case "sustain":
+		if len(args) != 5 || !r.selectSustained(args[4]) {
+			return mismatch
+		}
+		data, err = r.measure(dir, args[2], args[3], sustainedRate, r.sustainedSeconds)
 	case "verify":
 		data, err = r.verify(dir)
 	case "bench":
@@ -225,7 +236,7 @@ func run(args []string) error {
 	if err != nil {
 		return err
 	}
-	if mode == "retention" || mode == "soak" || mode == "live" || mode == "bench" {
+	if mode == "retention" || mode == "soak" || mode == "live" || mode == "bench" || mode == "sustain" {
 		if err = os.WriteFile(filepath.Join(dir, "report.json"), data, 0600); err != nil {
 			return err
 		}

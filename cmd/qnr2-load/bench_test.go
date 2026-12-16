@@ -90,7 +90,7 @@ type benchTransport func(*http.Request) (*http.Response, error)
 func (f benchTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
 func TestBenchmarkOffer(t *testing.T) {
-	for _, rate := range []int{10, 50, 100} {
+	for _, rate := range []int{10, 50, 100, sustainedRate} {
 		t.Run(fmt.Sprint(rate), func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				const delay = 400 * time.Millisecond
@@ -121,17 +121,16 @@ func TestBenchmarkOffer(t *testing.T) {
 				})
 				client, err := rpc.NewWithClient("http://localhost:26657", "/websocket", &http.Client{Transport: transport})
 				must(t, err)
-				txs := make([][]byte, 33)
+				txs := make([]chan []byte, 33)
 				rows := make([]receipt, len(txs))
 				for i := range txs {
-					txs[i] = []byte{byte(i)}
+					txs[i] = make(chan []byte, 1)
+					txs[i] <- []byte{byte(i)}
 				}
-				done := make(chan struct{})
-				go offer(t.Context(), client, time.Now(), rate, txs, rows, done)
-				<-done
+				must(t, offer(t.Context(), client, time.Now(), rate, txs, rows))
 				for i, row := range rows {
 					want := time.Second * time.Duration(i) / time.Duration(rate)
-					// The 33rd call waits for a free slot at 100 TPS.
+					// The 33rd call waits for a free slot at 100 or 110 TPS.
 					if i == 32 {
 						want = max(want, delay)
 					}
