@@ -15,6 +15,10 @@ must retain H through their respective tips. The successor H+1 authenticates
 H. A mismatched signed header, engine gap, pending decision or application
 mismatch is fatal. Finish ordinary crash recovery before trying again.
 See the [snapshot format](../protocol/qnr2-snapshot.md) for size limits.
+Check the first 16 bytes for the portable version. A snapshot with more
+than 262,144 records needs a version 2 reader in both the node and the
+wallet. Keep the original binary and full journal until the new reader
+has passed recovery. Never change a magic byte to force compatibility.
 
 Use a new file in a private directory on a local filesystem supporting
 atomic hard links and directory sync. Use the same command version for
@@ -94,3 +98,91 @@ offline operation can leave hidden staging paths named
 `.qnr2-restore-*` or `.qnr2-snapshot-*`. They are never startup targets.
 Inspect them with the home stopped and remove only confirmed remnants of
 your own interrupted operation.
+
+## Capacity and compatibility
+
+Use a fresh private directory for the optional signed fixtures. The
+short wallet test checks a digest from the original version 1 writer.
+The next two tests share three public snapshot files. The producer
+creates the directory exclusively. The wallet checks the expected
+digests, every owner page and rejection of stale cursors and older
+heights. Remove the disposable directory after verification.
+
+```sh
+go test -tags snapshot_scale -short -count=1 -run '^TestLargeSnapshotWallet$' ./cmd/qnr2-wallet
+work=$(mktemp -d) || exit 1
+export QBTC_SNAPSHOT_BOUNDARY_DIR="$work/checkpoints"
+go test -tags snapshot_scale -count=1 -timeout 50m -v -run '^TestSnapshotVersionTransitions$' ./internal/qledger
+go test -tags snapshot_scale -count=1 -timeout 40m -v -run '^TestSnapshotOwnerTransitions$' ./cmd/qnr2-wallet
+go test -tags snapshot_scale -count=1 -timeout 3h -v -run '^TestLargeSnapshotWallet$' ./cmd/qnr2-wallet
+```
+
+The final test builds a full journal from 396,000 signed one-input
+transfers followed by one more payment. At the base it retains just two
+live coins. It independently checks validator signatures, committed
+results, restored balances, issuance and counters, reopened execution
+and a byte-identical export. It queries the historical output after its
+successor spent it. This is an offline capacity test using public test
+keys and simulated block times. See the separate
+[sustained run](qnr2-sustained.md) for confirmation throughput.
+
+Reserve several GiB of temporary disk space. The 32 MiB cap applies
+only to the portable file. A complete journal, restored application,
+disposable verification tree, wallet index and database mappings require
+additional resources.
+
+### Observed local results
+
+Two independent arm64 processes used the same signed fixture, one on
+macOS and one in a network-disabled Linux container on that Mac. Each
+used `GOMAXPROCS=4`. The container had a 6 GiB memory limit.
+The tests overlapped other local work. These are individual observations
+with possible filesystem cache hits.
+
+Both produced a 13,996,607-byte version 2 file with 396,005 records at
+height 3,094 and SHA-256
+`71da6887666f979069c7f17cfa86f792b97161c04e3c83fca4bb1cd74cbba81d`.
+The AppHash was
+`ea850916d4be636b1cd3eb0a09346978fe2890edf858456133c076dc7e5aa9b7`.
+After replaying the next payment the reopened AppHash matched the full
+journal in both environments at
+`9d6044def5f555ba7ecedec68d39bb27d0c8713d552692a8a089b71a050dad73`.
+Both wallets returned the original historical balance of 6,832,000
+atoms before and after reopening the index.
+
+| Measurement | macOS | Linux Docker |
+| --- | ---: | ---: |
+| Full audit and export, seconds | 129.58 | 99.82 |
+| Restore, open, execute one block and reopen, seconds | 56.23 | 69.62 |
+| Re-export and compare, seconds | 17.23 | 19.75 |
+| First wallet load and query, seconds | 16.31 | 18.05 |
+| Reopened wallet load and query, seconds | 16.53 | 17.68 |
+| Full journal file, MiB | 2,283.34 | 2,263.90 |
+| Restored application file, MiB | 353.36 | 341.57 |
+| Process peak RSS observed, GiB | 2.73 | 2.59 |
+
+The macOS measurement used the test binary's maximum resident set from
+`time -l`. Linux samples read `VmHWM` every five seconds. Sampling can
+miss a final peak. RSS includes database mappings and the full run,
+including journal construction. It is not a per-wallet memory budget.
+
+The separate high-coin test used three consecutive signed heights.
+The wallet checked all 46,083 pages on macOS, rejected cursors from
+previous files and refused to reopen height 132 after 133. Peak
+wallet test RSS was 755.92 MiB. The version 1 reader at `b4a3137`
+accepted both version 1 files and rejected the version 2 file
+and restored database. Neither reader treated a restored database
+as a full journal.
+
+| Height | Version | Live coins | Permanent IDs | Total including header | Pages |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 131 | 1 | 245,753 | 16,390 | 262,144 | 15,361 |
+| 132 | 2 | 245,753 | 16,391 | 262,145 | 15,361 |
+| 133 | 1 | 245,751 | 16,392 | 262,144 | 15,361 |
+
+The new wallet also reproduced all 67 page responses from the original
+30-minute version 1 checkpoint at height 3,346. Replaying the 198,000
+archived transfers from genesis with the compact audit representation
+produced a byte-identical execution report. Every new permanent ID
+costs 34 portable bytes and each live coin costs 94 bytes. Keep the
+archive and monitor both the byte and live coin limits.

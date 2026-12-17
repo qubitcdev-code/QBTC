@@ -1,6 +1,7 @@
 # Offline QNR2 application snapshots
 
 [Issue 209](https://github.com/qubitcdev-code/QBTC/issues/209) |
+[Issue 215](https://github.com/qubitcdev-code/QBTC/issues/215) |
 [Execution](qnr2-execution.md) | [Finality](qnr2-finality.md) |
 [Recovery](qnr2-comet.md) | [Retention](qnr2-retention.md)
 
@@ -36,14 +37,14 @@ The maximum file size is 32 MiB. Fields occur once in this order.
 
 | Field | Encoding |
 | --- | --- |
-| Version | ASCII `QNR2/SNAPSHOT/1` followed by one zero byte |
+| Version | ASCII `QNR2/SNAPSHOT/1` or `QNR2/SNAPSHOT/2` followed by one zero byte |
 | Manifest | 32-byte SHA-256 of the exact binary genesis manifest |
 | Height H | uint64 in 1 through 2^63 - 2 |
 | Successor | uint32 length then CometBFT v0.40.1 SignedHeader protobuf, at most 64 KiB |
 | Parent journal chain | 32 bytes from H - 1 |
 | Journal row H | uint32 length then the exact row, at most 1 MiB + 1 KiB |
 | Decision H | 32-byte request digest then 32-byte decision fingerprint |
-| Record count | uint32 in 1 through 262144 |
+| Record count | Nonzero uint32, subject to the version and byte limits below |
 | Raw tree records | Strictly increasing binary keys, each followed by the exact value |
 
 Use the pinned CometBFT protobuf encoder to reproduce the successor
@@ -62,6 +63,34 @@ identifies its exact layout.
 | C | 37 | 57 |
 | H | 1 | 420 |
 | I | 33 | 1 |
+
+The actual record count at H selects exactly one portable version.
+Reject any other version, even with a new file digest. A byte-identical
+export also requires the same signed successor and journal metadata.
+
+| Portable version | Total records | Additional conditions |
+| --- | ---: | --- |
+| 1 | 1 to 262,144 | Preserve the original bytes and SHA-256 |
+| 2 | Above 262,144 | Only permanent IDs can extend the record budget |
+
+Both versions require exactly one H and at most 262,143 live C records.
+Count every I, including spent and grant IDs. Before decoding the first
+record, check that the remaining bytes can hold at least 34 bytes per
+declared record. The entire file, including the journal row and successor,
+must still fit in 32 MiB. A large ID set can exhaust the byte budget
+even when the live coin count is below its limit.
+The importer checks ordering across all 4,096-record reconstruction
+batches. Independent tree audit still uses memory proportional to the
+number of records and temporary disk space for a complete tree.
+
+Version 1 readers reject version 2. Updated readers accept both versions.
+The database bucket `QNR2/snapshot/1` identifies the local container
+schema and holds either exact portable payload. An older reader cannot
+open a restored version 2 database as a full journal. These versions
+do not affect transaction bytes, consensus or the AppHash. Consolidating
+multiple inputs can reduce the record count, so a later export can use
+version 1 again. Enforce rollback protection using the trusted height,
+chain, block identity and snapshot digest independently of the version.
 
 Include every live coin and every permanent transaction ID, even after
 spending. Preserve lock heights, all genesis IDs and the full monetary
@@ -100,5 +129,8 @@ claims, locks, fees, replay conflicts, later exports and restarts. Require
 identical AppHash, result hash, balances, permanent IDs, counters and
 issuance. Reject wrong pins, manifests, successors, metadata, missing
 records, corrupted bases, incomplete suffixes and occupied destinations.
-Measure the retained file sizes and reopen time separately. The active
-tree and permanent ID set still grow with usage.
+Check both sides of the version threshold, including a return to
+version 1, and require a large file to reproduce the same historical
+wallet results as the original journal. Measure the retained file sizes
+and reopen time separately. The active tree and permanent ID set still
+grow with usage.
