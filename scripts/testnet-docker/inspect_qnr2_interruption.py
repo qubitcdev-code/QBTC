@@ -1,0 +1,250 @@
+#!/usr/bin/env python3
+"""Describe one interrupted local run. Never produce an acceptance result."""
+
+import argparse
+from bisect import bisect_left
+from collections import Counter
+from hashlib import sha256
+from itertools import groupby
+import json
+from pathlib import Path
+import re
+
+from check_qnr2_live import require
+from check_qnr2_sustained import LANES, LONG_SECONDS, MICROS, RATE, TARGET
+
+
+SHA256 = re.compile("[0-9a-f]{64}")
+ACKS = ("admitted", "unknown", "rejected", "mismatch")
+CLOCKS = ("SentUS", "AckUS", "IncludedUS", "ConfirmedUS")
+NUMERIC = ("Index", "Height", "Fee", *CLOCKS)
+FIELDS = {*NUMERIC, "Hash", "Status"}
+
+
+def unique(pairs):
+    obj = dict(pairs)
+    require(len(obj) == len(pairs), "duplicate JSON field")
+    return obj
+
+
+def decode(data):
+    obj = json.loads(data, object_pairs_hook=unique)
+    require(type(obj) is dict, "expected JSON object")
+    return obj
+
+
+def metadata(path):
+    with path.open("rb") as stream:
+        data = stream.read(1025)
+    require(len(data) <= 1024, "oversized metadata")
+    return decode(data)
+
+
+def read_metadata(directory, pin):
+    require(SHA256.fullmatch(pin), "invalid external manifest pin")
+    require(metadata(directory / "run-status.json") == {"outcome": "incomplete"},
+            "expected an incomplete run")
+    offset = 44 + 4 * (1952 + 8 + 32)
+    size = offset + 4 + LANES * 57
+    with (directory / "manifest.bin").open("rb") as stream:
+        manifest = stream.read(size + 1)
+    require(len(manifest) == size and manifest[:4] == b"QNR2" and
+            int.from_bytes(manifest[offset:offset + 4], "little") == LANES and
+            sha256(manifest).hexdigest() == pin, "wrong manifest")
+    with (directory / "events.jsonl").open("rb") as stream:
+        line = stream.readline(65537)
+        require(len(line) <= 65536, "oversized ready event")
+        ready = decode(line)
+    require(ready["kind"] == "ready" and ready["manifest_sha256"] == pin and
+            ready["policy"] == "fifo" and ready["compact_validators"] is True and
+            ready["cold_restart"] is True, "wrong ready event")
+    bench = metadata(directory / "benchmark.json")
+    require(set(bench) == {"seconds", "rate", "elapsed_us"}, "unexpected benchmark")
+    for obj, key in ((bench, "seconds"), (ready, "duration")):
+        require(type(obj["rate"]) is int and obj["rate"] == RATE and
+                type(obj[key]) is int and obj[key] == LONG_SECONDS, "wrong long profile")
+    elapsed = bench["elapsed_us"]
+    require(type(elapsed) is int and 0 < elapsed < 2**63, "invalid observation duration")
+    return elapsed
+
+
+def receipts(path):
+    with path.open("rb") as stream:
+        while line := stream.readline(1025):
+            require(len(line) <= 1024, "oversized receipt")
+            yield decode(line)
+
+
+def slowest(times, elapsed):
+    """Sweep complete minutes through the final fractional second."""
+    width = 60 * MICROS
+    last = min(elapsed, LONG_SECONDS * MICROS) - width
+    if last < 0:
+        return None
+    times = sorted(times)
+    best = (bisect_left(times, width), 0)
+    # Only moving past a group on the left can lower the count.
+    for t, _ in groupby(times):
+        if t >= last:
+            break
+        start = t + 1
+        best = min(best, (bisect_left(times, start + width) - bisect_left(times, start), start))
+    count, start = best
+    return dict(start_us=start, end_us=start + width, confirmed=count,
+                confirmed_tps=round(count / 60, 3), below_target=count < TARGET * 60)
+
+
+def due(index):
+    return index * MICROS // RATE
+
+
+def boundary(index, parent, elapsed):
+    # offer waits for the slot before checking the lane or cancellation.
+    # The driver joins it before writing the elapsed duration.
+    require(due(index) <= elapsed, "first unsent slot is in the future")
+    result = dict(index=index, due_us=due(index), lane=index % LANES, parent=None)
+    if parent is not None:
+        sent = parent["SentUS"]
+        confirmed = parent["ConfirmedUS"]
+        result["parent"] = dict(index=parent["Index"], status=parent["Status"],
+                                sent_us=sent, send_delay_us=sent - due(parent["Index"]),
+                                time_to_reuse_at_send_us=due(index) - sent,
+                                height=parent["Height"] or None,
+                                included_us=parent["IncludedUS"] or None,
+                                confirmed_us=confirmed or None,
+                                confirmed_by_due=bool(confirmed and confirmed <= due(index)))
+    return result
+
+
+def peak_rpc(changes):
+    """Count observed half-open send-to-response intervals at microsecond resolution."""
+    active = peak = 0
+    for t in sorted(changes):
+        active += changes[t]
+        peak = max(peak, active)
+    require(peak <= 32, "RPC overlap exceeds the worker limit")
+    return peak
+
+
+def check_blocks(blocks):
+    """The driver can fail while signing a child inside the last batch."""
+    previous = 0
+    for height in sorted(blocks):
+        observations = blocks[height]
+        # Each transfer in this profile consumes exactly one input.
+        require(len(observations) <= 128, "block exceeds the input limit")
+        stamps = {final for _, final in observations if final}
+        require(len(stamps) <= 1, f"conflicting successor times at height {height}")
+        first, last = min(observations)[0], max(observations)[0]
+        stamp = next(iter(stamps), 0)
+        require(previous <= first and (not stamp or stamp >= last), "out-of-order block observations")
+        pending = [seen for seen, final in observations if not final]
+        if pending:
+            require(height == max(blocks), "missing earlier successor")
+            if stamp:
+                # Inclusion order can tie at microsecond resolution.
+                require(max(seen for seen, final in observations if final) <= min(pending),
+                        "non-prefix confirmation times")
+                return height
+        previous = stamp
+    return None
+
+
+def summarize(rows, elapsed):
+    lanes, hashes, blocks = {}, set(), {}
+    acks, included, confirmed = Counter(), Counter(), Counter()
+    changes = Counter()
+    times = []
+    total = RATE * LONG_SECONDS
+    first_unsent = None
+    failed_parent = None
+    signing = {}
+    count = 0
+    for i, r in enumerate(rows):
+        require(i < total and set(r) == FIELDS and all(type(r[k]) is int and 0 <= r[k] < 2**63
+                for k in NUMERIC) and r["Index"] == i, f"invalid receipt at index {i}")
+        status, tx = r["Status"], r["Hash"]
+        sent, ack, seen, final = (r[k] for k in CLOCKS)
+        height = r["Height"]
+        parent = lanes.get(i % LANES)
+        require(type(tx) is str and status in (*ACKS, "unsent"), f"invalid status or hash at {i}")
+        if tx:
+            require(SHA256.fullmatch(tx) and tx not in hashes and r["Fee"] == 8 << (i % 3),
+                    f"invalid hash or fee at {i}")
+            hashes.add(tx)
+            require(parent is None or parent["ConfirmedUS"], f"unconfirmed input at {i}")
+        else:
+            require(status == "unsent" and i >= LANES and not r["Fee"], f"missing spend at {i}")
+            if parent["ConfirmedUS"]:
+                # follow can exit after recording the parent's timestamp,
+                # before storing the new spend. That stops the replay.
+                require(failed_parent is None, "multiple missing follow-up spends")
+                failed_parent = parent
+        count += 1
+        lanes[i % LANES] = r
+        if status == "unsent":
+            require(not (sent or ack or seen or final or height), f"activity on unsent slot {i}")
+            if first_unsent is None:
+                first_unsent = boundary(i, parent, elapsed)
+            continue
+        require(first_unsent is None and due(i) <= sent <= ack <= elapsed and ack > 0,
+                f"invalid offer at {i}")
+        if parent is not None:
+            require(sent >= parent["ConfirmedUS"] and (not height or height >= parent["Height"] + 2),
+                    f"early lane reuse at {i}")
+        acks[status] += 1
+        changes[sent] += 1
+        changes[ack] -= 1
+        if not seen:
+            require(not height and not final, f"missing inclusion at {i}")
+            continue
+        require(height > 1 and sent <= seen <= elapsed and (not final or seen <= final <= elapsed),
+                f"invalid observation at {i}")
+        blocks.setdefault(height, []).append((seen, final))
+        included[status] += 1
+        if final:
+            confirmed[status] += 1
+            times.append(final)
+            if i + LANES < total:
+                signing[height] = max(signing.get(height, 0), seen)
+
+    require(count == total, "truncated receipts")
+    partial = check_blocks(blocks)
+    if partial is not None:
+        # An interruption within a batch requires a follow-up signing
+        # or lane publication at its last recorded confirmation.
+        require(signing.get(partial) == max(seen for seen, final in blocks[partial] if final),
+                "partial batch without a scheduled follow-up")
+    if failed_parent is not None:
+        last = max(blocks)
+        require(failed_parent["Height"] == last and failed_parent["IncludedUS"] ==
+                max(seen for seen, final in blocks[last] if final), "missing earlier follow-up spend")
+    sent, seen, final = sum(acks.values()), sum(included.values()), len(times)
+    return dict(outcome="incomplete", accepted=False, signed_replay=False, elapsed_us=elapsed,
+                sent=sent, unsent=total - sent, included=seen, confirmed=final,
+                no_observed_inclusion=sent - seen, included_without_confirmation=seen - final,
+                partial_confirmation_height=partial, peak_rpc_overlap=peak_rpc(changes),
+                by_ack={k: dict(sent=acks[k], included=included[k], confirmed=confirmed[k]) for k in ACKS},
+                first_unsent=first_unsent, slowest_complete_minute=slowest(times, elapsed))
+
+
+def inspect(directory, pin):
+    elapsed = read_metadata(directory, pin)
+    result = summarize(receipts(directory / "transactions.jsonl"), elapsed)
+    return dict(result, manifest_sha256=pin)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("directory", type=Path)
+    parser.add_argument("--manifest-pin", required=True)
+    args = parser.parse_args()
+    try:
+        report = inspect(args.directory, args.manifest_pin)
+    except (ValueError, KeyError, OSError, RecursionError) as error:
+        parser.error(str(error))
+    print(json.dumps(report, sort_keys=True))
+
+
+if __name__ == "__main__":
+    main()

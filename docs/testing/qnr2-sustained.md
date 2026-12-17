@@ -130,6 +130,10 @@ the following conditions.
   alone cannot certify recovery. This is local evidence for one host and
   four signing wallets. It makes no claim about public networks.
 
+If the long driver saved partial receipts, keep the original failure and
+use the [interruption report](qnr2-interruption.md) to investigate it.
+Never append a second run or change the status to make a replay pass.
+
 Use the same Linux guest setup and verifier files described below.
 Reserve enough space for full journals, the archive and concurrent cold
 startup. Keep the printed manifest pin separately and compare it on
