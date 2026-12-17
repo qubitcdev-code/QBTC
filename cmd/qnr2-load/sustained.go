@@ -25,6 +25,8 @@ func (r *replay) selectSustained(seconds string) bool {
 		r.sustainedSeconds = 30
 	case "300":
 		r.sustainedSeconds = 300
+	case "1800":
+		r.sustainedSeconds = 1800
 	default:
 		return false
 	}
