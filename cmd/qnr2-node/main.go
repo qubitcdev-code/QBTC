@@ -38,8 +38,11 @@ func main() {
 }
 
 func run(ctx context.Context, args []string) error {
+	if len(args) > 0 && (args[0] == "snapshot" || args[0] == "restore") {
+		return snapshotCommand(ctx, args)
+	}
 	if len(args) == 0 || (args[0] != "init" && args[0] != "start") {
-		return errors.New("usage: qnr2-node init|start --experimental [options]")
+		return errors.New("usage: qnr2-node init|start|snapshot|restore --experimental [options]")
 	}
 	flags := flag.NewFlagSet(args[0], flag.ContinueOnError)
 	opt := flags.Bool("experimental", false, "enable disposable QNR2 network")
@@ -135,49 +138,75 @@ func (network labNetwork) configuration(home string, id identity) *cfg.Config {
 	return cfg
 }
 
-func (network labNetwork) start(ctx context.Context, home string) error {
+type nodeHome struct {
+	lock          *os.File
+	id            identity
+	config        *cfg.Config
+	raw, manifest []byte
+	doc           *types.GenesisDoc
+}
+
+func (network labNetwork) openHome(home string) (*nodeHome, error) {
+	success := false
 	for _, path := range []string{home, filepath.Join(home, "config"), filepath.Join(home, "data")} {
 		if err := privateDir(path); err != nil {
-			return err
+			return nil, err
 		}
+	}
+	// Lock the existing data directory, even when two starts name
+	// different application databases. Never create a stale lock file.
+	lock, err := os.Open(filepath.Join(home, "data"))
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		if !success {
+			lock.Close()
+		}
+	}()
+	if err = syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		return nil, fmt.Errorf("exclusive QNR2 home lock: %w", err)
 	}
 	var id identity
 	if err := readRecord(filepath.Join(home, "qnr2.json"), &id); err != nil {
-		return err
+		return nil, err
 	}
 	if !id.valid() {
-		return errors.New("invalid experimental node identity")
+		return nil, errors.New("invalid experimental node identity")
 	}
 	config := network.configuration(home, id)
 	if err := config.ValidateBasic(); err != nil {
-		return err
+		return nil, err
 	}
 	if err := id.checkRetention(config.DBDir()); err != nil {
-		return err
+		return nil, err
 	}
 	raw, err := cometnode.ReadPrivateFile(config.GenesisFile())
 	if err != nil {
-		return err
+		return nil, err
 	}
-	doc, _, err := qledger.ParseEngineGenesis(raw)
+	doc, manifest, err := qledger.ParseEngineGenesis(raw)
+	if err != nil {
+		return nil, err
+	}
+	if id.Chain != doc.ChainID {
+		return nil, errors.New("unexpected QNR2 network")
+	}
+	if err = cometnode.CheckExactStoredGenesis(config.DBDir(), doc); err != nil {
+		return nil, err
+	}
+	success = true
+	return &nodeHome{lock, id, config, raw, manifest, doc}, nil
+}
+
+func (network labNetwork) start(ctx context.Context, home string) error {
+	h, err := network.openHome(home)
 	if err != nil {
 		return err
 	}
-	if id.Chain != doc.ChainID {
-		return errors.New("unexpected QNR2 network")
-	}
-	if err = cometnode.CheckExactStoredGenesis(config.DBDir(), doc); err != nil {
-		return err
-	}
-	path := filepath.Join(config.DBDir(), "qnr2.db")
-	if _, err = os.Lstat(path); err != nil {
-		return err
-	}
-	open := qledger.OpenApplication
-	if network.fair {
-		open = qledger.OpenFairApplication
-	}
-	app, err := open(path, raw)
+	defer h.lock.Close()
+	config, doc, id := h.config, h.doc, h.id
+	app, err := h.openApplication(network.snapshotPin, network.fair)
 	if err != nil {
 		return err
 	}

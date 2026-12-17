@@ -155,15 +155,8 @@ func checkStartup(a *qledger.Application, doc *types.GenesisDoc, dir string) (er
 	if !validSlots(set, commit) {
 		return errStore
 	}
-	if height > 1 {
-		if !validSlots(set, b.LastCommit) {
-			return errStore
-		}
-		if err := set.VerifyCommit(doc.ChainID, b.LastBlockID, height-1, b.LastCommit); err != nil {
-			return err
-		}
-	} else if len(b.LastCommit.Signatures) != 0 {
-		return errStore
+	if err := verifyPrevious(doc.ChainID, set, b); err != nil {
+		return err
 	}
 
 	if height > h {
@@ -180,12 +173,7 @@ func checkStartup(a *qledger.Application, doc *types.GenesisDoc, dir string) (er
 		return errStore
 	}
 
-	req := &abci.RequestFinalizeBlock{
-		Hash: b.Hash(), Height: height, Time: b.Time, Txs: b.Txs.ToSliceOfBytes(),
-		NextValidatorsHash: b.NextValidatorsHash, ProposerAddress: b.ProposerAddress,
-		Misbehavior:       b.Evidence.Evidence.ToABCI(),
-		DecidedLastCommit: sm.BuildLastCommitInfo(b, set, genesis.InitialHeight),
-	}
+	req := decisionRequest(b, set)
 	expected, err := a.CheckDecision(req)
 	if err != nil {
 		return err
@@ -217,4 +205,29 @@ func validSlots(set *types.ValidatorSet, commit *types.Commit) bool {
 		}
 	}
 	return true
+}
+
+func decisionRequest(b *types.Block, set *types.ValidatorSet) *abci.RequestFinalizeBlock {
+	return &abci.RequestFinalizeBlock{
+		Hash: b.Hash(), Height: b.Height, Time: b.Time, Txs: b.Txs.ToSliceOfBytes(),
+		NextValidatorsHash: b.NextValidatorsHash, ProposerAddress: b.ProposerAddress,
+		Misbehavior:       b.Evidence.Evidence.ToABCI(),
+		DecidedLastCommit: sm.BuildLastCommitInfo(b, set, 1),
+	}
+}
+
+func verifyPrevious(chain string, set *types.ValidatorSet, b *types.Block) error {
+	if b.LastCommit == nil {
+		return errStore
+	}
+	if b.Height == 1 {
+		if len(b.LastCommit.Signatures) != 0 || b.LastCommit.Height != 0 || b.LastCommit.Round != 0 || !b.LastCommit.BlockID.IsZero() {
+			return errStore
+		}
+		return nil
+	}
+	if !validSlots(set, b.LastCommit) {
+		return errStore
+	}
+	return set.VerifyCommit(chain, b.LastBlockID, b.Height-1, b.LastCommit)
 }

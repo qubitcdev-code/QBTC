@@ -174,7 +174,7 @@ func run(args []string) error {
 		return err
 	}
 	defer os.RemoveAll(temp)
-	if mode == "replica" && len(args) == 3 {
+	if mode == "replica" && (len(args) == 3 || len(args) == 4) {
 		var report struct {
 			Height  int64
 			AppHash string `json:"app_hash"`
@@ -189,7 +189,16 @@ func run(args []string) error {
 		if _, err = os.Stat(args[2]); err != nil {
 			return err
 		}
-		db, err := qledger.Open(args[2], manifest)
+		var db *qledger.Store
+		if len(args) == 4 {
+			raw, decodeErr := hex.DecodeString(args[3])
+			if decodeErr != nil || len(raw) != 32 || hex.EncodeToString(raw) != args[3] {
+				return mismatch
+			}
+			db, err = qledger.OpenSnapshot(args[2], manifest, utxo.Hash(raw))
+		} else {
+			db, err = qledger.Open(args[2], manifest)
+		}
 		if err != nil {
 			return err
 		}

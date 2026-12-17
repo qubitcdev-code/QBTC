@@ -42,8 +42,8 @@ func (s *Store) Balances() (map[utxo.Hash]utxo.Amount, error) {
 	return out, nil
 }
 
-// HistoricalRoot reads the execution checkpoint after a successful full
-// journal recovery. Compare it with a separately authenticated successor.
+// HistoricalRoot reads a retained checkpoint after successful recovery.
+// Compare it with a separately authenticated successor.
 func (s *Store) HistoricalRoot(height int64) (utxo.Hash, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -55,7 +55,7 @@ func (s *Store) HistoricalRoot(height int64) (utxo.Hash, error) {
 		if err := s.pinned(tx); err != nil {
 			return err
 		}
-		if height < 0 || height > s.tip.state.height {
+		if height < 0 || height > s.tip.state.height || (height > 0 && height < s.base) {
 			return utxo.ErrHeight
 		}
 		raw := tx.Bucket(journal).Get(heightKey(height))

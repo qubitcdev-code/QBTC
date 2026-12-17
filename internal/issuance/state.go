@@ -88,6 +88,48 @@ func (t *Totals) charge(pool Pool, a utxo.Amount) error {
 
 func (s State) Totals() Totals { return s.totals }
 
+// Restore resumes a verified snapshot using the original genesis state's
+// validator order, powers, time window and initial security allocation.
+// The caller authenticates the header and sums outstanding value separately.
+func (s State) Restore(height int64, at time.Time, votes []Vote, totals Totals, outstanding utxo.Amount) (State, error) {
+	now := at.UTC()
+	if s.height != 0 || height < 1 || now.Year() > 9999 || s.power <= 0 {
+		return State{}, errInvalid
+	}
+	if height == 1 {
+		if !now.Equal(s.genesis) || len(votes) != 0 {
+			return State{}, errInvalid
+		}
+	} else if !now.After(s.genesis) || !s.quorum(votes) {
+		return State{}, errInvalid
+	}
+	for i, original := range s.totals.Issued {
+		if Pool(i) != Security && totals.Issued[i] != original {
+			return State{}, errInvalid
+		}
+	}
+	// Missed votes, long gaps and rounding can reduce issuance, never
+	// increase it beyond the cumulative schedule at the snapshot time.
+	budget, err := limits[Security].Sub(s.initial)
+	if err != nil {
+		return State{}, err
+	}
+	duration := s.deadline.Unix() - s.genesis.Unix()
+	ceiling, err := scale(budget, min(now.Unix()-s.genesis.Unix(), duration), duration)
+	if err != nil {
+		return State{}, err
+	}
+	paid, err := totals.Issued[Security].Sub(s.initial)
+	if err != nil || paid.Cmp(ceiling) > 0 {
+		return State{}, errInvalid
+	}
+	s.height, s.last, s.totals = height, now, totals
+	if err := s.Audit(outstanding); err != nil {
+		return State{}, err
+	}
+	return s, nil
+}
+
 // Audit takes the independently summed outstanding outputs, including locks.
 func (s State) Audit(outstanding utxo.Amount) error {
 	t := s.totals

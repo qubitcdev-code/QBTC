@@ -74,7 +74,7 @@ func testLiveQNR2Restart(t *testing.T, compact bool) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	doc, _, err := qledger.ParseEngineGenesis(raw)
+	doc, manifest, err := qledger.ParseEngineGenesis(raw)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -87,9 +87,13 @@ func testLiveQNR2Restart(t *testing.T, compact bool) {
 	defer cancel()
 	var clients [5]*rpc.HTTP
 	var processes [5]*exec.Cmd
+	var recovered string
 	start := func(i int) {
 		home := filepath.Join(root, fmt.Sprintf("node%d", i))
 		cmd := exec.CommandContext(ctx, binary, "start", "--experimental", "--home", home)
+		if i == 3 && recovered != "" {
+			cmd.Args = append(cmd.Args, "--snapshot-pin", recovered)
+		}
 		cmd.Stderr = os.Stderr
 		if err := cmd.Start(); err != nil {
 			t.Fatal(err)
@@ -145,9 +149,8 @@ func testLiveQNR2Restart(t *testing.T, compact bool) {
 		}
 		return high
 	}
-	h := wait(3)
-	if compact {
-		h = wait(82)
+	crash := func() {
+		t.Helper()
 		if err := processes[3].Process.Kill(); err != nil {
 			t.Fatal(err)
 		}
@@ -155,6 +158,11 @@ func testLiveQNR2Restart(t *testing.T, compact bool) {
 			t.Fatal("validator unexpectedly exited cleanly")
 		}
 		processes[3] = nil
+	}
+	h := wait(3)
+	if compact {
+		h = wait(82)
+		crash()
 	} else {
 		stop(3)
 	}
@@ -185,6 +193,19 @@ func testLiveQNR2Restart(t *testing.T, compact bool) {
 				t.Fatalf("unexpected validator index: %d", i)
 			}
 		}
+	}
+	if compact {
+		stop(3)
+		stop(4)
+		recovered = recoverCompact(t, binary, root, manifest, h-2)
+		start(4)
+		start(3)
+		h = wait(h + 4)
+		crash()
+		h = wait(h + 3)
+		start(3)
+		h = wait(h + 2)
+		wait(h + 1)
 	}
 	var expected []byte
 	for i, c := range clients {
