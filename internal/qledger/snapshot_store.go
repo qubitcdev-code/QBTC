@@ -13,10 +13,12 @@ import (
 	bolt "go.etcd.io/bbolt"
 )
 
+// This version identifies the database container, independent of the
+// portable payload version. Legacy readers must recognize this profile.
 var snapshotBucket = []byte("QNR2/snapshot/1")
 var snapshotKey = []byte("portable")
 
-func loadSnapshotFile(path string, manifest []byte, pin utxo.Hash) (*snapshotData, State, []byte, error) {
+func loadSnapshotFile(path string, manifest []byte, pin utxo.Hash, collectCoins bool) (*snapshotData, State, []byte, error) {
 	info, err := os.Lstat(path)
 	if err != nil {
 		return nil, State{}, nil, err
@@ -33,15 +35,19 @@ func loadSnapshotFile(path string, manifest []byte, pin utxo.Hash) (*snapshotDat
 	if err != nil || !os.SameFile(info, st) {
 		return nil, State{}, nil, errSnapshot
 	}
-	raw, err := io.ReadAll(io.LimitReader(f, maxSnapshotSize+1))
-	if err != nil || int64(len(raw)) != info.Size() {
+	raw := make([]byte, int(info.Size()))
+	if _, err = io.ReadFull(f, raw); err != nil {
+		return nil, State{}, nil, errSnapshot
+	}
+	var extra [1]byte
+	if n, err := f.Read(extra[:]); n != 0 || err != io.EOF {
 		return nil, State{}, nil, errSnapshot
 	}
 	genesis, err := New(manifest)
 	if err != nil {
 		return nil, State{}, nil, err
 	}
-	s, err := decodeSnapshot(raw, manifest, pin, *genesis)
+	s, err := decodeSnapshot(raw, manifest, pin, *genesis, collectCoins)
 	return s, *genesis, raw, err
 }
 
@@ -110,7 +116,7 @@ func (s *snapshotData) rebuild(db *bolt.DB, genesis State) (checkpoint, error) {
 // ReadSnapshot checks the portable digest and full tree in a disposable
 // reconstruction. It never opens the supplied file as a database.
 func ReadSnapshot(path string, manifest []byte, pin utxo.Hash) (*Snapshot, error) {
-	s, g, _, err := loadSnapshotFile(path, manifest, pin)
+	s, g, _, err := loadSnapshotFile(path, manifest, pin, true)
 	if err != nil {
 		return nil, err
 	}
@@ -191,7 +197,7 @@ func RestoreSnapshot(path string, engineGenesis []byte, file string, pin utxo.Ha
 	if err != nil {
 		return err
 	}
-	s, g, raw, err := loadSnapshotFile(file, manifest, pin)
+	s, g, raw, err := loadSnapshotFile(file, manifest, pin, false)
 	if err != nil {
 		return err
 	}
@@ -275,7 +281,7 @@ func storedSnapshot(tx *bolt.Tx, manifest []byte, pin utxo.Hash, g State) (*snap
 	if k, _ = c.Next(); k != nil {
 		return nil, errSnapshot
 	}
-	return decodeSnapshot(v, manifest, pin, g)
+	return decodeSnapshot(v, manifest, pin, g, false)
 }
 
 func verifyProfile(tx *bolt.Tx, pin utxo.Hash) error {

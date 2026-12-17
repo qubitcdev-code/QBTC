@@ -7,18 +7,24 @@ import (
 	bolt "go.etcd.io/bbolt"
 )
 
+// Leaf depth and the unused second child are constant. Keep just the two
+// authenticated digests per record during the full audit sort.
+type auditLeaf struct {
+	path, valueHash digest
+}
+
 // Audit reconstructs a canonical tree from raw data without calling the
 // incremental algorithm. It checks every stored node and rejects orphans.
 func Audit(tx *bolt.Tx) (digest, error) {
-	var leaves []node
+	var leaves []auditLeaf
 	err := Walk(tx, func(k, v []byte) error {
-		leaves = append(leaves, leaf(hash('K', k), v))
+		leaves = append(leaves, auditLeaf{hash('K', k), hash('V', v)})
 		return nil
 	})
 	if err != nil {
 		return digest{}, err
 	}
-	slices.SortFunc(leaves, func(a, b node) int { return bytes.Compare(a.path[:], b.path[:]) })
+	slices.SortFunc(leaves, func(a, b auditLeaf) int { return bytes.Compare(a.path[:], b.path[:]) })
 	tree := tx.Bucket(nodes)
 	expected := empty
 	count := 0
@@ -48,8 +54,8 @@ func Audit(tx *bolt.Tx) (digest, error) {
 	return root, nil
 }
 
-func rebuild(tree *bolt.Bucket, leaves []node) (digest, error) {
-	n := leaves[0]
+func rebuild(tree *bolt.Bucket, leaves []auditLeaf) (digest, error) {
+	n := node{depth: 256, path: leaves[0].path, child: [2]digest{leaves[0].valueHash}}
 	if len(leaves) > 1 {
 		d := common(n.path, leaves[len(leaves)-1].path)
 		if d == 256 {

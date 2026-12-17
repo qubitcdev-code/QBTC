@@ -18,15 +18,27 @@ import (
 )
 
 const (
-	snapshotMagic      = "QNR2/SNAPSHOT/1\x00"
-	maxSnapshotSize    = 32 << 20
-	maxSnapshotRecords = 1 << 18
-	maxSnapshotHeader  = 64 << 10
-	maxSnapshotRow     = utxo.MaxBlockTxBytes + 1024
-	stateHeaderSize    = 420
+	snapshotMagic     = "QNR2/SNAPSHOT/1\x00"
+	snapshotMagicV2   = "QNR2/SNAPSHOT/2\x00"
+	maxSnapshotSize   = 32 << 20
+	maxV1Records      = 1 << 18
+	maxSnapshotCoins  = maxV1Records - 1 // Reserve the unique monetary header.
+	minRecordSize     = 34               // One permanent ID.
+	maxSnapshotHeader = 64 << 10
+	maxSnapshotRow    = utxo.MaxBlockTxBytes + 1024
+	stateHeaderSize   = 420
 )
 
 var errSnapshot = errors.New("invalid or untrusted QNR2 application snapshot")
+var errSnapshotCapacity = errors.New("QNR2 application snapshot exceeds the 32 MiB or live coin limit")
+
+// A consolidation can move a later state back into the v1 range.
+func snapshotVersion(count uint32) string {
+	if count <= maxV1Records {
+		return snapshotMagic
+	}
+	return snapshotMagicV2
+}
 
 // Snapshot contains only detached public data. The signed header at H+1
 // authenticates every coin at execution height H.
@@ -91,15 +103,17 @@ func snapshotField(b *bytes.Buffer, limit int) []byte {
 // The type byte determines both widths. Strict ordering excludes duplicates
 // even when importing the tree across multiple database transactions.
 func walkSnapshot(raw []byte, visit func([]byte, []byte) error) error {
-	if len(raw) < 4 {
+	if len(raw) < 4 || len(raw) > maxSnapshotSize {
 		return errSnapshot
 	}
 	n := le.Uint32(raw)
 	raw = raw[4:]
-	if n == 0 || n > maxSnapshotRecords || int(n) > len(raw)/34 {
+	if n == 0 || n > uint32(len(raw)/minRecordSize) {
 		return errSnapshot
 	}
 	var prev []byte
+	var coins uint32
+	var header bool
 	for range n {
 		if len(raw) == 0 {
 			return errSnapshot
@@ -107,8 +121,13 @@ func walkSnapshot(raw []byte, visit func([]byte, []byte) error) error {
 		var k, v int
 		switch raw[0] {
 		case 'C':
+			coins++
+			if coins > maxSnapshotCoins {
+				return errSnapshotCapacity
+			}
 			k, v = 37, coinSize
 		case 'H':
+			header = true
 			k, v = 1, stateHeaderSize
 		case 'I':
 			k, v = 33, 1
@@ -124,7 +143,7 @@ func walkSnapshot(raw []byte, visit func([]byte, []byte) error) error {
 		}
 		raw = raw[k+v:]
 	}
-	if len(raw) != 0 {
+	if !header || len(raw) != 0 {
 		return errSnapshot
 	}
 	return nil
@@ -206,13 +225,14 @@ func snapshotInputs(network utxo.Hash, txs [][]byte) error {
 	return nil
 }
 
-func decodeSnapshot(raw, manifest []byte, pin utxo.Hash, g State) (*snapshotData, error) {
+func decodeSnapshot(raw, manifest []byte, pin utxo.Hash, g State, collectCoins bool) (*snapshotData, error) {
 	if len(raw) > maxSnapshotSize || pin == (utxo.Hash{}) || sha256.Sum256(raw) != pin {
 		return nil, errSnapshot
 	}
 	in := bytes.NewBuffer(raw)
 	want := sha256.Sum256(manifest)
-	if string(in.Next(len(snapshotMagic))) != snapshotMagic || !bytes.Equal(in.Next(32), want[:]) || in.Len() < 8 {
+	version := string(in.Next(len(snapshotMagic)))
+	if (version != snapshotMagic && version != snapshotMagicV2) || !bytes.Equal(in.Next(32), want[:]) || in.Len() < 8 {
 		return nil, errSnapshot
 	}
 	h := int64(le.Uint64(in.Next(8)))
@@ -252,7 +272,13 @@ func decodeSnapshot(raw, manifest []byte, pin utxo.Hash, g State) (*snapshotData
 		return nil, errSnapshot
 	}
 	s.leaves = in.Bytes()
-	s.Coins = make(map[utxo.Outpoint]Coin)
+	if len(s.leaves) < 4 || version != snapshotVersion(le.Uint32(s.leaves)) {
+		return nil, errSnapshot
+	}
+	// Only the public wallet reader needs a second copy of all live coins.
+	if collectCoins {
+		s.Coins = make(map[utxo.Outpoint]Coin)
+	}
 	var header []byte
 	err = walkSnapshot(s.leaves, func(k, v []byte) error {
 		switch k[0] {
@@ -269,7 +295,9 @@ func decodeSnapshot(raw, manifest []byte, pin utxo.Hash, g State) (*snapshotData
 			} else if c.First > h+1 {
 				return errSnapshot
 			}
-			s.Coins[p] = c
+			if s.Coins != nil {
+				s.Coins[p] = c
+			}
 		case 'H':
 			header = v
 		case 'I':
@@ -330,7 +358,7 @@ func (a *Application) ExportSnapshot(path string, successor *types.SignedHeader)
 	pin := sha256.Sum256(x.file)
 	// Reparse the exact bytes and authenticate the successor, monetary
 	// header and checkpoint. Capture already audited the reconstructed tree.
-	if _, err = decodeSnapshot(x.file, s.manifest, pin, *g); err != nil {
+	if _, err = decodeSnapshot(x.file, s.manifest, pin, *g, false); err != nil {
 		return utxo.Hash{}, err
 	}
 	if err = writeSnapshotFile(path, x.file); err != nil {
@@ -373,8 +401,8 @@ func (x *snapshotExport) capture(source, tree *bolt.Tx, manifest []byte, c check
 	raw = le.AppendUint32(raw, 0)
 	var count uint32
 	err := qtree.Walk(tree, func(k, v []byte) error {
-		if count >= maxSnapshotRecords || len(k)+len(v) > maxSnapshotSize-len(raw) {
-			return errSnapshot
+		if len(k)+len(v) > maxSnapshotSize-len(raw) {
+			return errSnapshotCapacity
 		}
 		count++
 		raw = append(raw, k...)
@@ -385,6 +413,7 @@ func (x *snapshotExport) capture(source, tree *bolt.Tx, manifest []byte, c check
 		return err
 	}
 	le.PutUint32(raw[offset:], count)
+	copy(raw, snapshotVersion(count))
 	x.file = raw
 	return nil
 }

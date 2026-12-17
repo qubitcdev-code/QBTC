@@ -19,6 +19,11 @@ coin changes the root. A duplicate record must fail before constructing
 a map. Never infer completeness from a collection of membership proofs,
 individual receipts, the observer's transaction index or a reported sum.
 
+Both [portable snapshot versions](qnr2-snapshot.md) use these rules.
+The version follows the record count and can decrease after consolidation.
+Keep the signed height checks across version changes. Discard all old
+page cursors when changing the pinned file.
+
 Index each live coin exactly once using the owner in its authenticated
 record. Include unspent genesis grants, ordinary transfer outputs and
 redeemed claim outputs. Keep the original outpoint and first eligible

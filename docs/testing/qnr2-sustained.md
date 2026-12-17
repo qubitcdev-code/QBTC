@@ -575,7 +575,9 @@ and 1,024 live outputs. Four owners held 122, 219, 341 and 342 outputs.
 On Linux and macOS the wallet verified all 66 populated pages plus one
 empty result on startup and reopen. The index describes height 3,346.
 
-The snapshot used 200,049 of 262,144 allowed records. At one new ID per
+The version 1 snapshot used 200,049 of 262,144 allowed records. At one new ID per
 transfer and constant live output count, 62,095 further transfers would
-fill the record budget in about 9.4 minutes at 110 TPS. The limit applies
-to snapshot export and import. It does not limit block production.
+fill that version's record budget in about 9.4 minutes at 110 TPS.
+The [version 2 extension](../protocol/qnr2-snapshot.md) supports larger
+sets of permanent IDs within the same 32 MiB file limit. The extension
+was tested separately. Neither limit affects block production.
