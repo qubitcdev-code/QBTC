@@ -26,16 +26,18 @@ var (
 )
 
 type wallet struct {
-	peer    upstream
-	network utxo.Hash
-	light   *qledger.Light
-	db      *bolt.DB
-	last    *types.SignedHeader
-	busy    chan struct{}
-	failed  bool
+	peer        upstream
+	index       *ownerIndex
+	network     utxo.Hash
+	light       *qledger.Light
+	db          *bolt.DB
+	last        *types.SignedHeader
+	ownerAnchor *types.SignedHeader
+	busy        chan struct{}
+	failed      bool
 }
 
-func openWallet(address, path, pin, dir string, init bool) (*wallet, error) {
+func openWallet(address, path, pin, dir string, init bool, source snapshotSource) (*wallet, error) {
 	peer, err := connect(address)
 	if err != nil {
 		return nil, err
@@ -57,6 +59,10 @@ func openWallet(address, path, pin, dir string, init bool) (*wallet, error) {
 		return nil, err
 	}
 	genesis, err := qledger.New(raw)
+	if err != nil {
+		return nil, err
+	}
+	idx, err := source.load(raw)
 	if err != nil {
 		return nil, err
 	}
@@ -108,16 +114,23 @@ func openWallet(address, path, pin, dir string, init bool) (*wallet, error) {
 			if data == nil {
 				return errCheckpoint
 			}
-			if len(data) == 0 {
-				return nil
+			var e error
+			if len(data) != 0 {
+				w.last, e = w.signedCheckpoint(data)
+				if e != nil {
+					return e
+				}
 			}
-			var last types.SignedHeader
-			if len(data) > 1<<20 || cmtjson.Unmarshal(data, &last) != nil || last.Header == nil || last.Height < 2 || light.VerifyHeader(last.Height, &last) != nil {
-				return errCheckpoint
+			// With a new snapshot, installIndex checks the previous anchor
+			// in the same transaction that advances it.
+			if idx == nil {
+				w.ownerAnchor, e = w.readOwnerAnchor(b)
 			}
-			w.last = &last
-			return nil
+			return e
 		})
+	}
+	if err == nil && idx != nil {
+		err = w.installIndex(idx)
 	}
 	if err != nil {
 		db.Close()
@@ -127,6 +140,15 @@ func openWallet(address, path, pin, dir string, init bool) (*wallet, error) {
 }
 
 func (w *wallet) Close() error { return w.db.Close() }
+
+func (w *wallet) signedCheckpoint(data []byte) (*types.SignedHeader, error) {
+	var signed types.SignedHeader
+	if len(data) > 1<<20 || cmtjson.Unmarshal(data, &signed) != nil || signed.Header == nil ||
+		signed.Height < 2 || w.light.VerifyHeader(signed.Height, &signed) != nil {
+		return nil, errCheckpoint
+	}
+	return &signed, nil
+}
 
 // Call only after authenticating the signed header and any requested proofs.
 func fresh(prev, next *types.SignedHeader, minimum int64, now time.Time) error {
@@ -155,6 +177,9 @@ func consistent(a, b *types.SignedHeader) bool {
 func (w *wallet) publish(signed *types.SignedHeader, minimum int64) error {
 	if err := fresh(w.last, signed, minimum, time.Now()); err != nil {
 		return err
+	}
+	if w.ownerAnchor != nil && !consistent(w.ownerAnchor, signed) {
+		return errStale
 	}
 	if w.last != nil && w.last.Height == signed.Height {
 		return nil

@@ -1,7 +1,8 @@
 # QNR2 local light wallet
 
 [Issue 204](https://github.com/qubitcdev-code/QBTC/issues/204) |
-[Proof rules](../protocol/qnr2-wallet.md)
+[Proof rules](../protocol/qnr2-wallet.md) |
+[Historical owner index](../protocol/qnr2-owner-index.md)
 
 ## Trust and scope
 
@@ -76,7 +77,11 @@ heights as decimal strings to preserve precision in JavaScript.
   rewinds the current checkpoint. A missing proof, index or successor
   cannot establish either rejection or finality.
 
-Status, coins and submit accept optional min_height. Every success
+- `{"method":"discover","owner":"<owner-id>","min_height":"1"}` lists
+  historical outputs from an explicitly configured local snapshot.
+  See [Discover outputs](#discover-outputs) for the optional cursor.
+
+Status, coins, submit and discover accept optional min_height. Every success
 includes the execution height
 `height`, `chain`, `app_hash`, `results_hash`, the signed successor block
 hash `successor` and its consensus timestamp `signed_at`. A submit response
@@ -94,6 +99,7 @@ successor before reporting finality. Compare validator and observer
 checkpoints. Run the gateway on an isolated guest without host port
 publishing, node homes or signing keys. Use a separate client for the
 disposable test transfer. No production or Web deployment is implied.
+
 ## Integration notes
 
 The service is a trusted local verifier. Keep the observer on the private
@@ -113,6 +119,7 @@ curl --fail-with-body --max-time 25 \
 | coins | Ordered `coins` with `point` and `present`. A present coin includes `owner`, `atoms`, `qbtc` and `first_height`. An owner filter also returns `owner`, `known_atoms` and `known_qbtc` at the top level. |
 | submit | `body_id`, `hash`, `fee_atoms`, `admission` (`admitted`, `rejected` or `unknown`) |
 | receipt | `hash`, numeric zero-based `index` and `confirmed` set to true |
+| discover | `historical`, `snapshot_sha256`, `owner`, `total_outputs`, `total_atoms`, `total_qbtc`, `offset`, `coins` and optional `next_cursor` |
 
 A wallet should store each outpoint and its transaction hash separately.
 Compute the CometBFT hash as SHA-256 of the original signed bytes before
@@ -177,6 +184,70 @@ payment. For an explorer, preserve both the execution height and the
 successor hash with the displayed result. An unavailable proof leaves the
 payment status unresolved.
 
+## Discover outputs
+
+Use an independently pinned QNR2 application snapshot. Set SNAPSHOT to
+its local path and SNAPSHOT_PIN to the separately recorded lowercase
+SHA-256. Use the same manifest, PIN and observer address as above. Stop
+any earlier process holding this state directory before reopening it.
+Both flags are optional as a pair. A new private state directory also
+requires `--init`.
+
+```sh
+./qnr2-wallet --experimental --rpc "$RPC" --manifest manifest.bin --pin "$PIN" \
+    --state ./wallet-state --snapshot "$SNAPSHOT" --snapshot-pin "$SNAPSHOT_PIN" \
+    --listen 127.0.0.1:28700
+```
+
+Use the same flags without `--listen` for a single standard input request.
+The service builds its owner index at startup. Allow memory for the
+complete snapshot and sorted live outputs. Queries read local memory.
+No owner lookup goes to the observer. The service still requires the
+observer address for ordinary light wallet operations.
+
+Set OWNER to the 32-byte owner ID in lowercase hex. Start without a
+cursor. For the next page, keep the owner and minimum height fixed and
+pass the returned `next_cursor` as `cursor`. For example, use curl and jq
+on the gateway host to inspect the first page and request a second if
+one exists.
+
+```sh
+set -eu
+: "${OWNER:?}" "${SNAPSHOT_PIN:?}"
+discover_page() {
+  curl --noproxy '*' --fail-with-body --silent --show-error --max-time 25 \
+    -H 'Content-Type: application/json' --data-binary "$1" \
+    http://127.0.0.1:28700/qnr2/v1/wallet
+}
+request=$(jq -cn --arg o "$OWNER" '{method:"discover",owner:$o,min_height:"1"}')
+page=$(discover_page "$request")
+printf '%s' "$page" | jq -e --arg o "$OWNER" --arg pin "$SNAPSHOT_PIN" '
+  select(.historical and .owner == $o and .snapshot_sha256 == $pin and .offset == 0)'
+cursor=$(printf '%s' "$page" | jq -r '.next_cursor // empty')
+if [ -n "$cursor" ]; then
+  next=$(printf '%s' "$request" | jq -c --arg c "$cursor" '.cursor = $c')
+  discover_page "$next"
+fi
+```
+
+Before combining pages check the same chain, owner, snapshot digest,
+height and successor. Each offset must equal the number of outputs
+already collected. Require exactly `total_outputs` distinct points when
+the continuation disappears. Totals cover every page and include locked
+value. Read them once. No outputs means a successful empty array and
+zero totals. An unavailable index, an unmet minimum or an invalid cursor
+returns HTTP 422. Restart with a newly pinned snapshot to update results.
+A separate stored snapshot checkpoint rejects rollback across restarts.
+Without the snapshot file, the wallet still checks its saved successor
+and serves live methods only. A damaged or incomplete checkpoint stops
+startup. Preserve a trusted backup of the entire private state directory.
+
+This historical index can be older than a minute. It does not change the
+live checkpoint. Verify current inputs using `coins` and review locks
+and fees before submitting any spend. Rewards awaiting a claim do not
+appear in output totals. A successful claim adds its net output at H
+with `first_height` equal to H + 1.
+
 ## Rehearse with Docker
 
 Use a disposable Linux guest with Python 3.11+, Docker and the private
@@ -224,3 +295,27 @@ QBTC_WALLET_PHASE=offline QBTC_WALLET_PIN="$PIN" \
 The offline check authenticates the receipt and the supplied coin proofs.
 It cannot independently establish that five distinct machines or operators
 served the evidence. Restart and resource observations are local records.
+
+## Rehearse discovery across checkpoints
+
+On the private Linux host, build the three commands for that architecture.
+Follow the [snapshot rehearsal](qnr2-snapshot.md) and include the wallet.
+
+```sh
+CGO_ENABLED=0 go build -trimpath -o "$work/wallet" ./cmd/qnr2-wallet
+python3 -B scripts/testnet-docker/qnr2_checkpoint.py \
+  --node "$work/node" --load "$work/load" --wallet "$work/wallet" \
+  --evidence "$work/discovery"
+```
+
+The optional wallet client runs with networking disabled. Each page opens
+the same private checkpoint directory in a new process. No seeds, validator
+homes or node databases are mounted there. For each of four owners the
+checker independently derives all 50 grant IDs, subsequent transfer IDs,
+amounts, first heights and aggregate totals at three heights. The fixture
+moves from 50 grants on one owner to 17, 17 and 16 outputs on the others.
+It also checks a partially spent height in between, then rejects the old
+base on reopen. The resulting `summary.json` contains the per-owner page
+counts, output counts and atom balances. The fixture uses single-output
+transfers. The Go tests exercise numeric multi-output ordering, historical
+signatures, locks and signed membership proofs.

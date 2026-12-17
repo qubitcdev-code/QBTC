@@ -33,6 +33,18 @@ func run(ctx context.Context, args []string, input io.Reader, output io.Writer) 
 	pin := f.String("pin", "", "trusted SHA-256 of the manifest")
 	state := f.String("state", "", "private checkpoint directory")
 	init := f.Bool("init", false, "create a new checkpoint directory")
+	var source snapshotSource
+	once := func(dst *string) func(string) error {
+		return func(value string) error {
+			if *dst != "" || value == "" {
+				return errors.New("expected one nonempty snapshot option")
+			}
+			*dst = value
+			return nil
+		}
+	}
+	f.Func("snapshot", "local QNR2 application snapshot for historical discovery", once(&source.path))
+	f.Func("snapshot-pin", "trusted SHA-256 of the snapshot", once(&source.pin))
 	var listen string
 	f.Func("listen", "serve HTTP on this loopback IPv4 address and port", func(s string) error {
 		if listen != "" || !loopback(s) {
@@ -48,7 +60,7 @@ func run(ctx context.Context, args []string, input io.Reader, output io.Writer) 
 		return nil
 	}
 	if err != nil || f.NArg() != 0 || !*opt || *rpc == "" || *manifest == "" || *pin == "" || *state == "" {
-		return errors.New("usage: qnr2-wallet --experimental --rpc ADDRESS --manifest FILE --pin SHA256 --state DIR [--init] [--listen ADDRESS]")
+		return errors.New("usage: qnr2-wallet --experimental --rpc ADDRESS --manifest FILE --pin SHA256 --state DIR [--init] [--listen ADDRESS] [--snapshot FILE --snapshot-pin SHA256]")
 	}
 	var req request
 	if listen == "" {
@@ -60,7 +72,7 @@ func run(ctx context.Context, args []string, input io.Reader, output io.Writer) 
 	// Leave normal interrupt handling in place while waiting for EOF on stdin.
 	ctx, cancel := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
 	defer cancel()
-	w, err := openWallet(*rpc, *manifest, *pin, *state, *init)
+	w, err := openWallet(*rpc, *manifest, *pin, *state, *init, source)
 	if err != nil {
 		return err
 	}
