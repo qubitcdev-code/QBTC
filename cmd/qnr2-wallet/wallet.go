@@ -212,6 +212,9 @@ func (w *wallet) receipt(ctx context.Context, text string) (any, error) {
 	if w.last != nil && (!consistent(w.last, current) || !consistent(w.last, next)) {
 		return nil, errStale
 	}
+	if w.ownerAnchor != nil && (!consistent(w.ownerAnchor, current) || !consistent(w.ownerAnchor, next)) {
+		return nil, errStale
+	}
 	return receipt{checkpointOf(next), text, tx.Index, true}, nil
 }
 
@@ -237,6 +240,8 @@ func (w *wallet) execute(ctx context.Context, req request) (any, error) {
 		minimum = n
 	}
 	switch req.Method {
+	case "discover":
+		return w.index.discover(req, minimum)
 	case "status":
 		signed, err := w.header(ctx, 0)
 		if err != nil || w.light.VerifyHeader(signed.Height, signed) != nil {

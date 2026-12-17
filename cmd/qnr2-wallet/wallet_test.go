@@ -83,11 +83,8 @@ type testClient struct {
 	pin, file, dir string
 }
 
-// Sign synthetic headers with public test keys. No node, private network
-// state or host timestamps are read from a running blockchain.
-func newClient(t *testing.T) *testClient {
+func walletManifest(t *testing.T) []byte {
 	t.Helper()
-	path := t.TempDir()
 	raw, err := os.ReadFile("../../docs/protocol/testdata/native-v1/vectors.json")
 	must(t, err)
 	var v struct{ Manifest string }
@@ -95,11 +92,39 @@ func newClient(t *testing.T) *testClient {
 	m, err := hex.DecodeString(v.Manifest)
 	must(t, err)
 	copy(m, "QNR2")
+	return m
+}
+
+func signWalletHeader(t *testing.T, doc *types.GenesisDoc, header *types.Header) types.SignedHeader {
+	t.Helper()
+	parent := types.BlockID{Hash: header.Hash(), PartSetHeader: header.LastBlockID.PartSetHeader}
+	c := &types.Commit{Height: header.Height, BlockID: parent, Signatures: make([]types.CommitSig, 4)}
+	for j := range 4 {
+		seed := [ml.SeedSize]byte{byte(11 + j)}
+		key, err := ml.GenPrivKeyFromSeed(seed[:])
+		must(t, err)
+		for i, v := range doc.Validators {
+			if bytes.Equal(v.Address, key.PubKey().Address()) {
+				c.Signatures[i] = types.CommitSig{BlockIDFlag: types.BlockIDFlagCommit, Timestamp: header.Time, ValidatorAddress: v.Address}
+				c.Signatures[i].Signature, err = key.Sign(c.VoteSignBytes(doc.ChainID, int32(i)))
+				must(t, err)
+			}
+		}
+	}
+	return types.SignedHeader{Header: header, Commit: c}
+}
+
+// Sign synthetic headers with public test keys. No node, private network
+// state or host timestamps are read from a running blockchain.
+func newClient(t *testing.T) *testClient {
+	t.Helper()
+	path := t.TempDir()
+	m := walletManifest(t)
 	file := filepath.Join(path, "manifest.bin")
 	dir := filepath.Join(path, "state")
 	pin := fmt.Sprintf("%x", sha256.Sum256(m))
 	must(t, os.WriteFile(file, m, 0600))
-	w, err := openWallet(observer, file, pin, dir, true)
+	w, err := openWallet(observer, file, pin, dir, true, snapshotSource{})
 	must(t, err)
 	t.Cleanup(func() { _ = w.Close() })
 	doc, err := qledger.EngineGenesis(m)
@@ -148,21 +173,8 @@ func newClient(t *testing.T) *testClient {
 			ValidatorsHash: chain.Validators.Hash(), NextValidatorsHash: chain.Validators.Hash(), ConsensusHash: chain.ConsensusParams.Hash(),
 			AppHash: root[:], LastResultsHash: sm.TxResultsHash([]*abci.ExecTxResult{{}}), DataHash: txs.Hash(),
 			LastCommitHash: make([]byte, 32), EvidenceHash: make([]byte, 32), ProposerAddress: doc.Validators[0].Address}
-		parent = types.BlockID{Hash: header.Hash(), PartSetHeader: parent.PartSetHeader}
-		c := &types.Commit{Height: h, BlockID: parent, Signatures: make([]types.CommitSig, 4)}
-		for j := range 4 {
-			seed := [ml.SeedSize]byte{byte(11 + j)}
-			key, err := ml.GenPrivKeyFromSeed(seed[:])
-			must(t, err)
-			for i, v := range doc.Validators {
-				if bytes.Equal(v.Address, key.PubKey().Address()) {
-					c.Signatures[i] = types.CommitSig{BlockIDFlag: types.BlockIDFlagCommit, Timestamp: header.Time, ValidatorAddress: v.Address}
-					c.Signatures[i].Signature, err = key.Sign(c.VoteSignBytes(doc.ChainID, int32(i)))
-					must(t, err)
-				}
-			}
-		}
-		sh := types.SignedHeader{Header: header, Commit: c}
+		sh := signWalletHeader(t, doc, header)
+		parent = sh.Commit.BlockID
 		must(t, w.light.VerifyHeader(h, &sh))
 		p.commits[h] = &ctypes.ResultCommit{SignedHeader: sh}
 	}
@@ -213,7 +225,7 @@ func TestReceiptAndPersistedHeight(t *testing.T) {
 	_, err := c.execute(ctx, request{Method: "status", MinHeight: "4"})
 	must(t, err)
 	must(t, c.Close())
-	w, err := openWallet(observer, c.file, c.pin, c.dir, false)
+	w, err := openWallet(observer, c.file, c.pin, c.dir, false, snapshotSource{})
 	must(t, err)
 	defer w.Close()
 	w.peer = c.peer
@@ -235,7 +247,7 @@ func TestReceiptAndPersistedHeight(t *testing.T) {
 	}
 	must(t, w.db.Update(func(tx *bolt.Tx) error { return tx.Bucket(checkpointBucket).Put(checkpointKey, []byte("{}")) }))
 	must(t, w.Close())
-	if _, err = openWallet(observer, c.file, c.pin, c.dir, false); !errors.Is(err, errCheckpoint) {
+	if _, err = openWallet(observer, c.file, c.pin, c.dir, false, snapshotSource{}); !errors.Is(err, errCheckpoint) {
 		t.Fatal("accepted damaged checkpoint", err)
 	}
 }
@@ -248,14 +260,14 @@ func TestWalletPersistenceFailure(t *testing.T) {
 			t.Fatal("served after persistence failure", err)
 		}
 	}
-	if _, err := openWallet(observer, c.file, c.pin, c.dir, true); err == nil {
+	if _, err := openWallet(observer, c.file, c.pin, c.dir, true, snapshotSource{}); err == nil {
 		t.Fatal("reinitialized state")
 	}
-	if _, err := openWallet(observer, c.file, c.pin, c.dir+"-missing", false); err == nil {
+	if _, err := openWallet(observer, c.file, c.pin, c.dir+"-missing", false, snapshotSource{}); err == nil {
 		t.Fatal("recreated state")
 	}
 	wrong := c.dir + "-wrong"
-	if _, err := openWallet(observer, c.file, strings.ToUpper(c.pin), wrong, true); err == nil {
+	if _, err := openWallet(observer, c.file, strings.ToUpper(c.pin), wrong, true, snapshotSource{}); err == nil {
 		t.Fatal("accepted wrong pin")
 	}
 	if _, err := os.Stat(wrong); !os.IsNotExist(err) {
@@ -265,7 +277,7 @@ func TestWalletPersistenceFailure(t *testing.T) {
 	must(t, err)
 	data[10] ^= 1
 	must(t, os.WriteFile(c.file, data, 0600))
-	if _, err := openWallet(observer, c.file, fmt.Sprintf("%x", sha256.Sum256(data)), c.dir, false); !errors.Is(err, errCheckpoint) {
+	if _, err := openWallet(observer, c.file, fmt.Sprintf("%x", sha256.Sum256(data)), c.dir, false, snapshotSource{}); !errors.Is(err, errCheckpoint) {
 		t.Fatal("reopened state for different network", err)
 	}
 }

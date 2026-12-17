@@ -30,6 +30,7 @@ var (
 type request struct {
 	Method    string   `json:"method"`
 	Owner     string   `json:"owner,omitempty"`
+	Cursor    string   `json:"cursor,omitempty"`
 	MinHeight string   `json:"min_height,omitempty"`
 	SignedTx  string   `json:"signed_tx,omitempty"`
 	Hash      string   `json:"hash,omitempty"`
@@ -53,7 +54,7 @@ func readRequest(src io.Reader) (request, error) {
 	}
 	fields := map[string]*string{
 		"method": &req.Method, "owner": &req.Owner, "min_height": &req.MinHeight,
-		"signed_tx": &req.SignedTx, "hash": &req.Hash,
+		"signed_tx": &req.SignedTx, "hash": &req.Hash, "cursor": &req.Cursor,
 	}
 	for d.More() {
 		key, err := d.Token()
@@ -89,6 +90,12 @@ func readRequest(src io.Reader) (request, error) {
 }
 
 func (req request) validShape() bool {
+	if req.Method == "discover" {
+		return req.Owner != "" && req.Points == nil && req.Hash == "" && req.SignedTx == ""
+	}
+	if req.Cursor != "" {
+		return false
+	}
 	switch req.Method {
 	case "status":
 		return req.Owner == "" && req.Points == nil && req.SignedTx == "" && req.Hash == ""

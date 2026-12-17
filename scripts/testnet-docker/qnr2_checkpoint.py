@@ -59,10 +59,13 @@ def run(args, work):
     out = args.evidence.resolve()
     files.mkdir(mode=0o700)
     image.mkdir()
-    for name in ("node", "load"):
+    programs = ["node", "load"]
+    if args.wallet:
+        programs.append("wallet")
+    for name in programs:
         shutil.copyfile(getattr(args, name), image / name)
         (image / name).chmod(0o755)
-    (image / "Dockerfile").write_text("FROM scratch\nCOPY node load /\n")
+    (image / "Dockerfile").write_text("FROM scratch\nCOPY " + " ".join(programs) + " /\n")
     label = "qbtc.qnr2.checkpoint=" + tag
     common = ["--label", label, "--read-only", "--tmpfs", "/tmp:rw,nosuid,nodev,mode=1777",
               "--user", f"{os.getuid()}:{os.getgid()}", "--pull=never"]
@@ -167,6 +170,9 @@ def run(args, work):
         summary = dict(manifest_sha256=manifest_pin, base=base, local=local, restored=restored,
                        latest=latest, archive=archive, replicas=replicas, metrics=metrics,
                        middle=middle, normal=normal, recovered=recovered)
+        if args.wallet:
+            from qnr2_discovery import discovery
+            summary["discovery"] = discovery(tag, common, files, out, manifest, summary)
         (out / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
         print(json.dumps(dict(height=report["height"], app_hash=report["app_hash"],
                               transfers=report["transfers"], recovered_from=height)), flush=True)
@@ -178,8 +184,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for arg in ("node", "load", "evidence"):
         parser.add_argument("--" + arg, type=Path, required=True)
+    parser.add_argument("--wallet", type=Path, help="also check offline owner discovery")
     args = parser.parse_args()
     require(all(p.is_file() for p in (args.node, args.load)), "expected Linux binaries")
+    require(not args.wallet or args.wallet.is_file(), "expected a Linux wallet binary")
     os.umask(0o077)
     args.evidence.mkdir(mode=0o700)
     with tempfile.TemporaryDirectory(dir=args.evidence.resolve().parent) as work:
