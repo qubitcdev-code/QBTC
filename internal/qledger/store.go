@@ -29,12 +29,15 @@ type checkpoint struct {
 // Store publishes a new checkpoint only after the durable write succeeds.
 // The host must authenticate the decided blocks and pin the trusted tip.
 type Store struct {
-	mu       sync.Mutex
-	db       *bolt.DB
-	manifest []byte
-	tip      checkpoint
-	failure  error
-	hook     func(string) error // private commit-cut tests
+	mu          sync.Mutex
+	db          *bolt.DB
+	manifest    []byte
+	pin         utxo.Hash
+	base        int64
+	certificate []byte
+	tip         checkpoint
+	failure     error
+	hook        func(string) error // private commit-cut tests
 }
 
 // Height keys sort in replay order. Record values are local storage, not
@@ -160,6 +163,28 @@ func checkNetwork(tx *bolt.Tx, network utxo.Hash) error {
 // Open never initializes an existing file. Recovery replays the complete
 // journal from the supplied manifest and independently audits the live tree.
 func Open(path string, manifest []byte) (*Store, error) {
+	return openStore(path, manifest, utxo.Hash{})
+}
+
+// Both bbolt opens must refer to the existing file we inspected. In
+// particular, the second open must never create a new database if a
+// restored candidate disappears after its read-only check.
+func existingFile(expected os.FileInfo) func(string, int, os.FileMode) (*os.File, error) {
+	return func(path string, flags int, mode os.FileMode) (*os.File, error) {
+		f, err := os.OpenFile(path, flags&^os.O_CREATE, mode)
+		if err != nil {
+			return nil, err
+		}
+		info, err := f.Stat()
+		if err != nil || !info.Mode().IsRegular() || info.Size() == 0 || !os.SameFile(info, expected) {
+			f.Close()
+			return nil, errStore
+		}
+		return f, nil
+	}
+}
+
+func openStore(path string, manifest []byte, pin utxo.Hash) (*Store, error) {
 	g, err := New(manifest)
 	if err != nil {
 		return nil, err
@@ -167,7 +192,14 @@ func Open(path string, manifest []byte) (*Store, error) {
 	st, err := os.Lstat(path)
 	switch {
 	case os.IsNotExist(err):
+		if pin != (utxo.Hash{}) {
+			return nil, err
+		}
 		if err := create(path, *g); err != nil {
+			return nil, err
+		}
+		st, err = os.Lstat(path)
+		if err != nil {
 			return nil, err
 		}
 	case err != nil:
@@ -175,11 +207,16 @@ func Open(path string, manifest []byte) (*Store, error) {
 	case !st.Mode().IsRegular() || st.Size() == 0:
 		return nil, errStore
 	default:
-		ro, err := bolt.Open(path, 0600, &bolt.Options{ReadOnly: true, Timeout: time.Second})
+		ro, err := bolt.Open(path, 0600, &bolt.Options{ReadOnly: true, Timeout: time.Second, OpenFile: existingFile(st)})
 		if err != nil {
 			return nil, err
 		}
-		err = ro.View(func(tx *bolt.Tx) error { return checkNetwork(tx, g.network) })
+		err = ro.View(func(tx *bolt.Tx) error {
+			if err := verifyProfile(tx, pin); err != nil {
+				return err
+			}
+			return checkNetwork(tx, g.network)
+		})
 		closeErr := ro.Close()
 		if err != nil {
 			return nil, err
@@ -188,12 +225,12 @@ func Open(path string, manifest []byte) (*Store, error) {
 			return nil, closeErr
 		}
 	}
-	db, err := bolt.Open(path, 0600, &bolt.Options{Timeout: time.Second})
+	db, err := bolt.Open(path, 0600, &bolt.Options{Timeout: time.Second, OpenFile: existingFile(st)})
 	if err != nil {
 		return nil, err
 	}
-	s := &Store{db: db, manifest: bytes.Clone(manifest)}
-	s.tip, err = s.recover(*g)
+	s := &Store{db: db, manifest: bytes.Clone(manifest), pin: pin}
+	s.tip, err = s.recover(*g, nil)
 	if err == nil {
 		err = db.Sync()
 	}
@@ -212,7 +249,7 @@ func Open(path string, manifest []byte) (*Store, error) {
 	return s, nil
 }
 
-func (s *Store) recover(g State) (checkpoint, error) {
+func (s *Store) recover(g State, export *snapshotExport) (checkpoint, error) {
 	dir, err := os.MkdirTemp("", "qnr2-replay-*")
 	if err != nil {
 		return checkpoint{}, err
@@ -229,22 +266,50 @@ func (s *Store) recover(g State) (checkpoint, error) {
 		if err := checkNetwork(tx, g.network); err != nil {
 			return err
 		}
-		if err := scratch.Update(func(tmp *bolt.Tx) error {
-			var err error
-			c, err = seed(tmp, g)
-			return err
-		}); err != nil {
-			return err
-		}
 		b := tx.Bucket(journal)
-		initial, _ := record(utxo.Hash{}, c.root, 0, g.network[:])
-		if !bytes.Equal(initial, b.Get(heightKey(0))) {
-			return errStore
-		}
 		cursor := b.Cursor()
-		key, _ := cursor.First()
+		key, initial := cursor.First()
 		if !bytes.Equal(key, heightKey(0)) {
 			return errStore
+		}
+		if s.pin == (utxo.Hash{}) {
+			if err := verifyProfile(tx, s.pin); err != nil {
+				return err
+			}
+			if err := scratch.Update(func(tmp *bolt.Tx) error {
+				var err error
+				c, err = seed(tmp, g)
+				return err
+			}); err != nil {
+				return err
+			}
+			if !bytes.Equal(initial, c.row) {
+				return errStore
+			}
+		} else {
+			snap, err := storedSnapshot(tx, s.manifest, s.pin, g)
+			if err != nil {
+				return err
+			}
+			zero, err := snap.rebuild(scratch, g)
+			if err != nil {
+				return err
+			}
+			c = snap.base
+			k, v := cursor.Next()
+			idx := tx.Bucket(decisions)
+			if !bytes.Equal(initial, zero.row) || !bytes.Equal(k, heightKey(c.state.height)) ||
+				!bytes.Equal(v, c.row) || idx == nil || !bytes.Equal(idx.Get(k), snap.decision) {
+				return errStore
+			}
+			s.base, s.certificate = c.state.height, bytes.Clone(snap.certificate)
+			if export != nil && export.height == s.base {
+				if err := scratch.View(func(tmp *bolt.Tx) error {
+					return export.capture(tx, tmp, s.manifest, c, snap.parent)
+				}); err != nil {
+					return err
+				}
+			}
 		}
 		for k, v := cursor.Next(); k != nil; k, v = cursor.Next() {
 			h := c.state.height + 1
@@ -254,6 +319,12 @@ func (s *Store) recover(g State) (checkpoint, error) {
 			block, err := decodeBlock(h, v[64:])
 			if err != nil {
 				return err
+			}
+			if s.base > 0 && h == s.base+1 && matchSuccessor(s.certificate, block) != nil {
+				return errSnapshot
+			}
+			if export != nil && h == export.height+1 && matchSuccessor(export.certificate, block) != nil {
+				return errSnapshot
 			}
 			err = scratch.Update(func(tmp *bolt.Tx) error {
 				st, changes, err := c.state.execute(tmp, block)
@@ -269,10 +340,19 @@ func (s *Store) recover(g State) (checkpoint, error) {
 					return errStore
 				}
 				st.changes = nil
+				parent := c.chain
 				c = checkpoint{st, root, chain, data}
+				if export != nil && export.height == h {
+					return export.capture(tx, tmp, s.manifest, c, parent)
+				}
 				return nil
 			})
 			if err != nil {
+				return err
+			}
+		}
+		if s.base > 0 || export != nil {
+			if err := validateIndex(tx, s.base, c.state.height); err != nil {
 				return err
 			}
 		}
@@ -295,7 +375,11 @@ func (s *Store) Audit() error {
 	if err != nil {
 		return err
 	}
-	c, err := s.recover(*g)
+	return s.audit(*g, nil)
+}
+
+func (s *Store) audit(g State, export *snapshotExport) error {
+	c, err := s.recover(g, export)
 	if err != nil {
 		return err
 	}
@@ -367,6 +451,10 @@ func (s *Store) Apply(b Block) (utxo.Hash, error) {
 		return utxo.Hash{}, s.failure
 	}
 	h := s.tip.state.height
+	if s.base > 0 && b.Height > h {
+		// A restored database must also persist ABCI decision identities.
+		return utxo.Hash{}, errSnapshot
+	}
 	if b.Height < 1 || (b.Height != h && b.Height != h+1) {
 		return utxo.Hash{}, utxo.ErrHeight
 	}

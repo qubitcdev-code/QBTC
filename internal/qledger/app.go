@@ -35,11 +35,15 @@ type Application struct {
 var _ abci.Application = (*Application)(nil)
 
 func OpenApplication(path string, engineGenesis []byte) (*Application, error) {
+	return openApplication(path, engineGenesis, utxo.Hash{})
+}
+
+func openApplication(path string, engineGenesis []byte, pin utxo.Hash) (*Application, error) {
 	doc, manifest, err := ParseEngineGenesis(engineGenesis)
 	if err != nil {
 		return nil, err
 	}
-	s, err := Open(path, manifest)
+	s, err := openStore(path, manifest, pin)
 	if err != nil {
 		return nil, err
 	}

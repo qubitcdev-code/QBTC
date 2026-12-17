@@ -9,13 +9,15 @@ import (
 // A zero-value labNetwork uses loopback. Docker addressing is an explicit
 // runtime choice and does not change the genesis or the provisioned homes.
 type labNetwork struct {
-	subnet     netip.Prefix
-	soak       bool
-	fair       bool
-	throughput bool
+	subnet      netip.Prefix
+	snapshotPin string
+	soak        bool
+	fair        bool
+	throughput  bool
 }
 
 func (n *labNetwork) register(flags *flag.FlagSet) {
+	pinOption(flags, "snapshot-pin", "SHA-256 of the restored compact application base", &n.snapshotPin)
 	flags.BoolVar(&n.throughput, "throughput", false, "use a 250 ms commit timeout for local throughput tests")
 	flags.BoolVar(&n.fair, "fair", false, "enable experimental fee ordering for independent transfers")
 	flags.BoolVar(&n.soak, "soak", false, "use a five-second commit timeout for endurance tests")

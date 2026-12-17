@@ -31,15 +31,26 @@ func (a *Application) loadIndex(tx *bolt.Tx) error {
 		return nil
 	}
 	a.initialized = true
+	return validateIndex(tx, a.store.base, a.store.tip.state.height)
+}
+
+func validateIndex(tx *bolt.Tx, base, tip int64) error {
+	j, idx := tx.Bucket(journal), tx.Bucket(decisions)
+	if j == nil || idx == nil || len(j.Get(heightKey(0))) != 96 {
+		return errStore
+	}
+	genesis := j.Get(heightKey(0))[:32]
 	var expected int64
 	err := idx.ForEach(func(key, data []byte) error {
 		if !bytes.Equal(key, heightKey(expected)) {
 			return errStore
 		}
 		if expected == 0 {
-			if !bytes.Equal(data, a.genesis[:]) {
+			if !bytes.Equal(data, genesis) {
 				return errStore
 			}
+			expected = max(1, base)
+			return nil
 		} else {
 			row := j.Get(key)
 			if len(row) < 64 || len(data) != 64 || !bytes.Equal(data, fingerprint(utxo.Hash(data[:32]), row)) {
@@ -49,7 +60,7 @@ func (a *Application) loadIndex(tx *bolt.Tx) error {
 		expected++
 		return nil
 	})
-	if err != nil || expected-1 != a.store.tip.state.height {
+	if err != nil || expected-1 != tip {
 		return errStore
 	}
 	return nil
@@ -74,14 +85,18 @@ type preview struct {
 func (a *Application) CheckDecision(r *abci.RequestFinalizeBlock) (*abci.ResponseFinalizeBlock, error) {
 	var out *abci.ResponseFinalizeBlock
 	err := a.view(func(tx *bolt.Tx, s State) error {
-		if r == nil || r.Height < 1 || r.Height > s.height {
+		if r == nil || r.Height < 1 || r.Height < a.store.base || r.Height > s.height {
 			return utxo.ErrHeight
+		}
+		b, err := a.block(r)
+		if err != nil {
+			return err
 		}
 		raw, err := r.Marshal()
 		if err != nil {
 			return err
 		}
-		root, err := checkedRoot(tx, r.Height, digest("request", raw))
+		root, err := checkedRoot(tx, b, digest("request", raw))
 		if err != nil {
 			return err
 		}
@@ -91,14 +106,20 @@ func (a *Application) CheckDecision(r *abci.RequestFinalizeBlock) (*abci.Respons
 	return out, err
 }
 
-func checkedRoot(tx *bolt.Tx, height int64, req utxo.Hash) (utxo.Hash, error) {
-	key := heightKey(height)
+func checkedRoot(tx *bolt.Tx, b Block, req utxo.Hash) (utxo.Hash, error) {
+	key := heightKey(b.Height)
 	row := tx.Bucket(journal).Get(key)
 	idx := tx.Bucket(decisions)
 	if len(row) < 64 || idx == nil {
 		return utxo.Hash{}, errStore
 	}
 	if !bytes.Equal(idx.Get(key), fingerprint(req, row)) {
+		return utxo.Hash{}, utxo.ErrConflictingBlock
+	}
+	// A digest binds the request to a row but does not establish that
+	// the row's execution inputs were derived from that request.
+	inputs, err := encodeBlock(b)
+	if err != nil || !bytes.Equal(inputs, row[64:]) {
 		return utxo.Hash{}, utxo.ErrConflictingBlock
 	}
 	return utxo.Hash(row[:32]), nil
@@ -131,14 +152,20 @@ func (a *Application) FinalizeBlock(_ context.Context, r *abci.RequestFinalizeBl
 	s := a.store
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.base > 0 && b.Height == s.base+1 && matchSuccessor(s.certificate, b) != nil {
+		return nil, a.halt(errSnapshot)
+	}
 	if b.Height <= s.tip.state.height {
+		if b.Height < s.base {
+			return nil, a.halt(utxo.ErrHeight)
+		}
 		var root utxo.Hash
 		err = s.db.View(func(tx *bolt.Tx) error {
 			if err := s.pinned(tx); err != nil {
 				return err
 			}
 			var err error
-			root, err = checkedRoot(tx, b.Height, req)
+			root, err = checkedRoot(tx, b, req)
 			return err
 		})
 		if err != nil {
