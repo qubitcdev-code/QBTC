@@ -6,8 +6,10 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
-from check_qnr2_sustained import check, check_cold, check_inventory, Lanes, slowest_minute, windows
+from check_qnr2_sustained import (check, check_cold, check_inventory, check_observations,
+                                  diagnostics, Lanes, main, performance, slowest_minute, windows)
 
 
 class Acceptance(unittest.TestCase):
@@ -57,6 +59,150 @@ class Acceptance(unittest.TestCase):
                 windows(self.receipts[:-1] + [dict(last, **change)], 300, 302_000_000)
         with self.assertRaises(ValueError):
             windows(self.receipts[:3300], 300, 302_000_000)
+
+
+class LongRun(unittest.TestCase):
+    def test_diagnostic_boundaries(self):
+        def receipt(t, gap):
+            return dict(SentUS=t-gap, AckUS=t-gap+50, IncludedUS=t-100, ConfirmedUS=t)
+
+        # A confirmation on the boundary goes into the next interval.
+        values = [receipt(i * 300_000_000, 1000*i) for i in range(1, 7)]
+        values += [receipt(999_999, 1500)] * 100
+        result = diagnostics(values)
+        one = result["windows"][0]
+        self.assertEqual((one["seconds"], one["aligned"], one["empty"], one["below_target"]),
+                         (1, 1800, 1794, 1799))
+        self.assertEqual(one["rolling_minimum"],
+                         dict(start_us=1_000_000, end_us=2_000_000, confirmed=0, confirmed_tps=0))
+        self.assertEqual(result["windows"][-1]["rolling_minimum"], slowest_minute(values, 1800))
+        self.assertEqual(result["confirmed_in_drain"], 1)
+        self.assertEqual([r["confirmed"] for r in result["latency"]], [100, 1, 1, 1, 1, 1])
+        self.assertEqual([r["confirmation_ms"]["p95"] for r in result["latency"]], [1.5, 1, 2, 3, 4, 5])
+        first = result["latency"][0]
+        self.assertEqual((first["ack_ms"]["p95"], first["inclusion_ms"]["p95"], first["successor_ms"]["p95"]),
+                         (0.05, 1.4, 0.1))
+        with self.assertRaisesRegex(ValueError, "long run"):
+            check(Path("."), 300, include_diagnostics=True)
+
+    def test_nearest_ranks_and_late_ack(self):
+        rows = []
+        for i in range(6):
+            t = (i * 300 + 1) * 1_000_000
+            for j in range(1, 102):
+                rows.append(dict(SentUS=t-j*1_000, AckUS=t-j*1_000+10, IncludedUS=t-1, ConfirmedUS=t))
+        rows[0]["AckUS"] = rows[0]["ConfirmedUS"] + 99_000
+        details = diagnostics(rows)
+        self.assertEqual(details["latency"][0]["ack_ms"]["max"], 100)
+        for period in details["latency"]:
+            stats = period["confirmation_ms"]
+            self.assertEqual([stats[k] for k in ("p50", "p95", "p99")], [51, 96, 100])
+
+    def test_continuous_offers(self):
+        receipts = []
+        for i in range(198_000):
+            sent = i * 1_000_000 // 110
+            height = 2 + i // 110
+            receipts.append(dict(Index=i, Fee=8 << (i % 3), Height=height, Status="admitted", SentUS=sent,
+                                 AckUS=sent+100, IncludedUS=(height-1)*1_000_000, ConfirmedUS=height*1_000_000))
+        result = performance(receipts, 1800, 1_980_000_000)
+        self.assertEqual(sum(r["Fee"] for r in receipts), 3_696_000)
+        self.assertEqual(result["confirmed_tps_with_drain"], 100)
+        self.assertEqual(len(result["windows"]), 30)
+        self.assertEqual(result["peak_unconfirmed"], 220)
+        self.assertEqual(result["slowest_minute"]["confirmed"], 6380)
+        self.assertNotIn("diagnostics", result)
+        details = diagnostics(receipts)
+        self.assertEqual([w["seconds"] for w in details["windows"]], [1, 5, 10, 15, 30, 60])
+        self.assertEqual(details["windows"][-1]["rolling_minimum"], result["slowest_minute"])
+        self.assertEqual(details["windows"][0]["empty"], 2)
+        self.assertEqual(details["confirmed_in_drain"], 220)
+        self.assertEqual(sum(v["confirmed"] for v in details["latency"]), result["confirmed_in_window"])
+        self.assertEqual(set(result["latency"]), {"8", "16", "32", "all"})
+        with self.assertRaisesRegex(ValueError, "drain"):
+            windows(receipts, 1800, 1_980_000_001)
+        # Delay six blocks across the fixed minute boundary. Every fixed
+        # minute still clears the target but a rolling minute reaches 5,940.
+        for r in receipts[113*110:119*110]:
+            r["ConfirmedUS"] = 121_000_000
+        shorter = performance(receipts[:33_000], 300, 302_000_000)
+        self.assertEqual(shorter["slowest_minute"]["confirmed"], 5940)
+        with self.assertRaisesRegex(ValueError, "rolling minute"):
+            performance(receipts, 1800, 1_802_000_000)
+
+    def test_host_timeline(self):
+        names = [f"run-{i}" for i in range(5)]
+        pin = "a" * 64
+        reserve = dict(min_free_bytes=3 << 30, min_available_bytes=512 << 20)
+        ready = dict(kind="ready", time=0, elapsed=0, duration=1800, rate=110, policy="fifo", manifest_sha256=pin,
+                     heights=[3]*5, node_sha256="1"*64, load_sha256="2"*64,
+                     nodes=names, free_bytes=24 << 30, available_bytes=2 << 30)
+        load = dict(kind="load", time=2, elapsed=2, seconds=1800, rate=110, policy="fifo")
+
+        def stats(t, phase="running"):
+            return dict(kind="stats", elapsed=t, phase=phase, free_bytes=3 << 30, available_bytes=512 << 20,
+                        usage=[name + " 2% 3MiB / 4GiB" for name in names], rss_kib=[2000]*5,
+                        data_bytes=[4096]*5, log_bytes=[200]*5, heights=[int(t)+2]*5)
+
+        active = [stats(t) for t in range(3, 1803, 10)]
+        finished = dict(kind="finished", elapsed=1805, observed_seconds=1803, heights=[1807]*5)
+        start = dict(kind="cold_start", elapsed=1900, nodes=names)
+        events = [ready, stats(1, "before"), load, *active, stats(1804, "after"), finished,
+                  dict(kind="shutdown", elapsed=1806, nodes=names)]
+        events.extend(dict(kind="replica", elapsed=1807+i) for i in range(5))
+        events.extend([start, dict(kind="cold_stopped", elapsed=2050, nodes=names)])
+        events.extend(dict(kind="cold_replica", elapsed=2051+i) for i in range(5))
+        events.append(dict(kind="limits", elapsed=2056, **reserve))
+        def verify(timeline, start=1.9):
+            return check_observations(timeline, 1_801_000_000, pin, start)
+
+        self.assertEqual(verify(events)["samples"], 180)
+        # 179 in-window observations and even several valid drain samples
+        # cannot satisfy the 180-sample minimum. The upper bound is exclusive.
+        after = 3 + len(active)
+        more = events[:after] + [stats(1801.9), stats(1802), stats(1803)] + events[after:]
+        self.assertEqual(verify(more)["samples"], 180)
+        with self.assertRaisesRegex(ValueError, "incomplete resource samples"):
+            verify(more[:after-1] + more[after:])
+        with self.assertRaisesRegex(ValueError, "load start"):
+            verify(events, start=2.01)
+        for row, key, bad, error in (
+                (ready, "manifest_sha256", "b" * 64, "profile"),
+                (ready, "load_sha256", "b" * 63, "profile"),
+                (load, "time", 7, "load start"),
+                (ready, "free_bytes", (24 << 30)-1, "reserve"),
+                (ready, "available_bytes", float("inf"), "reserve"),
+                (finished, "observed_seconds", 302, "host interval"),
+                (finished, "heights", [3]*5, "progress"),
+                (ready, "heights", [4, 4, 4, 4, 1], "node heights"),
+                (start, "nodes", names[:4], "restart group"),
+                (active[3], "available_bytes", (512 << 20)-1, "node sample"),
+                (active[3], "free_bytes", float("inf"), "node sample"),
+                (active[3], "data_bytes", [4096.0]*5, "invalid resource"),
+                (active[3], "log_bytes", [-1]*5, "invalid resource"),
+                (active[-1], "phase", "before", "samples"),
+                (events[-1], "min_free_bytes", (3 << 30)-1, "reserve")):
+            with self.subTest(key=key), patch.dict(row, {key: bad}), self.assertRaisesRegex(ValueError, error):
+                verify(events)
+        with self.assertRaisesRegex(ValueError, "incomplete long run"):
+            verify(events + events)
+        for row in active[:12]:
+            row["elapsed"] = 3 + (row["elapsed"] - 3) / 2
+        with self.assertRaisesRegex(ValueError, "sampling gap"):
+            verify(events)
+
+    def test_no_incomplete_or_downgraded_evidence(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)
+            (path / "run-status.json").write_text('{"outcome":"incomplete"}')
+            with patch("sys.argv", ["checker", "--seconds", "1800", str(path)]), \
+                    self.assertRaisesRegex(ValueError, "incomplete benchmark"):
+                main()
+            (path / "events.jsonl").touch()
+            (path / "collected").touch()
+            for compact, cold in ((False, False), (True, False), (True, True)):
+                with self.assertRaisesRegex(ValueError, "long run"):
+                    check(path, 1800, compact=compact, cold=cold)
 
 
 class Rotation(unittest.TestCase):
@@ -169,10 +315,10 @@ class CompactInventory(unittest.TestCase):
             cold = dict(stores=fresh, elapsed_ns=50_000_000_000, heights=[105]*5,
                         tails=[dict(tail) for _ in range(4)])
 
-            def verify():
+            def verify(timeout=600):
                 (path / "cold.json").write_text(json.dumps(cold))
                 (path / "events.jsonl").write_text("".join(json.dumps(e)+"\n" for e in events))
-                return check_cold(path, report)
+                return check_cold(path, report, timeout)
 
             summary = verify()
             self.assertEqual(summary["stores"][2]["sealed_bytes_removed"], 3000)
@@ -190,6 +336,16 @@ class CompactInventory(unittest.TestCase):
                 with self.subTest(key=key), self.assertRaisesRegex((RuntimeError, ValueError), error):
                     verify()
                 obj[key] = old
+
+            cold["elapsed_ns"] = 900_000_000_000
+            events[1:1] = [dict(kind="cold_start", target=105, elapsed=10),
+                           dict(kind="cold_stopped", heights=[105]*5, elapsed_ns=cold["elapsed_ns"], elapsed=915)]
+            self.assertEqual(verify(1800)["elapsed_ns"], cold["elapsed_ns"])
+            with self.assertRaisesRegex(ValueError, "cold progress"):
+                verify()
+            events[2]["elapsed"] = 900
+            with self.assertRaisesRegex(ValueError, "cold observations"):
+                verify(1800)
 
     def test_linked_inventory(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -211,12 +367,20 @@ class CompactInventory(unittest.TestCase):
                 stores.append(dict(bytes=sizes, base=base, tip=102, hashes=signed[base-1:]))
                 events.append(dict(kind="replica", node=i, result=f"durable=102 verified=99 root={root}"))
 
-            def verify():
+            def verify(long_run=False):
                 (path / "compact.json").write_text(json.dumps(stores))
                 (path / "events.jsonl").write_text("".join(json.dumps(e)+"\n" for e in events))
-                return check_inventory(path, report)
+                return check_inventory(path, report, long_run=long_run)
 
             self.assertEqual([s["count"] for s in verify()], [70]*4 + [102])
+            with self.assertRaisesRegex(ValueError, "final height"):
+                verify(True)
+            events.insert(1, dict(kind="finished", heights=[100, 101, 102, 100, 102]))
+            self.assertEqual(verify(True), verify())
+            for heights in ([99, 100, 100, 100, 100], [102, 102, 102, 102, 103]):
+                with patch.dict(events[1], heights=heights), self.assertRaisesRegex(ValueError, "final height"):
+                    verify(True)
+            events.pop(1)
             for key, bad in (("state.db", True), ("extra", -5)):
                 previous = stores[0]["bytes"].copy()
                 stores[0]["bytes"][key] = bad

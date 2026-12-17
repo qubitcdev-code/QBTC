@@ -23,7 +23,8 @@ func TestSustainedProfiles(t *testing.T) {
 		count   int
 	}{
 		{1023, "30", 0}, {1024, "5", 0}, {1024, "30s", 0}, {1024, "3000", 0},
-		{1024, "30", 3300}, {1024, "300", 33000},
+		{1024, "30", 3300}, {1024, "300", 33000}, {1024, "1800", 198000},
+		{2048, "1800", 0}, {1024, "1800s", 0}, {1024, "01800", 0},
 	} {
 		r := replay{grants: tc.grants}
 		if r.selectSustained(tc.seconds) != (tc.count > 0) {
@@ -32,7 +33,7 @@ func TestSustainedProfiles(t *testing.T) {
 		if tc.count == 0 {
 			continue
 		}
-		for _, count := range []int{0, 1024, 3300, 33000, tc.count - 1, tc.count + 1} {
+		for _, count := range []int{0, 1024, 3300, 33000, 198000, tc.count - 1, tc.count + 1} {
 			r.transfers = count
 			if r.complete() != (tc.count == count) {
 				t.Fatal("wrong transfer requirement", tc, count)
@@ -57,8 +58,9 @@ func TestLaneMissStopsOffer(t *testing.T) {
 }
 
 func TestSustainedRotation(t *testing.T) {
-	// Three representative lanes span all initial recipients. Verify
-	// six generations of authorization and exact previous-output heights.
+	// Three representative lanes span all initial recipients. Exercise
+	// every generation reached in the thirty-minute profile, including
+	// the last partial round, with exact previous-output heights.
 	raw, err := os.ReadFile("../../docs/protocol/testdata/native-v1/vectors.json")
 	must(t, err)
 	var v struct{ Manifest string }
@@ -89,7 +91,7 @@ func TestSustainedRotation(t *testing.T) {
 	s, _ := db.Tip()
 	start := time.Unix(int64(le.Uint64(m[36:])), 0).UTC()
 	apply := func(h int64, txs [][]byte) {
-		b := qledger.Block{Height: h, Hash: utxo.Hash{byte(h)}, Time: start.Add(time.Duration(h-1) * time.Second), Transactions: txs}
+		b := qledger.Block{Height: h, Hash: utxo.Hash{byte(h), byte(h >> 8)}, Time: start.Add(time.Duration(h-1) * time.Second), Transactions: txs}
 		if h > 1 {
 			for _, val := range s.Validators() {
 				b.Votes = append(b.Votes, issuance.Vote{Address: val.Address, Power: val.Power, Flag: types.BlockIDFlagCommit})
@@ -104,7 +106,8 @@ func TestSustainedRotation(t *testing.T) {
 		t.Fatal("signed uncommitted predecessor")
 	}
 	remaining := [3]uint64{share, share, share}
-	for generation := range 6 {
+	const generations = (198000 + sustainedLanes - 1) / sustainedLanes
+	for generation := range generations {
 		h := int64(generation*2 + 1)
 		apply(h, txs)
 		apply(h+1, nil)
@@ -118,8 +121,10 @@ func TestSustainedRotation(t *testing.T) {
 				tx.Outputs[0].OwnerID != owners[(1+i+generation)%4] || tx.Outputs[0].Amount != utxo.AmountFromUint64(remaining[i]) {
 				t.Fatalf("bad transfer %d", index)
 			}
-			txs[i], rows[i], err = w.follow(db, parent, index+sustainedLanes)
-			must(t, err)
+			if generation+1 < generations {
+				txs[i], rows[i], err = w.follow(db, parent, index+sustainedLanes)
+				must(t, err)
+			}
 		}
 	}
 	must(t, db.Audit())
