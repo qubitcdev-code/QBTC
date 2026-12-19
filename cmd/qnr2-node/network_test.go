@@ -70,6 +70,12 @@ func testLiveQNR2Restart(t *testing.T, compact, resident bool) {
 	if output, err := exec.CommandContext(t.Context(), "go", "build", "-o", binary, ".").CombinedOutput(); err != nil {
 		t.Fatalf("build: %v %s", err, output)
 	}
+	wallet := filepath.Join(dir, "qnr2-wallet")
+	if compact {
+		if output, err := exec.CommandContext(t.Context(), "go", "build", "-o", wallet, "../qnr2-wallet").CombinedOutput(); err != nil {
+			t.Fatalf("wallet build: %v %s", err, output)
+		}
+	}
 	base, release := reservePorts(t)
 	if _, err := initializeProfile(root, base, 1, compact, resident); err != nil {
 		t.Fatal(err)
@@ -205,9 +211,19 @@ func testLiveQNR2Restart(t *testing.T, compact, resident bool) {
 		}
 	}
 	if compact {
+		// Save an independently authenticated successor before stopping
+		// the observer. No RPC endpoint is needed by the inspection.
+		next := h - 1
+		signed, err := clients[4].Commit(ctx, &next)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := verifier.VerifyCommit(next, &signed.SignedHeader); err != nil {
+			t.Fatal(err)
+		}
 		stop(3)
 		stop(4)
-		recovered = recoverCompact(t, binary, root, manifest, h-2, resident)
+		recovered = recoverCompact(t, binary, wallet, root, manifest, &signed.SignedHeader, resident)
 		start(4)
 		start(3)
 		h = wait(h + 4)

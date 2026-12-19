@@ -73,8 +73,15 @@ func boundaryExport(t *testing.T, a *Application, file string, signed *types.Sig
 	if at < len(prefix)+2 || le.Uint32(raw[at:]) != uint32(coins+1+ids) {
 		t.Fatal("wrong snapshot record count", signed.Height-1)
 	}
+	exportTime := time.Since(started)
+	report := inspectFixture(t, ledgerManifest(t), file, pin)
+	if report.Version != int(version-'0') || report.Height != signed.Height-1 ||
+		report.LiveCoins != coins || report.IDs != ids || report.Records != coins+1+ids ||
+		report.RemainingCoins != 262143-coins || report.RemainingBytes != 32<<20-len(raw) {
+		t.Fatal("wrong capacity across version transition", signed.Height-1)
+	}
 	t.Logf("height=%d version=%c coins=%d ids=%d records=%d bytes=%d sha256=%x export=%s",
-		signed.Height-1, version, coins, ids, coins+1+ids, len(raw), pin, time.Since(started))
+		signed.Height-1, version, coins, ids, coins+1+ids, len(raw), pin, exportTime)
 
 	raw[len(prefix)] = '1' + '2' - version
 	wrong := file + ".wrong"
