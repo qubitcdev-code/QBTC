@@ -211,7 +211,10 @@ requires `--init`.
 
 Use the same flags without `--listen` for a single standard input request.
 The service builds its owner index at startup. Allow memory for the
-complete snapshot and sorted live outputs. Queries read local memory.
+complete snapshot, sorted live outputs and 64 bytes per record during
+[read-only verification](qnr2-read-only.md). Historical discovery
+requires a writable wallet state directory. Only the optional follower
+also creates a temporary execution database. Queries read local memory.
 No owner lookup goes to the observer. The service still requires the
 observer address for ordinary light wallet operations.
 

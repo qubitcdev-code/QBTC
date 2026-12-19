@@ -80,8 +80,8 @@ declared record. The entire file, including the journal row and successor,
 must still fit in 32 MiB. A large ID set can exhaust the byte budget
 even when the live coin count is below its limit.
 The importer checks ordering across all 4,096-record reconstruction
-batches. Independent tree audit still uses memory proportional to the
-number of records and temporary disk space for a complete tree.
+batches. Independent tree audit uses memory proportional to the number
+of records. Restoration and live replay also need a disk-backed tree.
 
 Version 1 readers reject version 2. Updated readers accept both versions.
 The database bucket `QNR2/snapshot/1` identifies the local container
@@ -94,8 +94,11 @@ chain, block identity and snapshot digest independently of the version.
 
 Include every live coin and every permanent transaction ID, even after
 spending. Preserve lock heights, all genesis IDs and the full monetary
-header. Rebuild the tree in an empty private database from these records.
-Independently audit its canonical structure, compare the authenticated
+header. For a restore or a live follower, rebuild the tree in an empty
+private database and check every stored node. For
+[read-only verification](../testing/qnr2-read-only.md), reconstruct
+the complete tree in memory from the same ordered records.
+Independently audit the canonical structure, compare the authenticated
 root, sum the live coins and verify ID references and monetary conservation.
 Derive validator order, powers, initial security allocation, issuance start
 and deadline from the manifest. Restore height, last block time and totals

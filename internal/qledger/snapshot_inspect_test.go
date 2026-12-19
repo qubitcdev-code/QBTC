@@ -169,6 +169,4 @@ func TestInspectSnapshotRejectsUntrustedInputs(t *testing.T) {
 	appMust(t, os.WriteFile(named, altered, 0600))
 	reject(named, file, sha256.Sum256(altered), pin)
 	appMust(t, os.WriteFile(named, manifest, 0600))
-	t.Setenv("TMPDIR", filepath.Join(work, "missing"))
-	reject(named, file, digest, pin)
 }

@@ -104,9 +104,19 @@ func (s State) audit() error {
 }
 
 func (s State) auditFull(tx *bolt.Tx) error {
+	return s.auditRecords(func(visit func([]byte, []byte) error) error {
+		return s.index.Walk(tx, visit)
+	}, func(key []byte) ([]byte, error) {
+		return s.index.Get(tx, key)
+	})
+}
+
+// Use the same record and conservation checks on durable and portable
+// state. Both sources must authenticate their complete tree separately.
+func (s State) auditRecords(scan func(func([]byte, []byte) error) error, getID func([]byte) ([]byte, error)) error {
 	var sum utxo.Amount
 	var header bool
-	err := s.index.Walk(tx, func(k, v []byte) error {
+	err := scan(func(k, v []byte) error {
 		switch {
 		case bytes.Equal(k, []byte("H")):
 			header = bytes.Equal(v, s.header())
@@ -119,7 +129,7 @@ func (s State) auditFull(tx *bolt.Tx) error {
 			if err != nil {
 				return err
 			}
-			id, err := s.index.Get(tx, idKey(utxo.Hash(k[1:33])))
+			id, err := getID(idKey(utxo.Hash(k[1:33])))
 			if err != nil || !bytes.Equal(id, []byte{1}) {
 				return errInvalid
 			}

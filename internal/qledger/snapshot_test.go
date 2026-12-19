@@ -420,6 +420,7 @@ func TestSnapshotBatchRebuild(t *testing.T) {
 		s.base.root, err = qtree.Preview(tx, records)
 		return err
 	}))
+	appMust(t, s.verifyTree(*g))
 	_, err = s.rebuild(db, *g)
 	appMust(t, err)
 }
