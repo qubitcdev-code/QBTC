@@ -314,11 +314,11 @@ The historical `discover` pages keep using the pinned snapshot.
 **Poll regularly.** Each fresh request follows at most 128 new blocks
 from the last published live index. A long-running gateway can advance
 farther over successive queries. No background job advances the index.
-Each command-line invocation or restart rebuilds from the original
-snapshot, even when the saved height has moved ahead. If the gap exceeds
-128 blocks, reopen the same wallet with a newer independently verified
-snapshot and pin. A stale starting snapshot is usable within this gap
-if the target is fresh. Keep the state directory and its height floor.
+Each command-line invocation or ordinary restart rebuilds from the
+original snapshot. A stale starting snapshot is usable within the
+128-block gap if the target is fresh. Keep the state directory and
+its height floor. For a larger gap use a newer independently pinned
+snapshot or check whether the saved progress below is sufficient.
 
 The gateway deadline is 20 seconds per query. A timeout or unavailable
 history yields no balance. Retry after a transient failure or use a
@@ -326,6 +326,89 @@ newer snapshot if history was pruned. Never treat a failed query as an
 empty address. The local index supports up to 262,143 live coins.
 Permanent transaction IDs can grow throughout the session. A normal
 shutdown removes the private temporary database.
+
+### Restart from saved wallet progress
+
+Use this optional [startup replay](../protocol/qnr2-follow.md#resuming-a-saved-checkpoint)
+after the gateway has saved a signed live checkpoint. Stop the original
+process first. Retain the original manifest, snapshot, independent pins
+and private state directory. The observer must still serve the missing
+blocks and intermediate commits. No validator material is needed.
+
+```sh
+./qnr2-wallet --experimental --rpc "$RPC" --manifest manifest.bin --pin "$PIN" \
+    --state ./wallet-state --snapshot "$SNAPSHOT" --snapshot-pin "$SNAPSHOT_PIN" \
+    --follow --resume-blocks 512 --listen 127.0.0.1:28700
+```
+
+For example, a base at height 1,000 and a saved live height of 1,300
+require a startup budget of at least 300. The observer receives
+height-specific reads. After loading the snapshot the wallet has
+60 seconds to reconstruct the saved view before listening. The saved
+height and the historical anchor remain unchanged. A later live request
+can reach height 1,428 if it also passes the deadline and freshness
+checks. A direct jump from 1,300 to 1,429 would exceed the live limit.
+After a successful advance to 1,428 the next request has its own budget.
+
+The budget accepts one decimal value from 1 to 512. Omit it on the
+first start, for one-shot requests or to install a new snapshot.
+If recovery fails, retry with the same inputs once the observer has
+the necessary history. For a larger gap, a pruned block or a target
+that keeps expiring, open the same wallet normally with a newer trusted
+snapshot. Never delete the checkpoint to bypass an error.
+
+Run the local regression tests from the repository root. The gateway
+test uses ephemeral IPv4 loopback ports. It reserves the listener
+address through the intermediate blocks. The observer releases it for
+the real gateway only when asked for the final replay block.
+
+```sh
+go test -race -count=1 -run '^TestResume' ./cmd/qnr2-wallet
+go test -race -count=1 -tags=devnet_integration \
+  -run '^TestResumeGateway$' ./cmd/qnr2-wallet
+```
+
+For a live rehearsal keep the same wallet, observer, initial checkpoint
+and 50 payments from the [snapshot test](qnr2-snapshot.md). Continue
+polling before the gap reaches 128 blocks. Once the saved height exceeds
+the base by more than 128 and at most 512 blocks, capture every live
+page at one signed successor. Also capture the historical pages. Stop
+the gateway. Record the private checkpoint file digest locally.
+
+1. Restart with a budget one below the saved gap and no observer access.
+   Require the budget error. Verify the wallet and snapshot digests.
+2. With the observer available, restart using the exact gap. Before a
+   fresh query, use `at_successor` to check every still-valid saved page.
+   Match the file digests, historical responses and output totals.
+   If the signed time expires, restart the rehearsal with fresh evidence.
+3. Advance to a newer signed height, then wait for every node to commit
+   at least two blocks beyond it. Stop the network. Compare all five
+   exports at the new height, including AppHash, results hash, balances
+   and fees. Compare the saved height to the observer's retained history.
+
+### Observed restart checks
+
+On one local ARM64 Docker network the gateway used the height 3 file
+and followed 50 payments to a saved height of 164. With networking
+disabled a startup budget of 160 failed with the budget error. The
+exact budget of 161 worked with the observer online. The first local
+response arrived 0.940 seconds after starting the container. All seven
+saved pages and eight historical pages matched. The wallet file and
+base snapshot were unchanged before the next advance. At height 170,
+four validators and the observer exported identical files. Each had
+50 live outputs, 460 fee atoms credited and 460 burned.
+
+A separate offline test used two pinned snapshots and signed block
+history from a 30-minute local run. A disposable wallet fixture set
+the saved successor from that history. The gap from execution height
+3,375 to 3,887 covered 512 blocks and 26,270 payments. A budget of 511
+failed before any block read. Withholding block 3,632 prevented
+activation. A clean retry read all 512 blocks and 511 intermediate
+commits without a tip request. Replay took 22.191 seconds on one
+Apple Silicon host, excluding file loading. All 1,024 outputs across
+67 pages matched the independently exported state. The expired saved
+successor remained ineligible for a live response. This local fixture
+does not measure network latency.
 
 ## Rehearse with Docker
 

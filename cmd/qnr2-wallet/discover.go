@@ -25,9 +25,10 @@ var (
 )
 
 type snapshotSource struct {
-	path   string
-	pin    string
-	follow bool
+	path         string
+	pin          string
+	follow       bool
+	resumeBlocks int64
 }
 
 type ownedCoin struct {

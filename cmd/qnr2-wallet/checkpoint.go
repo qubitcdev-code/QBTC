@@ -40,6 +40,10 @@ type wallet struct {
 }
 
 func openWallet(address, path, pin, dir string, init bool, source snapshotSource) (*wallet, error) {
+	resume := source.resumeBlocks != 0
+	if resume && (init || !source.follow || source.resumeBlocks < 1 || source.resumeBlocks > maxResumeBlocks) {
+		return nil, errCheckpoint
+	}
 	peer, err := connect(address)
 	if err != nil {
 		return nil, err
@@ -129,16 +133,20 @@ func openWallet(address, path, pin, dir string, init bool, source snapshotSource
 					return e
 				}
 			}
-			// With a new snapshot, installIndex checks the previous anchor
-			// in the same transaction that advances it.
-			if idx == nil {
+			// Resume must read both anchors together. Only ordinary
+			// snapshot installation can advance the historical anchor.
+			if idx == nil || resume {
 				w.ownerAnchor, e = w.readOwnerAnchor(b)
 			}
 			return e
 		})
 	}
 	if err == nil && idx != nil {
-		err = w.installIndex(idx)
+		if resume {
+			err = w.matchSavedBase(idx)
+		} else {
+			err = w.installIndex(idx)
+		}
 	}
 	if err != nil {
 		db.Close()

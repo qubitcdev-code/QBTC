@@ -187,6 +187,7 @@ Use [fresh QNR2 homes](docs/testing/qnr2-node.md) on one private host. The lab r
 - [Measure sustained signed transfers](docs/testing/qnr2-sustained.md) on a disposable Docker bridge. The optional throughput setting changes local block timing. Results describe one test host.
 - [Run the light wallet](docs/testing/qnr2-wallet.md) against the archive. Pin the manifest separately and verify [outpoint proofs and receipts](docs/protocol/qnr2-wallet.md). The loopback API accepts signed transfers, reports balances for supplied outpoints and optionally [lists historical outputs by owner](docs/protocol/qnr2-owner-index.md) from a verified local snapshot.
 - [Refresh owner balances](docs/testing/qnr2-wallet.md#follow-a-snapshot) from that snapshot with the optional `--follow` mode. It verifies and executes up to 128 intervening blocks per request. Use `discover_live` for a fresh signed height and `discover` for the original snapshot.
+- [Resume a wallet gateway](docs/testing/qnr2-wallet.md#restart-from-saved-wallet-progress) with `--resume-blocks N` to reconstruct its saved signed height before listening. Startup can replay up to 512 blocks. Live queries keep the same freshness and 128-block limits.
 
 These experiments do not activate a public network or issue mainnet assets.
 

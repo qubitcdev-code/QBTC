@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strconv"
 	"syscall"
 	"time"
 )
@@ -35,6 +36,14 @@ func run(ctx context.Context, args []string, input io.Reader, output io.Writer) 
 	init := f.Bool("init", false, "create a new checkpoint directory")
 	var source snapshotSource
 	f.BoolVar(&source.follow, "follow", false, "enable live owner discovery from a pinned local snapshot")
+	f.Func("resume-blocks", "restore the saved live index before listening (1 to 512 blocks)", func(s string) error {
+		n, err := strconv.ParseInt(s, 10, 64)
+		if err != nil || n < 1 || n > maxResumeBlocks || strconv.FormatInt(n, 10) != s || source.resumeBlocks != 0 {
+			return errors.New("expected one decimal startup budget from 1 to 512")
+		}
+		source.resumeBlocks = n
+		return nil
+	})
 	once := func(dst *string) func(string) error {
 		return func(value string) error {
 			if *dst != "" || value == "" {
@@ -61,7 +70,10 @@ func run(ctx context.Context, args []string, input io.Reader, output io.Writer) 
 		return nil
 	}
 	if err != nil || f.NArg() != 0 || !*opt || *rpc == "" || *manifest == "" || *pin == "" || *state == "" {
-		return errors.New("usage: qnr2-wallet --experimental --rpc ADDRESS --manifest FILE --pin SHA256 --state DIR [--init] [--listen ADDRESS] [--snapshot FILE --snapshot-pin SHA256 [--follow]]")
+		return errors.New("usage: qnr2-wallet --experimental --rpc ADDRESS --manifest FILE --pin SHA256 --state DIR [--init] [--listen ADDRESS] [--snapshot FILE --snapshot-pin SHA256 [--follow [--resume-blocks N]]]")
+	}
+	if source.resumeBlocks != 0 && (listen == "" || *init || !source.follow || source.path == "" || source.pin == "") {
+		return errors.New("--resume-blocks requires --listen, --follow, both snapshot options and existing state")
 	}
 	var req request
 	if listen == "" {
@@ -78,6 +90,11 @@ func run(ctx context.Context, args []string, input io.Reader, output io.Writer) 
 		return err
 	}
 	defer func() { err = errors.Join(err, w.Close()) }()
+	if source.resumeBlocks != 0 {
+		if err := w.resumeIndex(ctx, source.resumeBlocks); err != nil {
+			return fmt.Errorf("resume saved owner index: %w", err)
+		}
+	}
 	g := newGateway(listen, w.execute)
 	if listen != "" {
 		return serve(ctx, g)
