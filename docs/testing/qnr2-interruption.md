@@ -12,6 +12,13 @@ before the first offer. Keep that digest outside the evidence directory.
 python3 -B inspect_qnr2_interruption.py --manifest-pin "$PIN" ./interrupted
 ```
 
+The default duration is 1,800 seconds. For the
+[two-hour profile](qnr2-two-hour.md), add `--seconds 7200`. This requires
+the two-hour duration in both metadata records and all 792,000 slots.
+The first incomplete slot and every rolling minute are measured from
+the same original start. Never interpret a partial two-hour archive as a
+passing thirty-minute run.
+
 The command reads local files and writes one JSON object to standard
 output. Exit 0 means the inspection ran. The report always has
 `outcome: incomplete`, `accepted: false` and `signed_replay: false`.
@@ -23,7 +30,8 @@ error, original files and pin together with the diagnosis.
 
 1. Require the incomplete marker, the expected FIFO profile in the ready
    event, the separately pinned 1,024-grant manifest, the 110 per second
-   schedule and all 198,000 receipt slots, including unsent slots. A hard
+   schedule and every receipt slot, including unsent slots (198,000 at
+   the default duration). A hard
    stop before the driver writes receipts may leave too little to inspect.
    Only the first event is checked. Later resource and restart events
    are outside this report.

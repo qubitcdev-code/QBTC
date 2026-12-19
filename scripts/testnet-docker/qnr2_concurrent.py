@@ -20,6 +20,8 @@ from qnr2_live import docker, require
 
 SUBNET = "172.29.198.0/24"
 LONG_SECONDS = 1800
+TWO_HOURS = 7200
+LONG_RUNS = (LONG_SECONDS, TWO_HOURS)
 
 
 def digest(path):
@@ -131,6 +133,24 @@ def check_memory(minimum):
     raise RuntimeError("missing guest memory observation")
 
 
+def work_disk(work):
+    dev = work.stat().st_dev
+    path = (Path("/sys/dev/block") / f"{os.major(dev)}:{os.minor(dev)}").resolve(strict=True)
+    return path.parent.name if (path / "partition").is_file() else path.name
+
+
+def sample_io(device):
+    """Linux reports 512-byte sectors and cumulative PSI stall microseconds."""
+    entries = [s.split() for s in Path("/proc/diskstats").read_text().splitlines()]
+    disks = [entry for entry in entries if len(entry) >= 10 and entry[2] == device]
+    require(len(disks) == 1, "missing or ambiguous guest work disk")
+    fields = Path("/proc/pressure/io").read_text().splitlines()
+    pressure = {s.split()[0]: int(s.split("total=")[1]) for s in fields}
+    require("some" in pressure and "full" in pressure, "missing guest I/O pressure")
+    return dict(device=device, read_sectors=int(disks[0][5]), written_sectors=int(disks[0][9]),
+                some_us=pressure["some"], full_us=pressure["full"])
+
+
 def completed_logs(handle, deadline, reserve):
     # Only called after a successful exit. Read the same immutable log
     # from the beginning on retry, without rerunning the container.
@@ -150,10 +170,10 @@ def stop_group(nodes, long_run):
         docker("stop", "-t", 20, *nodes)
 
 
-def restart_compact(nodes, homes, inventory, evidence, reserve, audit, event=None):
+def restart_compact(nodes, homes, inventory, evidence, reserve, audit, event=None, seconds=LONG_SECONDS):
     from qnr2_retention import sealed
-    from check_qnr2_sustained import LONG_COLD_LIMIT
-    timeout = LONG_COLD_LIMIT if event else 600
+    from check_qnr2_sustained import BUDGETS
+    timeout = BUDGETS[seconds].cold_seconds if event else 600
     tails = []
     for i in range(4):
         reserve()
@@ -192,28 +212,34 @@ def run(args, work):
     profile = {"resident_index": True} if resident else {}
     compact = getattr(args, "compact_validators", False)
     cold = getattr(args, "cold_restart", False)
-    long_run = args.seconds == LONG_SECONDS
+    long_run = args.seconds in LONG_RUNS
+    two_hours = args.seconds == TWO_HOURS
     require(not cold or compact, "cold recovery requires compact validators")
     if long_run:
         require(sustained and compact and cold and args.policy == "fifo" and args.rate == 110,
                 "long run requires FIFO, compact validators and cold recovery")
     if compact:
-        require(sustained and args.seconds in (300, LONG_SECONDS), "compact storage needs a full sustained run")
+        require(sustained and args.seconds in (300, *LONG_RUNS), "compact storage needs a full sustained run")
         from qnr2_retention import allocation
     free_bytes, available = [], []
 
     def reserve(minimum=3):
         if long_run:
-            available.append(check_memory(RESERVE_MEMORY if available else START_MEMORY))
+            available.append(check_memory(budget.reserve_memory if available else budget.start_memory))
+            minimum = max(minimum, budget.reserve_free >> 30)
         free_bytes.append(check_space(work, docker_root, minimum))
         return free_bytes[-1]
 
     if sustained:
-        from check_qnr2_sustained import check as sustained_check, LANES, RESERVE_MEMORY, START_FREE, START_MEMORY
+        from check_qnr2_sustained import check as sustained_check, LANES, BUDGETS
         docker_root = docker("info", "--format", "{{.DockerRootDir}}")
         if long_run:
+            budget = BUDGETS[args.seconds]
             check_storage(work, docker_root)
-            reserve(START_FREE >> 30)
+            reserve(budget.start_free >> 30)
+            if two_hours:
+                device = work_disk(work)
+                sample_io(device)
         else:
             reserve(12 if args.seconds == 300 else 4)
 
@@ -252,6 +278,8 @@ def run(args, work):
             values["free_bytes"] = reserve()
         if long_run:
             values["available_bytes"] = available[-1]
+        if two_hours:
+            values["io"] = sample_io(device)
         samples.append(values)
         event("stats", phase=phase, **values)
 
@@ -260,7 +288,7 @@ def run(args, work):
         if not sustained:
             return docker("run", "--rm", *opts, *command, timeout=600)
         reserve()
-        deadline = time.monotonic() + 1800
+        deadline = time.monotonic() + (budget.offline_seconds if long_run else 1800)
         handle = docker("run", "-d", *opts, *command)
         while docker("inspect", "-f", "{{.State.Running}}", handle, timeout=15) == "true":
             require(time.monotonic() < deadline, "offline replay timeout")
@@ -329,7 +357,7 @@ def run(args, work):
                 # Collection ends the RPC phase. The private ledger audit
                 # replays the entire journal and has a separate deadline.
                 if long_run:
-                    deadline = now + 900
+                    deadline = now + budget.audit_seconds
                 stop_nodes()
                 stopped = True
             if now >= next_sample:
@@ -350,7 +378,7 @@ def run(args, work):
             if long_run:
                 event("shutdown", nodes=nodes)
             require(digest(evidence / "manifest.bin") == pin, "changed evidence manifest")
-            output = offline(tag, "/load", "verify-sustain", "/out", args.seconds)
+            output = offline(tag, "/load", "verify-sustain", "/out", args.seconds, *([pin] if two_hours else []))
             check_replay(evidence, pin, output)
         else:
             offline(tag, "/load", "verify", "/out")
@@ -377,21 +405,28 @@ def run(args, work):
         if compact:
             (evidence / "compact.json").write_text(json.dumps(inventory, indent=2) + "\n")
             if cold:
-                restart_compact(nodes, homes, inventory, evidence, reserve, audit, event if long_run else None)
+                restart_compact(nodes, homes, inventory, evidence, reserve, audit,
+                                event if long_run else None, args.seconds)
             if long_run:
                 reserve()
                 event("limits", min_free_bytes=min(free_bytes), min_available_bytes=min(available))
-            metrics = sustained_check(evidence, args.seconds, compact=True, cold=cold, **profile)
+            verify_options = {"manifest_pin": pin} if two_hours else {}
+            metrics = sustained_check(evidence, args.seconds, compact=True, cold=cold, **verify_options, **profile)
         else:
             metrics = sustained_check(evidence, args.seconds, **profile) if sustained else check(evidence)
         summary = {"rate": args.rate, "seconds": args.seconds, "policy": args.policy,
                    "height": report["height"], "app_hash": report["app_hash"],
                    "resources": summarize(samples), **profile}
         if sustained:
-            reserve()
+            if not two_hours:
+                reserve()
             summary.update(manifest_sha256=pin, min_free_bytes=min(free_bytes))
         if long_run:
             summary.update(min_available_bytes=min(available))
+        if two_hours:
+            # The summaries cover the observations through the final cold audit.
+            # Check the reserve once more before publication, outside that interval.
+            reserve()
         (evidence / "summary.json").write_text(json.dumps(metrics, indent=2, allow_nan=False) + "\n")
         (evidence / "resources.json").write_text(json.dumps(summary, indent=2, allow_nan=False) + "\n")
     except Exception:
@@ -415,7 +450,7 @@ def main():
     mode.add_argument("--sustain", action="store_true", help="measure signed execution at 110 offered TPS")
     parser.add_argument("--resident-index", action="store_true",
                         help="use a resident node index on all five homes and the sustained live driver")
-    parser.add_argument("--seconds", type=int, default=30, choices=(5, 30, 300, LONG_SECONDS))
+    parser.add_argument("--seconds", type=int, default=30, choices=(5, 30, 300, *LONG_RUNS))
     parser.add_argument("--compact-validators", action="store_true",
                         help="use pruned validators for a full sustained test")
     parser.add_argument("--cold-restart", action="store_true",
@@ -426,14 +461,14 @@ def main():
         parser.error("--resident-index requires --sustain")
     if args.cold_restart and not args.compact_validators:
         parser.error("--cold-restart requires --compact-validators")
-    if args.seconds == LONG_SECONDS and not (args.sustain and args.compact_validators and args.cold_restart):
-        parser.error("--seconds 1800 requires --sustain --compact-validators --cold-restart")
-    if args.compact_validators and (not args.sustain or args.seconds not in (300, LONG_SECONDS)):
-        parser.error("--compact-validators requires --sustain with 300 or 1800 seconds")
+    if args.seconds in LONG_RUNS and not (args.sustain and args.compact_validators and args.cold_restart):
+        parser.error("long runs require --sustain --compact-validators --cold-restart")
+    if args.compact_validators and (not args.sustain or args.seconds not in (300, *LONG_RUNS)):
+        parser.error("--compact-validators requires --sustain with 300, 1800 or 7200 seconds")
     if args.sustain:
         from check_qnr2_sustained import RATE
         if args.seconds == 5 or args.policy != "fifo":
-            parser.error("--sustain requires 30, 300 or 1800 seconds and FIFO")
+            parser.error("--sustain requires 30, 300, 1800 or 7200 seconds and FIFO")
         args.rate = RATE
     elif args.seconds == 300:
         parser.error("300 seconds requires --sustain")
@@ -441,11 +476,11 @@ def main():
     require(shutil.disk_usage(args.evidence.resolve().parent).free >= 4 << 30, "need 4 GiB free")
     args.evidence.mkdir(mode=0o700)
     status = args.evidence / "run-status.json"
-    if args.seconds == LONG_SECONDS:
+    if args.seconds in LONG_RUNS:
         status.write_text('{"outcome":"incomplete"}\n')
     with tempfile.TemporaryDirectory(dir=args.evidence.resolve().parent, prefix=".rate-") as temp:
         run(args, Path(temp))
-    if args.seconds == LONG_SECONDS:
+    if args.seconds in LONG_RUNS:
         status.write_text('{"outcome":"passed"}\n')
 
 

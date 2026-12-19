@@ -128,6 +128,9 @@ class Sustained(unittest.TestCase):
                         ["--sustain", "--seconds", "1800"], ["--sustain", "--seconds", "1800", "--compact-validators"],
                         ["--rate", "100", "--seconds", "1800", "--compact-validators", "--cold-restart"],
                         ["--sustain", "--seconds", "1800", "--compact-validators", "--cold-restart", "--policy", "fair"],
+                        ["--sustain", "--seconds", "7200", "--compact-validators"],
+                        ["--rate", "100", "--seconds", "7200", "--compact-validators", "--cold-restart"],
+                        ["--sustain", "--seconds", "7200", "--compact-validators", "--cold-restart", "--policy", "fair"],
                         ["--sustain", "--compact-validators"], ["--rate", "100", "--compact-validators"],
                         ["--sustain", "--seconds", "5"], ["--sustain", "--policy", "fair"],
                         ["--rate", "100", "--seconds", "300"], ["--sustain", "--rate", "100"]):
@@ -149,14 +152,14 @@ class Sustained(unittest.TestCase):
 
     def test_long_status(self):
         with tempfile.TemporaryDirectory() as temp:
-            for success in (True, False):
-                evidence = Path(temp) / str(success)
+            for seconds, success in ((1800, True), (1800, False), (7200, True), (7200, False)):
+                evidence = Path(temp) / f"{seconds}-{success}"
                 args = ["benchmark", "--node", "node", "--load", "load", "--evidence", str(evidence),
-                        "--sustain", "--seconds", "1800", "--compact-validators", "--cold-restart"]
+                        "--sustain", "--seconds", str(seconds), "--compact-validators", "--cold-restart"]
                 status = evidence / "run-status.json"
 
                 def exercise(cfg, _):
-                    self.assertEqual((cfg.rate, cfg.seconds, cfg.policy), (110, 1800, "fifo"))
+                    self.assertEqual((cfg.rate, cfg.seconds, cfg.policy), (110, seconds, "fifo"))
                     self.assertEqual(json.loads(status.read_text()), {"outcome": "incomplete"})
                     if not success:
                         raise RuntimeError("simulated failure")
@@ -172,7 +175,7 @@ class Sustained(unittest.TestCase):
                 self.assertEqual(json.loads(status.read_text()), {"outcome": "passed" if success else "incomplete"})
 
     def test_long_reserves(self):
-        for minimum in (512 << 20, 2 << 30):
+        for minimum in (512 << 20, 1 << 30, 2 << 30, 4 << 30):
             with patch.object(Path, "read_text", return_value=f"MemAvailable: {minimum//1024} kB"):
                 self.assertEqual(bench.check_memory(minimum), minimum)
                 with self.assertRaisesRegex(RuntimeError, "reserve"):
@@ -182,6 +185,18 @@ class Sustained(unittest.TestCase):
             bench.check_memory(1)
         with patch.object(bench.subprocess, "check_output", return_value="ext2/ext3\nxfs\n"):
             bench.check_storage("work", "/docker")
+
+    def test_disk_and_pressure_counters(self):
+        diskstats = "252 0 vda 1 2 300 4 5 6 700 8 9 10 11\n252 1 vda1 0 0 1 0 0 0 1 0 0 0 0"
+        pressure = "some avg10=0.1 total=400\nfull avg10=0.0 total=40\n"
+        with patch.object(Path, "read_text", side_effect=[diskstats, pressure]):
+            self.assertEqual(bench.sample_io("vda"),
+                             dict(device="vda", read_sectors=300, written_sectors=700, some_us=400, full_us=40))
+        with patch.object(Path, "read_text", return_value=diskstats), self.assertRaisesRegex(RuntimeError, "disk"):
+            bench.sample_io("vdb")
+        with patch.object(Path, "read_text", side_effect=[diskstats, "some total=50"]), \
+                self.assertRaisesRegex(RuntimeError, "pressure"):
+            bench.sample_io("vda")
         for filesystems in ("ext2/ext3\n", "tmpfs\nxfs\n", "ext2/ext3\nramfs\n"):
             with patch.object(bench.subprocess, "check_output", return_value=filesystems), \
                     self.assertRaisesRegex(RuntimeError, "disk-backed"):
@@ -215,7 +230,7 @@ class Sustained(unittest.TestCase):
                 self.assertEqual(docker.call_count, 1)
 
     def test_disk_reserve(self):
-        for minimum in (3, 4, 12, 24):
+        for minimum in (3, 4, 6, 12, 24, 80):
             required = minimum << 30
             with patch.object(bench.subprocess, "check_output") as df, patch.object(bench.shutil, "disk_usage") as work:
                 df.return_value = f"Avail\n{required}"
@@ -234,7 +249,8 @@ class Sustained(unittest.TestCase):
             evidence.mkdir()
             binary = work / "fixture"
             binary.touch()
-            long_run = seconds == 1800
+            long_run = seconds in (1800, 7200)
+            two_hours = seconds == 7200
             args = Namespace(node=binary, load=binary, evidence=evidence, rate=110, seconds=seconds,
                              policy="fifo", sustain=True, compact_validators=compact, resident_index=resident,
                              cold_restart=cold or fault == "audit" or long_run)
@@ -244,7 +260,10 @@ class Sustained(unittest.TestCase):
             root, pin = "a" * 64, sha256(b"coordinator").hexdigest()
             report = json.dumps({"height": 51, "app_hash": root})
             calls, scratch = [], set()
-            now, free = 0, (24 if long_run else 12) << 30
+            now = 0
+            free = (80 if two_hours else 24 if long_run else 12) << 30
+            free -= int(fault == "initial")
+            floor = (6 if two_hours else 3) << 30
             running = iter(["true", "collected", "false"] if collected else ["true", "false"])
             wallet = work / "homes" / "coordinator"
 
@@ -294,7 +313,7 @@ class Sustained(unittest.TestCase):
                         path = evidence / "events.jsonl"
                         path.write_text(path.read_text().replace(pin, "b" * 64))
                     if fault == "reserve":
-                        free = (3 << 30) - 1
+                        free = floor - 1
                 if "history" in parts:
                     self.assertIn("--network=none", parts)
                     self.assertTrue(any(str(v).endswith(":/data:ro") for v in parts))
@@ -304,17 +323,20 @@ class Sustained(unittest.TestCase):
                 if "verify-sustain" in parts or replica in parts:
                     self.assertIn(f"{evidence}:/out:ro", parts)
                     self.assertIn("--network=none", parts)
+                    if "verify-sustain" in parts:
+                        expected_args = (seconds, pin) if two_hours else (seconds,)
+                        self.assertEqual(parts[-len(expected_args):], expected_args)
                     return "replay" if "verify-sustain" in parts else "replica-check"
                 if parts[0] == "inspect":
                     if parts[-1].endswith("-load"):
                         state = next(running)
                         if state == "collected":
                             if long_run:
-                                now = 1801
+                                now = seconds + 1
                             (evidence / "collected").touch()
                             return "true"
                         if long_run and collected and state == "false":
-                            now += 901 if fault == "overrun" else 400
+                            now += (3601 if two_hours else 901) if fault == "overrun" else (3599 if two_hours else 400)
                         if state == "false" and fault == "late":
                             now += seconds + 361
                         return state
@@ -327,8 +349,10 @@ class Sustained(unittest.TestCase):
                     return "0"
                 if parts == ("logs", "replay"):
                     if fault == "timeout":
-                        now += 1801
-                    free = (3 << 30) - int(fault == "residual")
+                        now += 7201 if two_hours else 1801
+                    elif two_hours:
+                        now += 7199
+                    free = floor - int(fault == "residual")
                     digest = "b" * 64 if fault == "pin" else pin
                     if fault == "extra":
                         digest += "0"
@@ -344,7 +368,9 @@ class Sustained(unittest.TestCase):
                     patch.object(bench, "docker", side_effect=docker), patch.object(bench, "wait_ready", return_value=[53]*5), \
                     patch.object(bench, "measure", side_effect=lambda *_: sample(4096)), patch.object(bench.time, "sleep"), \
                     patch.object(bench, "heights", return_value=[56]*5), patch.object(bench, "check_storage"), \
-                    patch.object(bench, "check_memory", return_value=2 << 30), \
+                    patch.object(bench, "work_disk", return_value="vda"), \
+                    patch.object(bench, "sample_io", return_value={"device": "vda"}), \
+                    patch.object(bench, "check_memory", return_value=4 << 30) as memory, \
                     patch.object(bench.time, "monotonic", side_effect=lambda: now), \
                     patch.object(bench.shutil, "disk_usage", side_effect=lambda _: Namespace(free=free)), \
                     patch.object(bench.subprocess, "check_output", return_value=str(free)):
@@ -353,6 +379,9 @@ class Sustained(unittest.TestCase):
                         bench.run(args, work)
                 else:
                     bench.run(args, work)
+            if fault == "initial":
+                self.assertTrue(all(c[0] == "info" for c in calls))
+                return
             self.assertIn(("rm", "-f", "owned"), calls)
             self.assertIn(("network", "rm", "private-network"), calls)
             self.assertEqual((evidence / "summary.json").exists(), not fault)
@@ -382,7 +411,8 @@ class Sustained(unittest.TestCase):
                                      ["ready", "load", "finished", "shutdown"] + ["replica"]*5 +
                                      ["cold_start", "cold_stopped"] + ["cold_replica"]*5 + ["limits"])
             if compact:
-                check.assert_called_once_with(evidence, seconds, compact=True, cold=args.cold_restart, **profile)
+                extra = {"manifest_pin": pin} if two_hours else {}
+                check.assert_called_once_with(evidence, seconds, compact=True, cold=args.cold_restart, **extra, **profile)
                 self.assertEqual(len(json.loads((evidence / "compact.json").read_text())), 5)
             else:
                 check.assert_called_once_with(evidence, seconds, **profile)
@@ -395,9 +425,21 @@ class Sustained(unittest.TestCase):
             resources = json.loads((evidence / "resources.json").read_text())
             self.assertIs(resources.get("resident_index", False), resident)
             self.assertEqual(resources["manifest_sha256"], pin)
-            self.assertEqual(resources["min_free_bytes"], 3 << 30)
+            self.assertEqual(resources["min_free_bytes"], floor)
             if long_run:
-                self.assertEqual(resources["min_available_bytes"], 2 << 30)
+                self.assertEqual(resources["min_available_bytes"], 4 << 30)
+                self.assertEqual(memory.call_args_list[0].args, ((4 if two_hours else 2) << 30,))
+                self.assertTrue(all(call.args == ((1 << 30 if two_hours else 512 << 20),)
+                                    for call in memory.call_args_list[1:]))
+
+    def test_two_hours(self):
+        self.simulate(7200, compact=True, collected=True)
+        for fault, reason in (("initial", "80 GiB free"), ("residual", "6 GiB free"),
+                              ("missing", "missing signed successors"), ("overrun", "benchmark timeout"),
+                              ("dirty", "unclean node shutdown"), ("pin", "replay manifest"),
+                              ("timeout", "offline replay timeout")):
+            with self.subTest(fault=fault):
+                self.simulate(7200, fault=fault, expected=reason, compact=True, collected=fault != "missing")
 
     def test_long_profile(self):
         self.simulate(1800, compact=True, collected=True)
@@ -415,6 +457,7 @@ class Sustained(unittest.TestCase):
         self.simulate(300, compact=True, resident=True)
         self.simulate(300, compact=True, collected=True, resident=True, cold=True)
         self.simulate(1800, compact=True, collected=True, resident=True)
+        self.simulate(7200, compact=True, collected=True, resident=True)
         for resident in (False, True):
             self.simulate(30, fault="index", expected="wrong workload profile", resident=resident)
 
