@@ -5,10 +5,36 @@ import tempfile
 import unittest
 from unittest.mock import call, patch
 
-from qnr2_checkpoint import check_money, cleanup, compare, inspect_export
+from qnr2_checkpoint import check_money, check_window, cleanup, compare, inspect_export
 
 
 class CheckpointTest(unittest.TestCase):
+    def test_window_checks_every_row_and_the_selected_exports(self):
+        rows = []
+        for h, ids in [(3, 50), (4, 52), (5, 53)]:
+            rows.append(dict(height=h, app_hash=f"app{h}", results_hash=f"results{h}",
+                             permanent_ids=ids, live_coins=50, records=ids + 51,
+                             certificate_bytes=13908, journal_bytes=224, required_bytes=19417 + 34 * ids,
+                             fits_bytes=True, fits_coins=True, snapshot_version=1))
+        exports = [dict(chain_id="test", height=r["height"], app_hash=r["app_hash"],
+                        results_hash=r["results_hash"], tip=6, snapshot_bytes=r["required_bytes"])
+                   for r in (rows[0], rows[-1])]
+        window = dict(manifest_sha256="pin", chain_id="test", tip=6, latest_fitting_height=5,
+                      max_snapshot_bytes=33554432, max_live_coins=262143, rows=rows)
+        args = ("pin", 3, [4, 4, 5], exports)
+        check_window(window, *args)
+        for name, value in [("rows", rows[::-1]), ("max_live_coins", 262144), ("manifest_sha256", "wrong"),
+                            ("latest_fitting_height", None), ("tip", 7)]:
+            with self.subTest(name=name), self.assertRaises(RuntimeError):
+                check_window({**window, name: value}, *args)
+        for key in ("records", "journal_bytes", "certificate_bytes", "live_coins", "fits_coins",
+                    "fits_bytes", "required_bytes", "snapshot_version", "permanent_ids"):
+            with self.subTest(key=key), self.assertRaises(RuntimeError):
+                check_window(dict(window, rows=[rows[0], {**rows[1], key: 0}, rows[2]]), *args)
+        for key in ("app_hash", "results_hash", "snapshot_bytes"):
+            with self.subTest(key=key), self.assertRaises(RuntimeError):
+                check_window(window, *args[:-1], [exports[0], {**exports[1], key: 0}])
+
     def test_read_only_inspection_uses_public_inputs_and_execution_height(self):
         with tempfile.TemporaryDirectory() as work:
             manifest, path = Path(work) / "manifest.bin", Path(work) / "full"

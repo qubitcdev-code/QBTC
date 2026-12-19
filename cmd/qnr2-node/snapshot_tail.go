@@ -17,7 +17,13 @@ import (
 
 // verifyTail requires an aligned offline engine. Never use the ordinary
 // startup allowance for a pending block as authority to restore a snapshot.
-func (h *nodeHome) verifyTail(ctx context.Context, a *qledger.Application, base int64, restore bool) (successor *types.SignedHeader, err error) {
+func (h *nodeHome) verifyTail(ctx context.Context, a *qledger.Application, base int64, restore bool) (*types.SignedHeader, error) {
+	return h.checkTail(ctx, a, base, restore, nil)
+}
+
+// Keep the exact engine certificate at each height, including the seen
+// commit at the tip. Collected headers are usable only after full success.
+func (h *nodeHome) checkTail(ctx context.Context, a *qledger.Application, base int64, restore bool, collect func(*types.SignedHeader)) (successor *types.SignedHeader, err error) {
 	defer func() {
 		if p := recover(); p != nil {
 			successor = nil
@@ -126,6 +132,11 @@ func (h *nodeHome) verifyTail(ctx context.Context, a *qledger.Application, base 
 		saved, e := history.LoadFinalizeBlockResponse(n)
 		if e != nil || prior == nil || !proto.Equal(saved, prior) {
 			return nil, fmt.Errorf("%w: ABCI response %d", errStore, n)
+		}
+		if collect != nil && n > base {
+			// A pointer into b would retain the block's transaction slice.
+			header := b.Header
+			collect(&types.SignedHeader{Header: &header, Commit: commit})
 		}
 		if n == end {
 			break
