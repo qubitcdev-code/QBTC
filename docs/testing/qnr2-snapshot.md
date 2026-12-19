@@ -102,10 +102,12 @@ your own interrupted operation.
 ## Capacity and compatibility
 
 The portable checkpoint and the database built from it have separate
-compatibility rules. A fresh application or restore uses the
-[path index](../protocol/qnr2-tree.md#local-node-keys). Previously
-created digest-indexed databases continue in their original layout.
-An older binary cannot open a path-indexed database. For any downgrade,
+compatibility rules. Every new restore and the default fresh application
+use the [path index](../protocol/qnr2-tree.md#local-node-keys).
+An application initialized with the [resident index](qnr2-resident.md)
+also exports a portable snapshot. Restoring it selects the path index.
+Previously created digest-indexed databases continue in their original
+layout. Each reader must support the selected layout. For any downgrade,
 first verify that the intended reader accepts the portable version and
 that the stopped engine retains the matching history. Rebuild into a
 fresh location with that reader and independently verify its tip before

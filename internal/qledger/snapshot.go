@@ -13,7 +13,6 @@ import (
 	utxo "github.com/qubitcdev-code/QBTC"
 	"github.com/qubitcdev-code/QBTC/internal/issuance"
 	"github.com/qubitcdev-code/QBTC/internal/qclaims"
-	"github.com/qubitcdev-code/QBTC/internal/qtree"
 	bolt "go.etcd.io/bbolt"
 )
 
@@ -374,7 +373,7 @@ type snapshotExport struct {
 
 // Capture only from the independent reconstruction of the audited source.
 func (x *snapshotExport) capture(source, tree *bolt.Tx, manifest []byte, c checkpoint, parent utxo.Hash) error {
-	if root, err := qtree.Audit(tree); err != nil || root != c.root {
+	if root, err := c.state.index.Audit(tree); err != nil || root != c.root {
 		return errSnapshot
 	}
 	if err := c.state.auditFull(tree); err != nil {
@@ -400,7 +399,7 @@ func (x *snapshotExport) capture(source, tree *bolt.Tx, manifest []byte, c check
 	offset := len(raw)
 	raw = le.AppendUint32(raw, 0)
 	var count uint32
-	err := qtree.Walk(tree, func(k, v []byte) error {
+	err := c.state.index.Walk(tree, func(k, v []byte) error {
 		if len(k)+len(v) > maxSnapshotSize-len(raw) {
 			return errSnapshotCapacity
 		}

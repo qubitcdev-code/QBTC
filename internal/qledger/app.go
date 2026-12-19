@@ -43,7 +43,7 @@ func openApplication(path string, engineGenesis []byte, pin utxo.Hash) (*Applica
 	if err != nil {
 		return nil, err
 	}
-	s, err := openStore(path, manifest, pin)
+	s, err := openStore(path, manifest, pin, openOrCreate)
 	if err != nil {
 		return nil, err
 	}
@@ -61,9 +61,15 @@ func openApplication(path string, engineGenesis []byte, pin utxo.Hash) (*Applica
 
 // Store exposes the committed ledger for read-only inspection. The host
 // must not apply blocks directly or close it independently.
-func (a *Application) Store() *Store           { return a.store }
-func (a *Application) GenesisRoot() utxo.Hash  { return a.genesis }
-func (a *Application) Close() error            { a.mu.Lock(); defer a.mu.Unlock(); return a.store.Close() }
+func (a *Application) Store() *Store          { return a.store }
+func (a *Application) GenesisRoot() utxo.Hash { return a.genesis }
+func (a *Application) Close() error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	// A pending execution can hold the same derived index as the tip.
+	a.pending = nil
+	return a.store.Close()
+}
 func (a *Application) Failed() <-chan struct{} { return a.failed }
 func (a *Application) Failure() error          { a.mu.Lock(); defer a.mu.Unlock(); return a.fatal }
 
@@ -116,6 +122,7 @@ func (a *Application) InitChain(_ context.Context, r *abci.RequestInitChain) (*a
 		if err != nil {
 			return nil, a.halt(err)
 		}
+		s.hasDecisions = true
 		a.initialized = true
 	}
 	return &abci.ResponseInitChain{AppHash: bytes.Clone(a.genesis[:])}, nil

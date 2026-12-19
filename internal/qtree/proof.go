@@ -56,7 +56,11 @@ func checkPath(root digest, key, value []byte, read func(digest, digest, int) []
 // Prove returns a detached value and the canonical path from the current
 // snapshot. A nil value denotes absence. An empty slice is a present value.
 func Prove(tx *bolt.Tx, key []byte) (value, proof []byte, err error) {
-	root, idx, err := openIndex(tx)
+	return (*Resident)(nil).Prove(tx, key)
+}
+
+func (r *Resident) Prove(tx *bolt.Tx, key []byte) (value, proof []byte, err error) {
+	root, idx, err := r.openIndex(tx)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -65,6 +69,9 @@ func Prove(tx *bolt.Tx, key []byte) (value, proof []byte, err error) {
 	}
 	if bucket := tx.Bucket(records); bucket != nil {
 		value = bucket.Get(key)
+		if value == nil && bucket.Bucket(key) != nil {
+			return nil, nil, corrupt
+		}
 	}
 	err = checkPath(root, key, value, func(id, path digest, bits int) []byte {
 		b := idx.lookup(id, path, bits)

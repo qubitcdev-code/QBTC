@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/cloudflare/circl/sign/mldsa/mldsa65"
@@ -152,5 +153,40 @@ func TestLiveInitBounds(t *testing.T) {
 	}
 	if _, err := os.Stat(root); !os.IsNotExist(err) {
 		t.Fatal("invalid init created root")
+	}
+}
+
+func TestResidentIndexInit(t *testing.T) {
+	for _, resident := range []bool{false, true} {
+		root := filepath.Join(t.TempDir(), "network")
+		args := []string{"init", "--experimental", "--root", root, "--compact-validators"}
+		if resident {
+			args = append(args, "--resident-index")
+		}
+		if err := run(t.Context(), args); err != nil {
+			t.Fatal(err)
+		}
+		if err := run(t.Context(), args); !errors.Is(err, os.ErrExist) {
+			t.Fatal("overwrote an existing network", err)
+		}
+		manifest, err := os.ReadFile(filepath.Join(root, "coordinator", "manifest.bin"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i := range 5 {
+			path := filepath.Join(root, fmt.Sprintf("node%d", i), "data", "qnr2.db")
+			db, err := qledger.Open(path, manifest)
+			if err != nil {
+				t.Fatal(err)
+			}
+			selected := db.ResidentIndex()
+			if err := db.Close(); err != nil || selected != resident {
+				t.Fatalf("node %d: resident=%t, expected %t, close=%v", i, selected, resident, err)
+			}
+		}
+	}
+	err := run(t.Context(), []string{"start", "--experimental", "--resident-index", "--home", "unused"})
+	if err == nil || !strings.Contains(err.Error(), "flag provided but not defined: -resident-index") {
+		t.Fatal("expected an init-only index flag", err)
 	}
 }

@@ -150,6 +150,24 @@ func (r *replay) verify(dir string) ([]byte, error) {
 	return r.report(hash)
 }
 
+// Only the live sustained driver can opt in. A verifier always reconstructs
+// the signed execution on an independent disk-backed index.
+func openReplay(mode, path string, manifest []byte) (*qledger.Store, error) {
+	resident := mode == "sustain-resident"
+	create := qledger.Open
+	if resident {
+		create = qledger.CreateResident
+	}
+	db, err := create(path, manifest)
+	if err != nil {
+		return nil, err
+	}
+	if db.ResidentIndex() != resident {
+		return nil, errors.Join(mismatch, db.Close())
+	}
+	return db, nil
+}
+
 func run(args []string) error {
 	if len(args) < 2 {
 		return errors.New("expected mode and evidence directory")
@@ -174,7 +192,10 @@ func run(args []string) error {
 		return err
 	}
 	defer os.RemoveAll(temp)
-	if mode == "replica" && (len(args) == 3 || len(args) == 4) {
+	if mode == "replica" || mode == "replica-resident" {
+		if len(args) != 3 && !(mode == "replica" && len(args) == 4) {
+			return mismatch
+		}
 		var report struct {
 			Height  int64
 			AppHash string `json:"app_hash"`
@@ -186,23 +207,25 @@ func run(args []string) error {
 		if json.Unmarshal(data, &report) != nil || report.Height <= 0 {
 			return mismatch
 		}
-		if _, err = os.Stat(args[2]); err != nil {
-			return err
-		}
-		var db *qledger.Store
+		var pin utxo.Hash
 		if len(args) == 4 {
 			raw, decodeErr := hex.DecodeString(args[3])
 			if decodeErr != nil || len(raw) != 32 || hex.EncodeToString(raw) != args[3] {
 				return mismatch
 			}
-			db, err = qledger.OpenSnapshot(args[2], manifest, utxo.Hash(raw))
-		} else {
-			db, err = qledger.Open(args[2], manifest)
+			pin = utxo.Hash(raw)
+			if pin == (utxo.Hash{}) {
+				return mismatch
+			}
 		}
+		db, err := qledger.OpenReplica(args[2], manifest, pin)
 		if err != nil {
 			return err
 		}
 		defer db.Close()
+		if db.ResidentIndex() != (mode == "replica-resident") {
+			return fmt.Errorf("%w: unexpected replica index profile", mismatch)
+		}
 		root, err := db.HistoricalRoot(report.Height)
 		if err != nil || hex.EncodeToString(root[:]) != report.AppHash {
 			return mismatch
@@ -211,7 +234,7 @@ func run(args []string) error {
 		fmt.Printf("durable=%d verified=%d root=%x\n", tip.Height(), report.Height, root[:])
 		return nil
 	}
-	db, err := qledger.Open(filepath.Join(temp, "state.db"), manifest)
+	db, err := openReplay(mode, filepath.Join(temp, "state.db"), manifest)
 	if err != nil {
 		return err
 	}
@@ -228,7 +251,7 @@ func run(args []string) error {
 			return mismatch
 		}
 		data, err = r.verify(dir)
-	case "sustain":
+	case "sustain", "sustain-resident":
 		if len(args) != 5 || !r.selectSustained(args[4]) {
 			return mismatch
 		}
@@ -245,7 +268,7 @@ func run(args []string) error {
 	if err != nil {
 		return err
 	}
-	if mode == "retention" || mode == "soak" || mode == "live" || mode == "bench" || mode == "sustain" {
+	if mode == "retention" || mode == "soak" || mode == "live" || mode == "bench" || mode == "sustain" || mode == "sustain-resident" {
 		if err = os.WriteFile(filepath.Join(dir, "report.json"), data, 0600); err != nil {
 			return err
 		}

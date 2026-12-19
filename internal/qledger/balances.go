@@ -2,7 +2,6 @@ package qledger
 
 import (
 	utxo "github.com/qubitcdev-code/QBTC"
-	"github.com/qubitcdev-code/QBTC/internal/qtree"
 	bolt "go.etcd.io/bbolt"
 )
 
@@ -18,13 +17,13 @@ func (s *Store) Balances() (map[utxo.Hash]utxo.Amount, error) {
 		if err := s.pinned(tx); err != nil {
 			return err
 		}
-		if _, err := qtree.Audit(tx); err != nil {
+		if _, err := s.tip.state.index.Audit(tx); err != nil {
 			return err
 		}
 		if err := s.tip.state.auditFull(tx); err != nil {
 			return err
 		}
-		return qtree.Walk(tx, func(k, v []byte) error {
+		return s.tip.state.index.Walk(tx, func(k, v []byte) error {
 			if k[0] != 'C' {
 				return nil
 			}

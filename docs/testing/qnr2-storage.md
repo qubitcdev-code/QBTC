@@ -3,10 +3,11 @@
 [Issue 219](https://github.com/qubitcdev-code/QBTC/issues/219) compares
 two [node layouts](../protocol/qnr2-tree.md#local-node-keys). Both use
 the same bbolt durability settings, encoded nodes, commitments and
-application rules. A new database uses incoming path prefixes so that
+application rules. A new database defaults to incoming path prefixes so that
 ancestors can change value without moving to unrelated keys on every
 edit. Record keys, the permanent transfer ID set and the full execution
-journal still grow.
+journal still grow. A separate [resident index test](qnr2-resident.md)
+compares the default with rebuilding derived nodes in memory.
 
 ## Reproduction
 

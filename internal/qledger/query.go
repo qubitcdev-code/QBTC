@@ -8,7 +8,6 @@ import (
 	abci "github.com/cometbft/cometbft/abci/types"
 	crypto "github.com/cometbft/cometbft/proto/tendermint/crypto"
 	utxo "github.com/qubitcdev-code/QBTC"
-	"github.com/qubitcdev-code/QBTC/internal/qtree"
 	bolt "go.etcd.io/bbolt"
 )
 
@@ -69,7 +68,7 @@ func (a *Application) Query(ctx context.Context, req *abci.RequestQuery) (*abci.
 				return err
 			}
 			key := append([]byte{'C'}, raw[:pointSize]...)
-			value, proof, err := qtree.Prove(tx, key)
+			value, proof, err := s.index.Prove(tx, key)
 			if err != nil {
 				return err
 			}

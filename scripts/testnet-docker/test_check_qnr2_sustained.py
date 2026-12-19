@@ -9,6 +9,7 @@ import unittest
 from unittest.mock import patch
 
 from check_qnr2_sustained import (check, check_cold, check_inventory, check_observations,
+                                  check_index_profile, check_index_publication,
                                   diagnostics, Lanes, main, performance, slowest_minute, windows)
 
 
@@ -277,9 +278,52 @@ class Rotation(unittest.TestCase):
             self.assertFalse(result["sustained_100_tps"])
             with self.assertRaisesRegex(ValueError, "profile"):
                 check(d, 300)
+            profile = dict(resident_index=True)
+            bench = dict(seconds=30, rate=110, elapsed_us=31_500_000, **profile)
+            (d / "benchmark.json").write_text(json.dumps(bench))
+            with self.assertRaisesRegex(ValueError, "replay index"):
+                check(d, 30)
+            with self.assertRaisesRegex(ValueError, "incomplete resident"):
+                check(d, 30, resident_index=True)
+            events = [dict(kind="ready", **profile), dict(kind="load", **profile)]
+            events += [dict(kind="replica", node=i, result=f"durable=32 verified=31 root={report['app_hash']}", **profile)
+                       for i in range(5)]
+            (d / "events.jsonl").write_text("".join(json.dumps(e)+"\n" for e in events))
+            self.assertEqual(check(d, 30, resident_index=True), dict(result, **profile))
 
 
 class CompactInventory(unittest.TestCase):
+    def test_resident_index_observations(self):
+        root = "f" * 64
+        report = dict(height=31, app_hash=root)
+        bench = dict(resident_index=True)
+        events = [dict(kind="ready", **bench), dict(kind="load", **bench)]
+        events += [dict(kind=kind, node=i, result=f"durable=32 verified=31 root={root}", **bench)
+                   for kind in ("replica", "cold_replica") for i in range(5)]
+        check_index_profile(events, bench, True, True, report)
+        for item in [bench, *events]:
+            for value in (None, 1, False, "resident"):
+                with patch.dict(item, resident_index=value), self.assertRaisesRegex(ValueError, "index"):
+                    check_index_profile(events, bench, True, True, report)
+        with self.assertRaisesRegex(ValueError, "index"):
+            check_index_profile(events, {}, False, True)
+        for partial in (events[:-1], events[1:], events[:2] + events[3:]):
+            with self.assertRaisesRegex(ValueError, "incomplete"):
+                check_index_profile(partial, bench, True, True, report)
+        for edit in (dict(node=3), dict(result=""), dict(result=f"durable=30 verified=31 root={root}")):
+            with patch.dict(events[-1], edit), self.assertRaises(ValueError):
+                check_index_profile(events, bench, True, True, report)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)
+            check_index_publication(path, False)
+            for name in ("summary.json", "resources.json"):
+                with self.assertRaises(ValueError):
+                    check_index_publication(path, True)
+                (path / name).write_text(json.dumps(bench))
+            check_index_publication(path, True)
+            with self.assertRaises(ValueError):
+                check_index_publication(path, False)
+
     def test_no_storage_downgrade(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp)

@@ -31,6 +31,10 @@ type State struct {
 	counters       qclaims.Counters
 	live           utxo.Amount
 	changes        map[string][]byte
+	// A private view into this store's derived nodes. The store serializes
+	// access and detaches the view from public State copies. A nil index
+	// resolves nodes from the original disk layouts.
+	index *qtree.Resident
 }
 
 func (s State) NetworkID() utxo.Hash              { return s.network }
@@ -63,7 +67,7 @@ func (s State) get(tx *bolt.Tx, k []byte) ([]byte, error) {
 	if v, ok := s.changes[string(k)]; ok || tx == nil {
 		return v, nil
 	}
-	return qtree.Get(tx, k)
+	return s.index.Get(tx, k)
 }
 
 func (s *State) create(tx *bolt.Tx, id utxo.Hash, coins []Coin) error {
@@ -102,7 +106,7 @@ func (s State) audit() error {
 func (s State) auditFull(tx *bolt.Tx) error {
 	var sum utxo.Amount
 	var header bool
-	err := qtree.Walk(tx, func(k, v []byte) error {
+	err := s.index.Walk(tx, func(k, v []byte) error {
 		switch {
 		case bytes.Equal(k, []byte("H")):
 			header = bytes.Equal(v, s.header())
@@ -115,7 +119,7 @@ func (s State) auditFull(tx *bolt.Tx) error {
 			if err != nil {
 				return err
 			}
-			id, err := qtree.Get(tx, idKey(utxo.Hash(k[1:33])))
+			id, err := s.index.Get(tx, idKey(utxo.Hash(k[1:33])))
 			if err != nil || !bytes.Equal(id, []byte{1}) {
 				return errInvalid
 			}
@@ -136,7 +140,7 @@ func (s State) execute(tx *bolt.Tx, b Block) (State, map[string][]byte, error) {
 	if b.Height < 1 || b.Height != s.height+1 || b.Hash == (utxo.Hash{}) || len(b.Votes) > 4 || len(b.Transactions) > utxo.MaxBlockInputs {
 		return State{}, nil, errInvalid
 	}
-	raw, err := qtree.Get(tx, []byte("H"))
+	raw, err := s.index.Get(tx, []byte("H"))
 	if err != nil || !bytes.Equal(raw, s.header()) {
 		return State{}, nil, errInvalid
 	}

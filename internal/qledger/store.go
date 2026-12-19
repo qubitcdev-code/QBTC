@@ -29,16 +29,25 @@ type checkpoint struct {
 // Store publishes a new checkpoint only after the durable write succeeds.
 // The host must authenticate the decided blocks and pin the trusted tip.
 type Store struct {
-	mu          sync.Mutex
-	db          *bolt.DB
-	manifest    []byte
-	pin         utxo.Hash
-	base        int64
-	certificate []byte
-	tip         checkpoint
-	failure     error
-	hook        func(string) error // private commit-cut tests
+	mu           sync.Mutex
+	db           *bolt.DB
+	manifest     []byte
+	pin          utxo.Hash
+	base         int64
+	certificate  []byte
+	tip          checkpoint
+	failure      error
+	hasDecisions bool
+	hook         func(string) error // private commit-cut tests
 }
+
+type openMode uint8
+
+const (
+	openOrCreate openMode = iota
+	createResident
+	requireReplica
+)
 
 // Height keys sort in replay order. Record values are local storage, not
 // consensus serialization: root || chain digest || exact execution inputs.
@@ -109,11 +118,17 @@ func decodeBlock(h int64, data []byte) (Block, error) {
 	return b, nil
 }
 
-func seed(tx *bolt.Tx, g State) (checkpoint, error) {
-	if err := qtree.InitPaths(tx); err != nil {
+func seed(tx *bolt.Tx, g State, resident bool) (checkpoint, error) {
+	if resident {
+		index, err := qtree.InitResident(tx)
+		if err != nil {
+			return checkpoint{}, err
+		}
+		g.index = index
+	} else if err := qtree.InitPaths(tx); err != nil {
 		return checkpoint{}, err
 	}
-	root, err := qtree.Apply(tx, g.changes)
+	root, err := g.index.Apply(tx, g.changes)
 	if err != nil {
 		return checkpoint{}, err
 	}
@@ -127,7 +142,7 @@ func seed(tx *bolt.Tx, g State) (checkpoint, error) {
 }
 
 // Publish a fully initialized database without replacing another file.
-func create(path string, g State) error {
+func create(path string, g State, resident bool) error {
 	f, err := os.CreateTemp(filepath.Dir(path), ".qnr2-init-*")
 	if err != nil {
 		return err
@@ -140,7 +155,7 @@ func create(path string, g State) error {
 	if err != nil {
 		return err
 	}
-	err = db.Update(func(tx *bolt.Tx) error { _, err := seed(tx, g); return err })
+	err = db.Update(func(tx *bolt.Tx) error { _, err := seed(tx, g, resident); return err })
 	closeErr := db.Close()
 	if err != nil {
 		return err
@@ -166,7 +181,28 @@ func checkNetwork(tx *bolt.Tx, network utxo.Hash) error {
 // Open never initializes an existing file. Recovery replays the complete
 // journal from the supplied manifest and independently audits the live tree.
 func Open(path string, manifest []byte) (*Store, error) {
-	return openStore(path, manifest, utxo.Hash{})
+	return openStore(path, manifest, utxo.Hash{}, openOrCreate)
+}
+
+// OpenReplica requires an existing application, including the complete
+// ABCI decision index. A restored replica also requires its snapshot pin.
+// Ordinary replay stores have no decision index and cannot pass this check.
+func OpenReplica(path string, manifest []byte, pin utxo.Hash) (*Store, error) {
+	return openStore(path, manifest, pin, requireReplica)
+}
+
+// CreateResident requires a new database. Only the authenticated tree's
+// derived nodes live in memory. Reopen with Open, which detects the layout.
+// Memory use grows with the permanent ID set, even with bounded live coins.
+func CreateResident(path string, manifest []byte) (*Store, error) {
+	return openStore(path, manifest, utxo.Hash{}, createResident)
+}
+
+// ResidentIndex reports the selected storage mode of the open store.
+func (s *Store) ResidentIndex() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.tip.state.index != nil
 }
 
 // Both bbolt opens must refer to the existing file we inspected. In
@@ -187,7 +223,7 @@ func existingFile(expected os.FileInfo) func(string, int, os.FileMode) (*os.File
 	}
 }
 
-func openStore(path string, manifest []byte, pin utxo.Hash) (*Store, error) {
+func openStore(path string, manifest []byte, pin utxo.Hash, mode openMode) (*Store, error) {
 	g, err := New(manifest)
 	if err != nil {
 		return nil, err
@@ -195,10 +231,10 @@ func openStore(path string, manifest []byte, pin utxo.Hash) (*Store, error) {
 	st, err := os.Lstat(path)
 	switch {
 	case os.IsNotExist(err):
-		if pin != (utxo.Hash{}) {
+		if pin != (utxo.Hash{}) || mode == requireReplica {
 			return nil, err
 		}
-		if err := create(path, *g); err != nil {
+		if err := create(path, *g, mode == createResident); err != nil {
 			return nil, err
 		}
 		st, err = os.Lstat(path)
@@ -207,6 +243,8 @@ func openStore(path string, manifest []byte, pin utxo.Hash) (*Store, error) {
 		}
 	case err != nil:
 		return nil, err
+	case mode == createResident:
+		return nil, os.ErrExist
 	case !st.Mode().IsRegular() || st.Size() == 0:
 		return nil, errStore
 	default:
@@ -233,7 +271,27 @@ func openStore(path string, manifest []byte, pin utxo.Hash) (*Store, error) {
 		return nil, err
 	}
 	s := &Store{db: db, manifest: bytes.Clone(manifest), pin: pin}
-	s.tip, err = s.recover(*g, nil)
+	var index *qtree.Resident
+	err = db.View(func(tx *bolt.Tx) error {
+		s.hasDecisions = tx.Bucket(decisions) != nil
+		if mode == requireReplica && !s.hasDecisions {
+			return errStore
+		}
+		var err error
+		index, err = qtree.LoadResident(tx)
+		if err != nil {
+			return err
+		}
+		// Portable imports always use the disk-backed tree. Never
+		// silently substitute another profile for a requested creation.
+		if (index != nil && pin != (utxo.Hash{})) || (mode == createResident && index == nil) {
+			return errStore
+		}
+		return nil
+	})
+	if err == nil {
+		s.tip, err = s.recover(*g, index, nil)
+	}
 	if err == nil {
 		err = db.Sync()
 	}
@@ -252,7 +310,7 @@ func openStore(path string, manifest []byte, pin utxo.Hash) (*Store, error) {
 	return s, nil
 }
 
-func (s *Store) recover(g State, export *snapshotExport) (checkpoint, error) {
+func (s *Store) recover(g State, index *qtree.Resident, export *snapshotExport) (checkpoint, error) {
 	dir, err := os.MkdirTemp("", "qnr2-replay-*")
 	if err != nil {
 		return checkpoint{}, err
@@ -281,7 +339,7 @@ func (s *Store) recover(g State, export *snapshotExport) (checkpoint, error) {
 			}
 			if err := scratch.Update(func(tmp *bolt.Tx) error {
 				var err error
-				c, err = seed(tmp, g)
+				c, err = seed(tmp, g, index != nil)
 				return err
 			}); err != nil {
 				return err
@@ -329,12 +387,13 @@ func (s *Store) recover(g State, export *snapshotExport) (checkpoint, error) {
 			if export != nil && h == export.height+1 && matchSuccessor(export.certificate, block) != nil {
 				return errSnapshot
 			}
+			parent := c.chain
 			err = scratch.Update(func(tmp *bolt.Tx) error {
 				st, changes, err := c.state.execute(tmp, block)
 				if err != nil {
 					return err
 				}
-				root, err := qtree.Apply(tmp, changes)
+				root, err := c.state.index.Apply(tmp, changes)
 				if err != nil {
 					return err
 				}
@@ -343,23 +402,31 @@ func (s *Store) recover(g State, export *snapshotExport) (checkpoint, error) {
 					return errStore
 				}
 				st.changes = nil
-				parent := c.chain
 				c = checkpoint{st, root, chain, data}
-				if export != nil && export.height == h {
-					return export.capture(tx, tmp, s.manifest, c, parent)
-				}
 				return nil
 			})
 			if err != nil {
 				return err
 			}
+			// Capture only after the scratch transaction has committed
+			// and its node index has published the same root.
+			if export != nil && export.height == h {
+				if err := scratch.View(func(tmp *bolt.Tx) error {
+					return export.capture(tx, tmp, s.manifest, c, parent)
+				}); err != nil {
+					return err
+				}
+			}
 		}
-		if s.base > 0 || export != nil {
+		if s.hasDecisions || s.base > 0 || export != nil || tx.Bucket(decisions) != nil {
 			if err := validateIndex(tx, s.base, c.state.height); err != nil {
 				return err
 			}
 		}
-		root, err := qtree.Audit(tx)
+		// The replay used a separate tree. Audit the durable records
+		// against the original index and carry only that index forward.
+		c.state.index = index
+		root, err := index.Audit(tx)
 		if err != nil || root != c.root {
 			return errStore
 		}
@@ -382,7 +449,7 @@ func (s *Store) Audit() error {
 }
 
 func (s *Store) audit(g State, export *snapshotExport) error {
-	c, err := s.recover(g, export)
+	c, err := s.recover(g, s.tip.state.index, export)
 	if err != nil {
 		return err
 	}
@@ -397,11 +464,16 @@ func (s *Store) audit(g State, export *snapshotExport) error {
 func (s *Store) Tip() (State, utxo.Hash) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.tip.state, s.tip.root
+	st := s.tip.state
+	st.index = nil
+	return st, s.tip.root
 }
 
 func (s *Store) pinned(tx *bolt.Tx) error {
-	root, err := qtree.Root(tx)
+	if s.hasDecisions != (tx.Bucket(decisions) != nil) {
+		return errStore
+	}
+	root, err := s.tip.state.index.Root(tx)
 	if err != nil || root != s.tip.root {
 		return errStore
 	}
@@ -427,7 +499,7 @@ func (s *Store) Lookup(p utxo.Outpoint) (Coin, error) {
 		if err := s.pinned(tx); err != nil {
 			return err
 		}
-		raw, err := qtree.Get(tx, coinKey(p))
+		raw, err := s.tip.state.index.Get(tx, coinKey(p))
 		if err != nil {
 			return err
 		}
@@ -457,6 +529,11 @@ func (s *Store) Apply(b Block) (utxo.Hash, error) {
 	if s.base > 0 && b.Height > h {
 		// A restored database must also persist ABCI decision identities.
 		return utxo.Hash{}, errSnapshot
+	}
+	if s.hasDecisions && b.Height > h {
+		// An application height includes its ABCI identity. Only Commit
+		// can publish both records atomically.
+		return utxo.Hash{}, errStore
 	}
 	if b.Height < 1 || (b.Height != h && b.Height != h+1) {
 		return utxo.Hash{}, utxo.ErrHeight
@@ -493,7 +570,7 @@ func (s *Store) Apply(b Block) (utxo.Hash, error) {
 		if err := s.cut("executed"); err != nil {
 			return err
 		}
-		root, err := qtree.Apply(tx, changes)
+		root, err := s.tip.state.index.Apply(tx, changes)
 		if err != nil {
 			return err
 		}
@@ -526,5 +603,6 @@ func (s *Store) Close() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.failure = bolt.ErrDatabaseNotOpen
+	s.tip.state.index = nil
 	return s.db.Close()
 }

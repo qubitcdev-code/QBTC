@@ -40,7 +40,7 @@ def metadata(path):
     return decode(data)
 
 
-def read_metadata(directory, pin):
+def read_metadata(directory, pin, *, resident_index=False):
     require(SHA256.fullmatch(pin), "invalid external manifest pin")
     require(metadata(directory / "run-status.json") == {"outcome": "incomplete"},
             "expected an incomplete run")
@@ -59,7 +59,11 @@ def read_metadata(directory, pin):
             ready["policy"] == "fifo" and ready["compact_validators"] is True and
             ready["cold_restart"] is True, "wrong ready event")
     bench = metadata(directory / "benchmark.json")
-    require(set(bench) == {"seconds", "rate", "elapsed_us"}, "unexpected benchmark")
+    fields = {"seconds", "rate", "elapsed_us"}
+    if resident_index:
+        fields.add("resident_index")
+    require(set(bench) == fields and bench.get("resident_index", False) is resident_index and
+            ready.get("resident_index", False) is resident_index, "unexpected benchmark or index profile")
     for obj, key in ((bench, "seconds"), (ready, "duration")):
         require(type(obj["rate"]) is int and obj["rate"] == RATE and
                 type(obj[key]) is int and obj[key] == LONG_SECONDS, "wrong long profile")
@@ -228,9 +232,11 @@ def summarize(rows, elapsed):
                 first_unsent=first_unsent, slowest_complete_minute=slowest(times, elapsed))
 
 
-def inspect(directory, pin):
-    elapsed = read_metadata(directory, pin)
+def inspect(directory, pin, *, resident_index=False):
+    elapsed = read_metadata(directory, pin, resident_index=resident_index)
     result = summarize(receipts(directory / "transactions.jsonl"), elapsed)
+    if resident_index:
+        result["resident_index"] = True
     return dict(result, manifest_sha256=pin)
 
 
@@ -238,9 +244,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path)
     parser.add_argument("--manifest-pin", required=True)
+    parser.add_argument("--resident-index", action="store_true", help="require a resident live index")
     args = parser.parse_args()
     try:
-        report = inspect(args.directory, args.manifest_pin)
+        report = inspect(args.directory, args.manifest_pin, resident_index=args.resident_index)
     except (ValueError, KeyError, OSError, RecursionError) as error:
         parser.error(str(error))
     print(json.dumps(report, sort_keys=True))

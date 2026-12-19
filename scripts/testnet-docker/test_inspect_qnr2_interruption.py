@@ -221,6 +221,19 @@ class Interrupted(unittest.TestCase):
             for other in (pin.upper(), "0" * 64, ""):
                 with self.assertRaises(ValueError):
                     report.inspect(directory, other)
+            with self.assertRaisesRegex(ValueError, "index profile"):
+                report.inspect(directory, pin, resident_index=True)
+            (directory / "events.jsonl").write_text(json.dumps(dict(ready, resident_index=True)))
+            with self.assertRaisesRegex(ValueError, "index profile"):
+                report.inspect(directory, pin)
+            (directory / "benchmark.json").write_text(json.dumps(dict(bench, resident_index=True)))
+            result = report.inspect(directory, pin, resident_index=True)
+            self.assertTrue(result["resident_index"])
+            self.assertFalse(result["accepted"])
+            with self.assertRaisesRegex(ValueError, "index profile"):
+                report.inspect(directory, pin)
+            for name in ("events.jsonl", "benchmark.json"):
+                (directory / name).write_text(filenames[name])
             for name, bad in [
                     ("run-status.json", '{"outcome":"passed"}'),
                     ("run-status.json", '{"outcome":"passed","outcome":"incomplete"}'),

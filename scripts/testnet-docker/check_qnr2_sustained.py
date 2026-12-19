@@ -264,7 +264,32 @@ def check_cold(directory, result, timeout=600):
     return dict(elapsed_ns=elapsed, heights=heights, stores=summary)
 
 
-def check(directory, seconds, compact=False, cold=False, *, include_diagnostics=False):
+def check_index_profile(events, bench, resident_index, cold, report=None):
+    """The live driver records its actual index. The controller checks each reopened store."""
+    require(bench.get("resident_index", False) is resident_index, "wrong live replay index")
+    selected = [e for e in events if e["kind"] in ("ready", "load", "replica", "cold_replica")]
+    require(all(e.get("resident_index", False) is resident_index for e in selected), "wrong replica index profile")
+    if resident_index:
+        replicas = ["replica"] * 5 + (["cold_replica"] * 5 if cold else [])
+        require([e["kind"] for e in selected] == ["ready", "load", *replicas] and
+                all(type(e["node"]) is int and e["node"] == i % 5 for i, e in enumerate(selected[2:])),
+                "incomplete resident index observations")
+        for event in selected[2:]:
+            match = re.fullmatch(r"durable=(\d+) verified=(\d+) root=([0-9a-f]{64})", event.get("result", ""))
+            require(match and int(match[1]) >= int(match[2]) == report["height"] and match[3] == report["app_hash"],
+                    "wrong resident replica checkpoint")
+
+
+def check_index_publication(directory, resident_index):
+    for name in ("summary.json", "resources.json"):
+        path = directory / name
+        if resident_index or path.exists():
+            require(path.is_file() and 0 < path.stat().st_size <= 16 << 20 and
+                    json.loads(path.read_text()).get("resident_index", False) is resident_index,
+                    f"wrong index profile in {name}")
+
+
+def check(directory, seconds, compact=False, cold=False, *, include_diagnostics=False, resident_index=False):
     require(not cold or compact, "cold recovery requires compact validators")
     require(not include_diagnostics or seconds == LONG_SECONDS, "diagnostics require the long run")
     events = directory / "events.jsonl"
@@ -273,11 +298,14 @@ def check(directory, seconds, compact=False, cold=False, *, include_diagnostics=
         require(compact and cold and events.is_file() and (directory / "collected").is_file()
                 and (directory / "started").is_file(),
                 "long run requires compact validators and cold recovery evidence")
+    timeline = list(rows(events)) if events.exists() else []
     if events.exists():
-        ready = next(rows(events), {})
+        ready = timeline[0] if timeline else {}
         require(ready.get("kind") == "ready" and ready.get("compact_validators", False) is compact and
                 ready.get("cold_restart", False) is cold, "storage profile mismatch")
     bench = json.loads((directory / "benchmark.json").read_text())
+    index_report = json.loads((directory / "report.json").read_text()) if resident_index else None
+    check_index_profile(timeline, bench, resident_index, cold, index_report)
     require(type(bench["rate"]) is int and bench["rate"] == RATE and
             type(bench["seconds"]) is int and bench["seconds"] == seconds, "wrong sustained profile")
     # Reject extra records without reading an unbounded receipt stream.
@@ -285,10 +313,12 @@ def check(directory, seconds, compact=False, cold=False, *, include_diagnostics=
     receipts = list(islice(rows(directory / "transactions.jsonl"), RATE * seconds + 1))
     elapsed = bench["elapsed_us"]
     result = performance(receipts, seconds, elapsed)
+    if resident_index:
+        result["resident_index"] = True
     if seconds == LONG_SECONDS:
         pin = sha256((directory / "manifest.bin").read_bytes()).hexdigest()
         started = timestamp((directory / "started").read_text().strip())
-        result["observations"] = check_observations(list(rows(events)), elapsed, pin, started)
+        result["observations"] = check_observations(timeline, elapsed, pin, started)
     result = reconcile(directory, receipts, LANES, Lanes().spend, result)
     if seconds == LONG_SECONDS:
         report = json.loads((directory / "report.json").read_text())
@@ -309,6 +339,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--seconds", type=int, choices=(30, *FULL_RUNS), required=True)
     parser.add_argument("--compact-validators", action="store_true")
+    parser.add_argument("--resident-index", action="store_true", help="require a resident live index")
     parser.add_argument("--cold-restart", action="store_true")
     parser.add_argument("--diagnostics", action="store_true", help="report short windows and five-minute latency trends")
     parser.add_argument("directory", type=Path)
@@ -319,7 +350,8 @@ def main():
         status = json.loads((args.directory / "run-status.json").read_text())
         require(status == {"outcome": "passed"}, "incomplete benchmark")
     result = check(args.directory, args.seconds, args.compact_validators, args.cold_restart,
-                   include_diagnostics=args.diagnostics)
+                   include_diagnostics=args.diagnostics, resident_index=args.resident_index)
+    check_index_publication(args.directory, args.resident_index)
     print(json.dumps(result, indent=2))
 
 

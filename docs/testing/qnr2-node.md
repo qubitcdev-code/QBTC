@@ -14,6 +14,11 @@ directory under a private parent. Run:
 ./qnr2-node start --experimental --home "$ROOT/node0"
 ```
 
+By default the application indexes tree nodes on disk. On a disposable
+network, `init --resident-index` selects a [memory-resident index](qnr2-resident.md)
+for all five homes. Budget memory for every permanent ID and for a second
+index during recovery. The setting persists in the new application database.
+
 Start node1 through node4 in separate processes. For Docker mount only each
 node's home, and pass `--docker-subnet 172.30.0.0/24` on every start for
 that isolated private bridge. Substitute the chosen RFC 1918 /24 if needed.
