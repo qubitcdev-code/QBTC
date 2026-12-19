@@ -206,11 +206,20 @@ func TestStoreProcessDeath(t *testing.T) {
 		prior, err := s.Snapshot()
 		must(t, err)
 		finalize(t, s, int(prior.Height()+1))
-		if os.Getenv("QNR1_TEST_POINT") == "committed" {
+		point := os.Getenv("QNR1_TEST_POINT")
+		switch point {
+		case "pending":
+		case "committed":
 			must(t, s.Commit())
+		default:
+			t.Fatal("invalid crash point", point)
 		}
+		must(t, os.WriteFile(path+".phase", []byte(point), 0600))
 		must(t, syscall.Kill(os.Getpid(), syscall.SIGKILL))
-		t.Fatal("kill returned")
+		// Signal delivery can follow the syscall return. The parent checks
+		// the exit signal and rejects its own deadline killing this child.
+		time.Sleep(time.Minute) // Longer than the parent's timeout.
+		t.Fatal("child survived SIGKILL")
 	}
 	for _, height := range []int{2, 3} {
 		for _, point := range []string{"pending", "committed"} {
@@ -227,10 +236,17 @@ func TestStoreProcessDeath(t *testing.T) {
 				defer cancel()
 				cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestStoreProcessDeath$")
 				cmd.Env = append(os.Environ(), "QNR1_TEST_CHILD=yes", "QNR1_TEST_PATH="+path, "QNR1_TEST_POINT="+point)
+				deadline, _ := ctx.Deadline()
 				out, err := cmd.CombinedOutput()
+				if !time.Now().Before(deadline) || ctx.Err() != nil {
+					t.Fatalf("child missed crash deadline: %v %s", err, out)
+				}
 				var exit *exec.ExitError
-				if ctx.Err() != nil || !errors.As(err, &exit) || exit.Sys().(syscall.WaitStatus).Signal() != syscall.SIGKILL {
+				if !errors.As(err, &exit) || exit.Sys().(syscall.WaitStatus).Signal() != syscall.SIGKILL {
 					t.Fatalf("expected SIGKILL: %v %s", err, out)
+				}
+				if got, err := os.ReadFile(path + ".phase"); err != nil || string(got) != point {
+					t.Fatal("missing or incorrect crash marker", err)
 				}
 				s = openTest(t, path)
 				durable := height - 1
