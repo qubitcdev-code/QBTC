@@ -61,7 +61,13 @@ func TestStoreCrash(t *testing.T) {
 				if err := os.WriteFile(path+".phase", []byte(stage), 0600); err != nil {
 					return err
 				}
-				return syscall.Kill(os.Getpid(), syscall.SIGKILL)
+				if err := syscall.Kill(os.Getpid(), syscall.SIGKILL); err != nil {
+					return err
+				}
+				// A successful syscall can return before delivery. Keep Apply
+				// at the selected boundary until the child actually dies.
+				time.Sleep(time.Minute) // Longer than the parent's timeout.
+				return errors.New("child survived SIGKILL")
 			}
 			return nil
 		}
@@ -80,9 +86,13 @@ func TestStoreCrash(t *testing.T) {
 			defer cancel()
 			cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestStoreCrash$")
 			cmd.Env = append(os.Environ(), "QNR2_TEST_PATH="+path, "QNR2_TEST_KILL="+phase)
+			deadline, _ := ctx.Deadline()
 			out, err := cmd.CombinedOutput()
+			if !time.Now().Before(deadline) || ctx.Err() != nil {
+				t.Fatalf("child missed crash deadline: %v %s", err, out)
+			}
 			var exit *exec.ExitError
-			if ctx.Err() != nil || !errors.As(err, &exit) || exit.Sys().(syscall.WaitStatus).Signal() != syscall.SIGKILL {
+			if !errors.As(err, &exit) || exit.Sys().(syscall.WaitStatus).Signal() != syscall.SIGKILL {
 				t.Fatalf("expected SIGKILL: %v %s", err, out)
 			}
 			if got, err := os.ReadFile(path + ".phase"); err != nil || string(got) != phase {
