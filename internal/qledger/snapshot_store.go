@@ -56,7 +56,10 @@ func loadSnapshotFile(path string, manifest []byte, pin utxo.Hash, collectCoins 
 // original manifest so spent genesis coins cannot reappear.
 func (s *snapshotData) rebuild(db *bolt.DB, genesis State) (checkpoint, error) {
 	var zero checkpoint
-	err := db.View(func(tx *bolt.Tx) error {
+	err := db.Update(func(tx *bolt.Tx) error {
+		if err := qtree.InitPaths(tx); err != nil {
+			return err
+		}
 		root, err := qtree.Preview(tx, genesis.changes)
 		if err != nil {
 			return err

@@ -15,7 +15,7 @@ const (
 // checkPath checks each edge against the requested path. A compressed branch
 // can prove absence before reaching a leaf, but it must still be a valid
 // child of the preceding branch.
-func checkPath(root digest, key, value []byte, read func(digest) []byte) error {
+func checkPath(root digest, key, value []byte, read func(digest, digest, int) []byte) error {
 	if len(key) == 0 || len(key) > bolt.MaxKeySize {
 		return badKey
 	}
@@ -28,7 +28,7 @@ func checkPath(root digest, key, value []byte, read func(digest) []byte) error {
 	path := hash('K', key)
 	id := root
 	for minDepth := 0; ; {
-		n, err := decode(read(id), id)
+		n, err := decode(read(id, path, minDepth), id)
 		if err != nil {
 			return err
 		}
@@ -56,7 +56,7 @@ func checkPath(root digest, key, value []byte, read func(digest) []byte) error {
 // Prove returns a detached value and the canonical path from the current
 // snapshot. A nil value denotes absence. An empty slice is a present value.
 func Prove(tx *bolt.Tx, key []byte) (value, proof []byte, err error) {
-	root, err := Root(tx)
+	root, idx, err := openIndex(tx)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -66,9 +66,8 @@ func Prove(tx *bolt.Tx, key []byte) (value, proof []byte, err error) {
 	if bucket := tx.Bucket(records); bucket != nil {
 		value = bucket.Get(key)
 	}
-	tree := tx.Bucket(nodes)
-	err = checkPath(root, key, value, func(id digest) []byte {
-		b := tree.Get(id[:])
+	err = checkPath(root, key, value, func(id, path digest, bits int) []byte {
+		b := idx.lookup(id, path, bits)
 		if len(b) > branchSize {
 			return nil
 		}
@@ -86,7 +85,7 @@ func Verify(root digest, key, value, proof []byte) error {
 	if len(proof) > maxProofBytes {
 		return corrupt
 	}
-	err := checkPath(root, key, value, func(digest) []byte {
+	err := checkPath(root, key, value, func(digest, digest, int) []byte {
 		if len(proof) == 0 {
 			return nil
 		}

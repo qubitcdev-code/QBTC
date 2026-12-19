@@ -32,7 +32,7 @@ before any production use. No external proof or cross-chain format is defined.
 
 ## Storage and acceptance
 
-Persist raw records, digest-addressed nodes and the current root in one bbolt
+Persist raw records, authenticated nodes and the current root in one bbolt
 write transaction together with execution metadata. Abort on any error.
 Check the root against the expected checkpoint. Validate touched paths and
 records, collapse unary branches after deletion and discard superseded nodes.
@@ -43,6 +43,54 @@ An independent full audit sorts paths from raw records, recursively partitions
 them and checks all expected nodes, node count and root. It runs off the normal
 execution path. The caller must separately check application invariants and
 the trusted checkpoint, since a locally consistent tree alone proves neither.
+
+### Local node keys
+
+[Issue 219](https://github.com/qubitcdev-code/QBTC/issues/219) adds a
+second local index. Neither node keys nor bucket names are hashed into
+the tree. Both layouts store the same 65-byte leaf and 98-byte branch
+preimages. Always check each node against the digest in its parent or
+the expected root. Keep the same journal, ABCI decision, durable commit
+boundary, proof bytes and portable snapshot versions.
+
+* Existing files without a layout marker keep the `qnr2.tree.nodes`
+  bucket and use the entire node digest as key. Open, write and audit
+  them in place. Never infer a new layout from the number of records.
+* Fresh QNR2 application trees use `qnr2.tree.paths` with
+  `layout = paths/1` in `qnr2.tree.meta`. Reject unknown markers, missing
+  components and both node buckets appearing together. An old reader
+  must fail on the missing digest bucket. There is no in-place conversion.
+  Keep a compatible copy before switching builds. Use an independently
+  pinned portable snapshot and the normal offline recovery checks when
+  rebuilding a new database. Downgrading requires compatible local
+  storage and must never rewind the signer or the engine.
+
+The root location has length zero in bits. For a child reached from a
+branch at depth d, take the first d + 1 bits of every descendant path.
+Append one 1 bit, then zero bits through the end of that byte. Use
+most-significant bits first. The resulting key is 1 through 33 bytes.
+For example, the root key is `80`, the one-bit paths 0 and 1 use `40`
+and `c0`, and a full 256-bit path appends the byte `80`.
+
+Replace changed ancestors at their incoming locations. On splitting a
+compressed edge, move the original subtree root under the new branch.
+On collapse, authenticate the surviving child, remove its old location
+and promote it into the branch location. Descendants of a moved node
+retain their keys. Check newly occupied locations for conflicts. Batch
+edits remain private until all touched records and nodes validate.
+The independent audit derives every expected key from sorted raw leaves
+and parent depths, then checks exact bytes, node count and root.
+
+Acceptance requires both layouts to agree after mixed edits, branch
+splits and collapses, rollback, restart and independent audit. Reject
+misplaced, duplicated, missing and damaged nodes. Compare actual bbolt
+page allocations, write calls and spills with identical synchronous
+commits and page sizes, separately from workload and device statistics.
+Recheck previously signed blocks, a portable snapshot and cold recovery
+on a local network before selecting the new layout.
+
+See the [storage comparison](../testing/qnr2-storage.md) for the
+reproduction commands, measured costs and compatibility checks.
 
 Acceptance requires fixed digest vectors, agreement with full reconstruction
 under mixed edits and permuted insertions, rejection of corrupt records and

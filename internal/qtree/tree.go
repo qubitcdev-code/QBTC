@@ -109,19 +109,8 @@ func decode(b []byte, id digest) (node, error) {
 
 // Root returns the stored digest without walking the tree.
 func Root(tx *bolt.Tx) (digest, error) {
-	m := tx.Bucket(meta)
-	data, tree := tx.Bucket(records), tx.Bucket(nodes)
-	if m == nil && data == nil && tree == nil {
-		return empty, nil
-	}
-	if m == nil || data == nil || tree == nil {
-		return digest{}, corrupt
-	}
-	b := m.Get(rootKey)
-	if len(b) != 32 {
-		return digest{}, corrupt
-	}
-	return digest(b), nil
+	root, _, err := openIndex(tx)
+	return root, err
 }
 
 // Walk visits raw records in key order. Slices are read-only and transaction
@@ -148,6 +137,8 @@ type batch struct {
 	tree    *bolt.Bucket
 	staged  map[digest]node
 	retired map[digest]struct{}
+	byPath  bool
+	pending map[string]*locatedNode
 }
 
 func newBatch(tree *bolt.Bucket) batch {
@@ -182,6 +173,9 @@ func (b batch) retire(id digest) {
 }
 
 func (b batch) flush() error {
+	if b.byPath {
+		return b.flushPaths()
+	}
 	ids := make([]digest, 0, len(b.staged)+len(b.retired))
 	for id := range b.retired {
 		if _, restored := b.staged[id]; !restored {
@@ -211,14 +205,14 @@ type edit struct {
 	before, after []byte
 }
 
-// update verifies the old record while descending. A nil staging map makes
-// this a read-only lookup, with no pending nodes.
+// update verifies the old record while descending. Without staging maps
+// this is a read-only lookup.
 func (b batch) update(id digest, e edit, minDepth int) (digest, error) {
 	var n node
 	shared := 0
 	if id != empty {
 		var err error
-		n, err = b.read(id)
+		n, err = b.readAt(id, e.path, minDepth)
 		if err != nil {
 			return digest{}, err
 		}
@@ -235,12 +229,12 @@ func (b batch) update(id digest, e edit, minDepth int) (digest, error) {
 			if next == n.child[side] {
 				return id, nil
 			}
-			b.retire(id)
+			b.removeAt(id, n.path, minDepth)
 			if next == empty {
-				return n.child[1-side], nil
+				return b.promote(n, 1-side, minDepth)
 			}
 			n.child[side] = next
-			return b.save(n), nil
+			return b.insertAt(n, minDepth)
 		}
 	}
 	if id != empty && shared == 256 {
@@ -250,23 +244,35 @@ func (b batch) update(id digest, e edit, minDepth int) (digest, error) {
 	} else if e.before != nil {
 		return digest{}, corrupt
 	}
-	if b.staged == nil || (e.before == nil && e.after == nil) {
+	if (b.staged == nil && b.pending == nil) || (e.before == nil && e.after == nil) {
 		return id, nil
 	}
 	if e.before != nil {
-		b.retire(id)
+		b.removeAt(id, n.path, minDepth)
 	}
 	if e.after == nil {
 		return empty, nil
 	}
-	added := b.save(leaf(e.path, e.after))
+	added := leaf(e.path, e.after)
 	if id == empty || e.before != nil {
-		return added, nil
+		return b.insertAt(added, minDepth)
+	}
+	// Splitting an edge moves the original subtree to a longer prefix.
+	// A digest-indexed subtree already lives at its final key.
+	if b.byPath {
+		b.removeAt(id, n.path, minDepth)
+		if _, err := b.insertAt(n, shared+1); err != nil {
+			return digest{}, err
+		}
+	}
+	child, err := b.insertAt(added, shared+1)
+	if err != nil {
+		return digest{}, err
 	}
 	parent := node{depth: shared, path: prefix(e.path, shared)}
 	side := bit(e.path, shared)
-	parent.child[side], parent.child[1-side] = added, id
-	return b.save(parent), nil
+	parent.child[side], parent.child[1-side] = child, id
+	return b.insertAt(parent, minDepth)
 }
 
 // Get returns an authenticated copy, or nil for absence.
@@ -274,7 +280,7 @@ func Get(tx *bolt.Tx, key []byte) ([]byte, error) {
 	if len(key) == 0 || len(key) > bolt.MaxKeySize {
 		return nil, badKey
 	}
-	root, err := Root(tx)
+	root, idx, err := openIndex(tx)
 	if err != nil {
 		return nil, err
 	}
@@ -282,7 +288,7 @@ func Get(tx *bolt.Tx, key []byte) ([]byte, error) {
 		return nil, nil
 	}
 	v := tx.Bucket(records).Get(key)
-	_, err = batch{tree: tx.Bucket(nodes)}.update(root, edit{path: hash('K', key), before: v}, 0)
+	_, err = batch{tree: idx.bucket, byPath: idx.byPath}.update(root, edit{path: hash('K', key), before: v}, 0)
 	if err != nil {
 		return nil, err
 	}
@@ -303,7 +309,7 @@ func Apply(tx *bolt.Tx, changes map[string][]byte) (digest, error) {
 }
 
 func updateRoot(tx *bolt.Tx, changes map[string][]byte, write bool) (digest, error) {
-	root, err := Root(tx)
+	root, idx, err := openIndex(tx)
 	if err != nil {
 		return digest{}, err
 	}
@@ -315,15 +321,21 @@ func updateRoot(tx *bolt.Tx, changes map[string][]byte, write bool) (digest, err
 		keys = append(keys, k)
 	}
 	slices.Sort(keys)
-	if write {
+	if write && idx.bucket == nil {
 		for _, name := range [][]byte{records, nodes, meta} {
-			if _, err := tx.CreateBucketIfNotExists(name); err != nil {
+			if _, err := tx.CreateBucket(name); err != nil {
 				return digest{}, err
 			}
 		}
+		idx.bucket = tx.Bucket(nodes)
 	}
 	data := tx.Bucket(records)
-	b := newBatch(tx.Bucket(nodes))
+	var b batch
+	if idx.byPath {
+		b = batch{tree: idx.bucket, byPath: true, pending: make(map[string]*locatedNode)}
+	} else {
+		b = newBatch(idx.bucket)
+	}
 	for _, key := range keys {
 		k, v := []byte(key), changes[key]
 		var old []byte

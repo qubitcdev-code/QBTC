@@ -110,6 +110,9 @@ func decodeBlock(h int64, data []byte) (Block, error) {
 }
 
 func seed(tx *bolt.Tx, g State) (checkpoint, error) {
+	if err := qtree.InitPaths(tx); err != nil {
+		return checkpoint{}, err
+	}
 	root, err := qtree.Apply(tx, g.changes)
 	if err != nil {
 		return checkpoint{}, err
