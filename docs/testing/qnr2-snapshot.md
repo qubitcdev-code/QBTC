@@ -101,6 +101,17 @@ your own interrupted operation.
 
 ## Capacity and compatibility
 
+The portable checkpoint and the database built from it have separate
+compatibility rules. A fresh application or restore uses the
+[path index](../protocol/qnr2-tree.md#local-node-keys). Previously
+created digest-indexed databases continue in their original layout.
+An older binary cannot open a path-indexed database. For any downgrade,
+first verify that the intended reader accepts the portable version and
+that the stopped engine retains the matching history. Rebuild into a
+fresh location with that reader and independently verify its tip before
+selecting it. Never roll back a validator's signing state or engine.
+Keep the original files until the replacement has been checked.
+
 Use a fresh private directory for the optional signed fixtures. The
 short wallet test checks a digest from the original version 1 writer.
 The next two tests share three public snapshot files. The producer
