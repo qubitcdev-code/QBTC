@@ -2,6 +2,8 @@
 
 To verify a portable file and [inspect its capacity](qnr2-inspection.md)
 without an engine, use `qnr2-node inspect-snapshot`.
+For the private disk tree used by restoration, replay and wallet
+following, see [rebuilding a snapshot database](qnr2-snapshot-rebuild.md).
 
 Use only disposable [QNR2 homes](qnr2-node.md). This flow requires a
 stopped, already synchronized CometBFT engine. It cannot provision a new

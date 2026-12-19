@@ -65,10 +65,11 @@ func loadSnapshotFile(path string, manifest []byte, pin utxo.Hash, collectCoins 
 // original manifest so spent genesis coins cannot reappear.
 func (s *snapshotData) rebuild(db *bolt.DB, genesis State) (checkpoint, error) {
 	var zero checkpoint
-	err := db.Update(func(tx *bolt.Tx) error {
-		if err := qtree.InitPaths(tx); err != nil {
-			return err
-		}
+	n, err := snapshotRecordCount(s.leaves)
+	if err != nil {
+		return checkpoint{}, err
+	}
+	err = db.View(func(tx *bolt.Tx) error {
 		root, err := qtree.Preview(tx, genesis.changes)
 		if err != nil {
 			return err
@@ -83,30 +84,13 @@ func (s *snapshotData) rebuild(db *bolt.DB, genesis State) (checkpoint, error) {
 	if err != nil {
 		return checkpoint{}, err
 	}
-	const batchSize = 4096
-	changes := make(map[string][]byte, batchSize)
-	flush := func() error {
-		if len(changes) == 0 {
-			return nil
-		}
-		err := db.Update(func(tx *bolt.Tx) error {
-			_, err := qtree.Apply(tx, changes)
-			return err
-		})
-		clear(changes)
-		return err
+	err = qtree.RebuildSnapshot(db, n, func(visit func([]byte, []byte) error) error {
+		return walkSnapshot(s.leaves, visit)
+	}, s.base.root)
+	if err == qtree.ErrSnapshotRoot {
+		return checkpoint{}, errSnapshot
 	}
-	err = walkSnapshot(s.leaves, func(k, v []byte) error {
-		changes[string(k)] = v
-		if len(changes) == batchSize {
-			return flush()
-		}
-		return nil
-	})
 	if err != nil {
-		return checkpoint{}, err
-	}
-	if err := flush(); err != nil {
 		return checkpoint{}, err
 	}
 	err = db.View(func(tx *bolt.Tx) error {

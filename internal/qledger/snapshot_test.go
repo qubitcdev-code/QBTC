@@ -425,6 +425,60 @@ func TestSnapshotBatchRebuild(t *testing.T) {
 	appMust(t, err)
 }
 
+func TestSnapshotFailedRebuildCleanup(t *testing.T) {
+	_, file, pin := snapshotFixture(t)
+	manifest := ledgerManifest(t)
+	engine, _ := appProfile(t)
+	s, g, raw, err := loadSnapshotFile(file, manifest, pin, false)
+	appMust(t, err)
+	// Keep the signed successor, input checks and canonical encoding valid.
+	// Extra spent IDs force multiple commits before the root mismatch.
+	rows := make(map[string][]byte)
+	appMust(t, walkSnapshot(s.leaves, func(k, v []byte) error {
+		rows[string(k)] = v
+		return nil
+	}))
+	for i := range 4097 {
+		rows[string(idKey(sha256.Sum256(heightKey(int64(i)))))] = []byte{1}
+	}
+	changed := bytes.Clone(raw[:len(raw)-len(s.leaves)])
+	changed = le.AppendUint32(changed, uint32(len(rows)))
+	for _, k := range slices.Sorted(maps.Keys(rows)) {
+		changed = append(changed, k...)
+		changed = append(changed, rows[k]...)
+	}
+	bad := sha256.Sum256(changed)
+	_, err = decodeSnapshot(changed, manifest, bad, g, false)
+	appMust(t, err)
+	appMust(t, os.WriteFile(file, changed, 0600))
+	dir := t.TempDir()
+	for _, env := range []string{"TMPDIR", "TEMP", "TMP"} {
+		t.Setenv(env, dir)
+	}
+	target := filepath.Join(dir, "restored.db")
+	if err := RestoreSnapshot(target, engine, file, bad); !errors.Is(err, errSnapshot) {
+		t.Fatal("expected a commitment mismatch during restore", err)
+	}
+	f, view, err := FollowSnapshot(file, manifest, bad)
+	if f != nil || view != nil || !errors.Is(err, errSnapshot) {
+		t.Fatal("unexpected follower result", err)
+	}
+	files, err := os.ReadDir(dir)
+	appMust(t, err)
+	if len(files) != 0 {
+		t.Fatal("left a partial database or scratch directory", files)
+	}
+	appMust(t, os.WriteFile(file, raw, 0600))
+	f, view, err = FollowSnapshot(file, manifest, pin)
+	appMust(t, err)
+	appMust(t, f.Close())
+	if view == nil || !bytes.Equal(view.Successor.AppHash, s.base.root[:]) {
+		t.Fatal("retry did not recover the signed wallet view")
+	}
+	appMust(t, RestoreSnapshot(target, engine, file, pin))
+	appMust(t, openRestored(t, target, pin).Store().Audit())
+}
+
 func TestSnapshotStoreCorruption(t *testing.T) {
 	f, file, pin := snapshotFixture(t)
 	raw, _ := appProfile(t)
