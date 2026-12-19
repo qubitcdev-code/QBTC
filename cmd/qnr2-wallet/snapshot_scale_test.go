@@ -123,6 +123,7 @@ func TestLargeSnapshotWallet(t *testing.T) {
 		}
 	}
 	h, basePoint, baseCoin := chain.LastBlockHeight, point, coin
+	base, baseRoot := full.Store().Tip()
 	balances, err := full.Store().Balances()
 	must(t, err)
 	if len(balances) != 2 || balances[coin.Owner] != utxo.AmountFromUint64(uint64(grant-fee*count)) ||
@@ -151,6 +152,23 @@ func TestLargeSnapshotWallet(t *testing.T) {
 	}
 	t.Logf("version=%d snapshot_bytes=%d sha256=%x export=%v", version, size(file), pin, time.Since(started))
 
+	// Check the signed execution at H. The full tip already spent the
+	// original output at H+1 and cannot supply the historical balance.
+	started = time.Now()
+	inspection, err := qledger.InspectSnapshot(path("manifest"), file, sha256.Sum256(manifest), pin)
+	must(t, err)
+	if inspection.Height != h || inspection.SuccessorHeight != h+1 || inspection.Chain != doc.ChainID ||
+		inspection.Root != fmt.Sprintf("%x", baseRoot) || inspection.Root != fmt.Sprintf("%x", []byte(successor.AppHash)) ||
+		inspection.Results != fmt.Sprintf("%x", []byte(successor.LastResultsHash)) ||
+		inspection.SHA != fmt.Sprintf("%x", pin) || inspection.Version != version || inspection.LiveCoins != 2 ||
+		inspection.IDs != count+2 || inspection.Records != count+5 || int64(inspection.Bytes) != size(file) ||
+		inspection.RemainingBytes != 32<<20-int(size(file)) || inspection.RemainingCoins != 262141 ||
+		inspection.Live != base.Live() || inspection.Live == fullTip.Live() ||
+		inspection.Fees != base.Counters().Fees || inspection.Burned != base.Totals().Burned ||
+		inspection.Gross != base.Totals().Gross || inspection.Rewards != base.Totals().Rewards {
+		t.Fatal("inspection disagrees with the historical execution", inspection)
+	}
+	t.Logf("inspection=%v remaining_bytes=%d", time.Since(started), inspection.RemainingBytes)
 	started = time.Now()
 	must(t, qledger.RestoreSnapshot(path("restored.db"), genesis, file, pin))
 	open := func() *qledger.Application {
@@ -160,6 +178,11 @@ func TestLargeSnapshotWallet(t *testing.T) {
 	}
 	a := open()
 	defer a.Close()
+	restoredBase, restoredRoot := a.Store().Tip()
+	if restoredBase.Height() != h || restoredRoot != baseRoot || restoredBase.Live() != inspection.Live ||
+		restoredBase.Counters() != base.Counters() || restoredBase.Totals() != base.Totals() {
+		t.Fatal("restored checkpoint disagrees with inspected execution")
+	}
 	got, err := a.Store().Balances()
 	must(t, err)
 	if !maps.Equal(got, balances) || !proto.Equal(finalize(a, prev), want) {
@@ -196,9 +219,27 @@ func TestLargeSnapshotWallet(t *testing.T) {
 		w, err := openWallet(observer, path("manifest"), fmt.Sprintf("%x", sha256.Sum256(manifest)), path("wallet"), first, src)
 		must(t, err)
 		res, err := w.execute(t.Context(), request{Method: "discover", Owner: owner, MinHeight: fmt.Sprint(h)})
+		lockedOwner := fmt.Sprintf("%x", initial.Validators()[1].Owner)
+		otherRes, otherErr := w.execute(t.Context(), request{Method: "discover", Owner: lockedOwner, MinHeight: fmt.Sprint(h)})
 		must(t, w.Close())
 		must(t, err)
+		must(t, otherErr)
 		page := res.(ownerPage)
+		locked := otherRes.(ownerPage)
+		if locked.checkpoint != page.checkpoint || !locked.Historical || locked.SnapshotSHA256 != inspection.SHA ||
+			locked.Owner != lockedOwner || locked.TotalAtoms != "1" || locked.TotalOutputs != 1 ||
+			len(locked.Coins) != 1 || locked.NextCursor != "" || locked.TotalOutputs+page.TotalOutputs != inspection.LiveCoins {
+			t.Fatal("wallet and inspected snapshot disagree on the second owner")
+		}
+		firstAmount, err := utxo.ParseAmount(page.TotalAtoms)
+		must(t, err)
+		otherAmount, err := utxo.ParseAmount(locked.TotalAtoms)
+		must(t, err)
+		live, err := firstAmount.Add(otherAmount)
+		must(t, err)
+		if live != inspection.Live || page.AppHash != inspection.Root || page.ResultsHash != inspection.Results {
+			t.Fatal("wallet amounts or execution commitments disagree with inspection")
+		}
 		if !page.Historical || page.checkpoint != checkpointOf(successor) || page.SnapshotSHA256 != src.pin || page.Owner != owner ||
 			page.TotalOutputs != 1 || len(page.Coins) != 1 || page.NextCursor != "" || page.TotalAtoms != baseCoin.Value.String() ||
 			page.TotalQBTC != baseCoin.Value.QBTCString() || page.Coins[0].Point != fmt.Sprintf("%x:0", basePoint.TxID) ||

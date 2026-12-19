@@ -3,6 +3,7 @@ package qledger
 import (
 	"bytes"
 	"crypto/sha256"
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
@@ -18,30 +19,39 @@ import (
 var snapshotBucket = []byte("QNR2/snapshot/1")
 var snapshotKey = []byte("portable")
 
-func loadSnapshotFile(path string, manifest []byte, pin utxo.Hash, collectCoins bool) (*snapshotData, State, []byte, error) {
+// Read the exact regular file checked before opening, within its format's bound.
+func readSnapshotInput(path string, limit int64) ([]byte, error) {
 	info, err := os.Lstat(path)
 	if err != nil {
-		return nil, State{}, nil, err
+		return nil, err
 	}
-	if !info.Mode().IsRegular() || info.Size() <= 0 || info.Size() > maxSnapshotSize {
-		return nil, State{}, nil, errSnapshot
+	if !info.Mode().IsRegular() || info.Size() <= 0 || info.Size() > limit {
+		return nil, errSnapshot
 	}
 	f, err := os.Open(path)
 	if err != nil {
-		return nil, State{}, nil, err
+		return nil, err
 	}
 	defer f.Close()
 	st, err := f.Stat()
-	if err != nil || !os.SameFile(info, st) {
-		return nil, State{}, nil, errSnapshot
+	if err != nil || !os.SameFile(info, st) || st.Size() != info.Size() {
+		return nil, errSnapshot
 	}
 	raw := make([]byte, int(info.Size()))
 	if _, err = io.ReadFull(f, raw); err != nil {
-		return nil, State{}, nil, errSnapshot
+		return nil, errSnapshot
 	}
 	var extra [1]byte
 	if n, err := f.Read(extra[:]); n != 0 || err != io.EOF {
-		return nil, State{}, nil, errSnapshot
+		return nil, errSnapshot
+	}
+	return raw, nil
+}
+
+func loadSnapshotFile(path string, manifest []byte, pin utxo.Hash, collectCoins bool) (*snapshotData, State, []byte, error) {
+	raw, err := readSnapshotInput(path, maxSnapshotSize)
+	if err != nil {
+		return nil, State{}, nil, err
 	}
 	genesis, err := New(manifest)
 	if err != nil {
@@ -116,6 +126,31 @@ func (s *snapshotData) rebuild(db *bolt.DB, genesis State) (checkpoint, error) {
 	return zero, err
 }
 
+// Wallet reads and offline inspections require the same full audit.
+// Close the scratch database before removing its private directory.
+func (s *snapshotData) verifyTree(g State) (err error) {
+	dir, err := os.MkdirTemp("", "qnr2-snapshot-*")
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if cleanup := os.RemoveAll(dir); cleanup != nil {
+			err = errors.Join(err, cleanup)
+		}
+	}()
+	db, err := bolt.Open(filepath.Join(dir, "tree.db"), 0600, &bolt.Options{NoSync: true})
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if closeErr := db.Close(); closeErr != nil {
+			err = errors.Join(err, closeErr)
+		}
+	}()
+	_, err = s.rebuild(db, g)
+	return err
+}
+
 // ReadSnapshot checks the portable digest and full tree in a disposable
 // reconstruction. It never opens the supplied file as a database.
 func ReadSnapshot(path string, manifest []byte, pin utxo.Hash) (*Snapshot, error) {
@@ -123,22 +158,8 @@ func ReadSnapshot(path string, manifest []byte, pin utxo.Hash) (*Snapshot, error
 	if err != nil {
 		return nil, err
 	}
-	dir, err := os.MkdirTemp("", "qnr2-snapshot-*")
-	if err != nil {
+	if err := s.verifyTree(g); err != nil {
 		return nil, err
-	}
-	defer os.RemoveAll(dir)
-	db, err := bolt.Open(filepath.Join(dir, "tree.db"), 0600, &bolt.Options{NoSync: true})
-	if err != nil {
-		return nil, err
-	}
-	_, err = s.rebuild(db, g)
-	closeErr := db.Close()
-	if err != nil {
-		return nil, err
-	}
-	if closeErr != nil {
-		return nil, closeErr
 	}
 	out := s.Snapshot
 	return &out, nil

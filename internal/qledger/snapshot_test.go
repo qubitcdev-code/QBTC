@@ -181,6 +181,12 @@ func TestSnapshotReplayAndRenewal(t *testing.T) {
 	if renewed != independent {
 		t.Fatal("renewed checkpoint differs from full replay")
 	}
+	inspection := inspectFixture(t, ledgerManifest(t), file+".renewed", renewed)
+	if inspection.Height != 4 || inspection.LiveCoins != 3 || inspection.IDs != 7 ||
+		inspection.Redeemed != s.Counters().Redeemed || inspection.Redeemed[0] != utxo.AmountFromUint64(10) ||
+		inspection.Live != s.Live() || inspection.Burned != s.Totals().Burned {
+		t.Fatal("claim and transfer missing from verified inspection")
+	}
 	public, err := ReadSnapshot(file+".renewed", ledgerManifest(t), renewed)
 	appMust(t, err)
 	if public.Coins[point] != payment || public.Successor.Height != 5 {

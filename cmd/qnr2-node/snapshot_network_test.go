@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -13,14 +14,16 @@ import (
 	"strconv"
 	"testing"
 
+	"github.com/cometbft/cometbft/types"
 	"github.com/qubitcdev-code/QBTC/internal/qledger"
 )
 
 // The stopped observer and compact validator may have different tips.
 // Compare the same signed execution across nodes and the exact local tip
 // against the validator's original full application journal.
-func recoverCompact(t *testing.T, bin, root string, manifest []byte, h int64, resident bool) string {
+func recoverCompact(t *testing.T, bin, wallet, root string, manifest []byte, next *types.SignedHeader, resident bool) string {
 	t.Helper()
+	h := next.Height - 1
 	read := func(path string) []byte {
 		t.Helper()
 		raw, err := os.ReadFile(path)
@@ -66,6 +69,7 @@ func recoverCompact(t *testing.T, bin, root string, manifest []byte, h int64, re
 		return r
 	}
 	source := call(true, "snapshot", archive, file, h)
+	checkOfflineInspection(t, bin, wallet, source, manifest, file, next)
 	local := call(true, "snapshot", compact, file+".local", h)
 	call(false, "snapshot", archive, file, h)
 	call(false, "snapshot", compact, file+".pending", local.Tip)
@@ -102,4 +106,74 @@ func recoverCompact(t *testing.T, bin, root string, manifest []byte, h int64, re
 		t.Fatal("offline commands modified original journal or signer")
 	}
 	return pin
+}
+
+func checkOfflineInspection(t *testing.T, bin, wallet string, source snapshotReport, manifest []byte, file string, next *types.SignedHeader) {
+	t.Helper()
+	dir := t.TempDir()
+	name := filepath.Join(dir, "manifest.bin")
+	if err := os.WriteFile(name, manifest, 0400); err != nil {
+		t.Fatal(err)
+	}
+	manifestPin := fmt.Sprintf("%x", sha256.Sum256(manifest))
+	inspect := func() ([]byte, error) {
+		cmd := exec.CommandContext(t.Context(), bin, "inspect-snapshot", "--experimental",
+			"--manifest", name, "--manifest-pin", manifestPin, "--file", file, "--snapshot-pin", source.SHA)
+		cmd.Dir = dir
+		cmd.Env = append(os.Environ(), "TMPDIR="+dir)
+		return cmd.Output()
+	}
+	raw, err := inspect()
+	var r qledger.SnapshotInspection
+	if err != nil || json.Unmarshal(raw, &r) != nil || bytes.Count(raw, []byte("\n")) != 1 {
+		t.Fatalf("inspection failed: %v %s", err, raw)
+	}
+	if r.Chain != source.Chain || r.Height != source.Height || r.SuccessorHeight != source.Height+1 ||
+		r.ManifestSHA != manifestPin || r.SHA != source.SHA || r.Root != source.Root || r.Results != source.Results ||
+		r.Version != 1 || int64(r.Bytes) != source.Bytes || r.RemainingBytes != 32<<20-r.Bytes ||
+		r.LiveCoins != 1 || r.IDs != 1 || r.Records != 3 || r.RemainingCoins != 262142 ||
+		r.Live.String() != "100000000000000000000" || !r.Burned.IsZero() ||
+		r.Root != fmt.Sprintf("%x", []byte(next.AppHash)) || r.Results != fmt.Sprintf("%x", []byte(next.LastResultsHash)) ||
+		r.Chain != next.ChainID || r.SuccessorHeight != next.Height {
+		t.Fatalf("inspection differs from the signed export: %+v", r)
+	}
+	source.SHA = manifestPin
+	var exit *exec.ExitError
+	if raw, err = inspect(); !errors.As(err, &exit) || exit.ExitCode() != 1 || len(raw) != 0 ||
+		!bytes.Contains(exit.Stderr, []byte("invalid or untrusted QNR2 application snapshot")) {
+		t.Fatalf("wrong rejection for untrusted snapshot: %v %s", err, raw)
+	}
+	if files, err := os.ReadDir(dir); err != nil || len(files) != 1 || files[0].Name() != "manifest.bin" {
+		t.Fatal("unexpected persistent inspection state", err)
+	}
+
+	genesis, err := qledger.New(manifest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	owner := fmt.Sprintf("%x", genesis.Validators()[0].Owner)
+	cmd := exec.CommandContext(t.Context(), wallet, "--experimental", "--rpc", "127.0.0.1:1",
+		"--manifest", name, "--pin", manifestPin, "--snapshot", file, "--snapshot-pin", r.SHA,
+		"--state", filepath.Join(t.TempDir(), "wallet"), "--init")
+	cmd.Dir = dir
+	cmd.Stdin = bytes.NewBufferString(fmt.Sprintf(`{"method":"discover","owner":"%s","min_height":"%d"}`, owner, r.Height))
+	var page struct {
+		Chain      string `json:"chain"`
+		Owner      string `json:"owner"`
+		Historical bool   `json:"historical"`
+		SHA        string `json:"snapshot_sha256"`
+		Height     int64  `json:"height,string"`
+		AppHash    string `json:"app_hash"`
+		Results    string `json:"results_hash"`
+		Successor  string `json:"successor"`
+		Total      string `json:"total_atoms"`
+		Outputs    int    `json:"total_outputs"`
+	}
+	raw, err = cmd.Output()
+	if err != nil || json.Unmarshal(raw, &page) != nil || !page.Historical ||
+		page.Height != r.Height || page.Chain != r.Chain || page.SHA != r.SHA || page.Owner != owner ||
+		page.Successor != fmt.Sprintf("%x", []byte(next.Commit.BlockID.Hash)) || page.AppHash != r.Root || page.Results != r.Results ||
+		page.Total != r.Live.String() || page.Outputs != r.LiveCoins {
+		t.Fatalf("wallet disagrees with inspection: %v %s", err, raw)
+	}
 }

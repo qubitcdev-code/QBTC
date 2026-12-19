@@ -1,5 +1,8 @@
 # Offline QNR2 application checkpoints
 
+To verify a portable file and [inspect its capacity](qnr2-inspection.md)
+without an engine, use `qnr2-node inspect-snapshot`.
+
 Use only disposable [QNR2 homes](qnr2-node.md). This flow requires a
 stopped, already synchronized CometBFT engine. It cannot provision a new
 validator, repair the consensus database, replace signer state or bootstrap
