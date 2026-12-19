@@ -34,6 +34,7 @@ func run(ctx context.Context, args []string, input io.Reader, output io.Writer) 
 	state := f.String("state", "", "private checkpoint directory")
 	init := f.Bool("init", false, "create a new checkpoint directory")
 	var source snapshotSource
+	f.BoolVar(&source.follow, "follow", false, "enable live owner discovery from a pinned local snapshot")
 	once := func(dst *string) func(string) error {
 		return func(value string) error {
 			if *dst != "" || value == "" {
@@ -60,7 +61,7 @@ func run(ctx context.Context, args []string, input io.Reader, output io.Writer) 
 		return nil
 	}
 	if err != nil || f.NArg() != 0 || !*opt || *rpc == "" || *manifest == "" || *pin == "" || *state == "" {
-		return errors.New("usage: qnr2-wallet --experimental --rpc ADDRESS --manifest FILE --pin SHA256 --state DIR [--init] [--listen ADDRESS] [--snapshot FILE --snapshot-pin SHA256]")
+		return errors.New("usage: qnr2-wallet --experimental --rpc ADDRESS --manifest FILE --pin SHA256 --state DIR [--init] [--listen ADDRESS] [--snapshot FILE --snapshot-pin SHA256 [--follow]]")
 	}
 	var req request
 	if listen == "" {

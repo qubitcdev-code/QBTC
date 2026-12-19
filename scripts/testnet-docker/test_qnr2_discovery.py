@@ -1,6 +1,6 @@
 import unittest
 
-from qnr2_discovery import plan, qbtc, verify_pages
+from qnr2_discovery import follow_anchor, plan, qbtc, verify_pages
 
 
 class DiscoveryTest(unittest.TestCase):
@@ -43,6 +43,38 @@ class DiscoveryTest(unittest.TestCase):
                      dict(next_cursor="ab"*40)):
             with self.subTest(edit=edit), self.assertRaises(RuntimeError):
                 verify_pages(lambda req: fetch(req, **edit), anchor, owner, coins)
+
+    def test_live_pages_share_one_checkpoint(self):
+        base = dict(chain_id="lab", sha256="ab"*32, height=5)
+        owner = "cd"*32
+        first = dict(chain="lab", height="15", successor="10"*32, base_height="5",
+                     historical=False, base_snapshot_sha256=base["sha256"], app_hash="11"*32,
+                     results_hash="12"*32, signed_at="2026-12-13T00:01:00.123456789Z",
+                     expires_at="2026-12-13T00:02:00.123456789Z", owner=owner, coins=[],
+                     total_outputs=0, total_atoms="0", total_qbtc="0", offset=0)
+        anchor = follow_anchor(first, base, 14)
+
+        def fetch(req):
+            self.assertEqual(req, dict(method="discover_live", owner=owner, min_height="15",
+                                       at_successor=first["successor"]))
+            return first
+
+        self.assertEqual(verify_pages(fetch, anchor, owner, [], live=True), dict(outputs=0, pages=1, atoms="0"))
+        offline = dict(anchor, sha256="ff"*32)
+        historical = dict(first, historical=True, snapshot_sha256=offline["sha256"])
+        self.assertEqual(verify_pages(lambda req: historical, offline, owner, []), dict(outputs=0, pages=1, atoms="0"))
+        for field in ("successor", "signed_at"):
+            with self.subTest(field=field), self.assertRaises(RuntimeError):
+                verify_pages(lambda req: dict(historical, **{field: "wrong"}), offline, owner, [])
+        for edit in (dict(historical=True), dict(height="13"), dict(base_height="6"),
+                     dict(base_snapshot_sha256="ed"*32), dict(expires_at="2026-12-13T00:02:01Z")):
+            with self.subTest(edit=edit), self.assertRaises(RuntimeError):
+                follow_anchor(dict(first, **edit), base, 14)
+        for edit in (dict(historical=True), dict(height="16"), dict(base_height="6"),
+                     dict(snapshot_sha256="wrong"), dict(successor="11"*32), dict(signed_at="other"),
+                     dict(base_snapshot_sha256="ef"*32), dict(expires_at="other")):
+            with self.subTest(edit=edit), self.assertRaises(RuntimeError):
+                verify_pages(lambda req: dict(first, **edit), anchor, owner, [], live=True)
 
 
 if __name__ == "__main__":

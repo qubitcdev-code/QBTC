@@ -2,7 +2,7 @@
 
 [Issue 204](https://github.com/qubitcdev-code/QBTC/issues/204) |
 [Tree](qnr2-tree.md) | [Finality](qnr2-finality.md) |
-[Transfers](qnr2-transfer.md)
+[Transfers](qnr2-transfer.md) | [Live owner queries](qnr2-follow.md)
 
 ## Scope and trust
 
@@ -13,6 +13,8 @@ pinned manifest. A client can authenticate one checkpoint without storing
 block history. This assumes the original fixed validator set continues to
 satisfy the quorum trust assumption. It provides no validator rotation,
 independent execution, fork discovery or guarantee of the latest tip.
+The optional [live owner index](qnr2-follow.md) adds independent
+execution from a pinned snapshot for local discovery.
 
 Use the existing local CometBFT RPC. Keep signing material on the client.
 Only signed transactions are eligible for broadcast. Admission alone cannot

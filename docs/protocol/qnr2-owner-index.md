@@ -1,7 +1,8 @@
 # QNR2 historical owner discovery
 
 [Issue 210](https://github.com/qubitcdev-code/QBTC/issues/210) |
-[Light wallet](qnr2-wallet.md) | [Local operations](../testing/qnr2-wallet.md)
+[Light wallet](qnr2-wallet.md) | [Live discovery](qnr2-follow.md) |
+[Local operations](../testing/qnr2-wallet.md)
 
 ## Source and trust
 

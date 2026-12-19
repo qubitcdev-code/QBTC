@@ -136,6 +136,10 @@ def run(args, work):
         report = json.loads((out / "report.json").read_text())
         require(report["transfers"] == 50 and report["height"] > restored["tip"], "wrong recovery load")
         wait(report["height"] + 2)
+        if args.wallet:
+            from qnr2_discovery import discovery, follow_discovery
+            follow = follow_discovery(tag, common, files, out, manifest, manifest_pin, base, report["height"])
+            wait(follow["height"] + 2)
         stop()
         require(digest(db) == journal, "restart wrote to the original journal")
         docker("run", "--rm", *common, "--network=none", "-v", f"{out}:/out:ro", tag, "/load", "verify", "/out")
@@ -171,7 +175,11 @@ def run(args, work):
                        latest=latest, archive=archive, replicas=replicas, metrics=metrics,
                        middle=middle, normal=normal, recovered=recovered)
         if args.wallet:
-            from qnr2_discovery import discovery
+            matched = checkpoint(4, "snapshot", follow["height"], "follow")
+            for key in ("height", "chain_id", "app_hash", "results_hash"):
+                require(follow[key] == matched[key], f"wrong live discovery {key}")
+            check_money(manifest, report, matched)
+            summary["follow"] = dict(**follow, observer=matched)
             summary["discovery"] = discovery(tag, common, files, out, manifest, summary)
         (out / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
         print(json.dumps(dict(height=report["height"], app_hash=report["app_hash"],
@@ -184,7 +192,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for arg in ("node", "load", "evidence"):
         parser.add_argument("--" + arg, type=Path, required=True)
-    parser.add_argument("--wallet", type=Path, help="also check offline owner discovery")
+    parser.add_argument("--wallet", type=Path, help="also check live and historical owner discovery")
     args = parser.parse_args()
     require(all(p.is_file() for p in (args.node, args.load)), "expected Linux binaries")
     require(not args.wallet or args.wallet.is_file(), "expected a Linux wallet binary")

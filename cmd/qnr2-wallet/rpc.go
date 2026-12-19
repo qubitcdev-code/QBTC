@@ -30,6 +30,7 @@ var errUnavailable = errors.New("verified data unavailable from observer")
 // Distinguish a reported code of zero from a missing code. The generic
 // CometBFT client decodes both into a zero-valued uint32.
 type broadcastKey struct{}
+type blockKey struct{}
 
 func explicitField(object []byte, name string) json.RawMessage {
 	d := json.NewDecoder(bytes.NewReader(object))
@@ -79,8 +80,13 @@ func (t boundedTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	if r.StatusCode != http.StatusOK {
 		return nil, errUnavailable
 	}
-	data, err := io.ReadAll(io.LimitReader(r.Body, (1<<20)+1))
-	if err != nil || len(data) > 1<<20 || (req.Context().Value(broadcastKey{}) == true && !explicitCode(data)) {
+	limit := 1 << 20
+	if req.Context().Value(blockKey{}) == true {
+		// A full 1 MiB transaction payload also needs base64 and headers.
+		limit = 2 << 20
+	}
+	data, err := io.ReadAll(io.LimitReader(r.Body, int64(limit)+1))
+	if err != nil || len(data) > limit || (req.Context().Value(broadcastKey{}) == true && !explicitCode(data)) {
 		return nil, errUnavailable
 	}
 	r.Body = io.NopCloser(bytes.NewReader(data))

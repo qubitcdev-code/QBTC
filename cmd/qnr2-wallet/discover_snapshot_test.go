@@ -23,11 +23,8 @@ import (
 	"github.com/qubitcdev-code/QBTC/internal/qledger"
 )
 
-// Exercise the real snapshot reader, the standard input command and a
-// reopen between pages. Compare to the original application's full scan
-// and its signed point proofs, independently of the exported coin map.
-func TestDiscoverSignedSnapshot(t *testing.T) {
-	ctx, dir := t.Context(), t.TempDir()
+func pagedManifest(t *testing.T) []byte {
+	t.Helper()
 	// Expand the public fixture's first grant to 17 distinct outpoints
 	// and preserve its second, locked grant to another owner.
 	fixture := walletManifest(t)
@@ -35,7 +32,15 @@ func TestDiscoverSignedSnapshot(t *testing.T) {
 	off := len(fixture) - 2*size
 	manifest := binary.LittleEndian.AppendUint32(bytes.Clone(fixture[:off-4]), 18)
 	manifest = append(manifest, bytes.Repeat(fixture[off:off+size], 17)...)
-	manifest = append(manifest, fixture[off+size:]...)
+	return append(manifest, fixture[off+size:]...)
+}
+
+// Exercise the real snapshot reader, the standard input command and a
+// reopen between pages. Compare to the original application's full scan
+// and its signed point proofs, independently of the exported coin map.
+func TestDiscoverSignedSnapshot(t *testing.T) {
+	ctx, dir := t.Context(), t.TempDir()
+	manifest := pagedManifest(t)
 	path := filepath.Join(dir, "manifest.bin")
 	must(t, os.WriteFile(path, manifest, 0600))
 	doc, err := qledger.EngineGenesis(manifest)
