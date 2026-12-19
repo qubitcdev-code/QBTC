@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -28,6 +29,7 @@ var (
 type wallet struct {
 	peer        upstream
 	index       *ownerIndex
+	follow      *liveIndex
 	network     utxo.Hash
 	light       *qledger.Light
 	db          *bolt.DB
@@ -62,10 +64,16 @@ func openWallet(address, path, pin, dir string, init bool, source snapshotSource
 	if err != nil {
 		return nil, err
 	}
-	idx, err := source.load(raw)
+	idx, replay, err := source.load(raw)
 	if err != nil {
 		return nil, err
 	}
+	defer func() {
+		// Close the temporary tree on any failed startup.
+		if replay != nil {
+			replay.Close()
+		}
+	}()
 	if init {
 		if err := os.Mkdir(dir, 0700); err != nil {
 			return nil, err
@@ -136,10 +144,19 @@ func openWallet(address, path, pin, dir string, init bool, source snapshotSource
 		db.Close()
 		return nil, err
 	}
+	if replay != nil {
+		w.follow = newLiveIndex(idx, replay)
+		replay = nil // Ownership transfers to the wallet.
+	}
 	return w, nil
 }
 
-func (w *wallet) Close() error { return w.db.Close() }
+func (w *wallet) Close() error {
+	if w.follow != nil {
+		return errors.Join(w.follow.replay.Close(), w.db.Close())
+	}
+	return w.db.Close()
+}
 
 func (w *wallet) signedCheckpoint(data []byte) (*types.SignedHeader, error) {
 	var signed types.SignedHeader
@@ -174,11 +191,39 @@ func consistent(a, b *types.SignedHeader) bool {
 	return b.Time.After(a.Time) && (b.Height != a.Height+1 || b.LastBlockID.Equals(a.Commit.BlockID))
 }
 
+// Fresh queries and historical receipts use the same consistency rules
+// for both the immutable base and any verified in-process replay prefix.
+func (w *wallet) consistentWithIndex(signed *types.SignedHeader) bool {
+	return (w.ownerAnchor == nil || consistent(w.ownerAnchor, signed)) &&
+		(w.follow == nil || (consistent(w.follow.head, signed) && consistent(w.follow.active.signed, signed)))
+}
+
+// A lock wait or storage flush can outlast the request or the signed
+// checkpoint. Never roll back a committed height when a response expires.
+func (w *wallet) checkReply(ctx context.Context, signed *types.SignedHeader, minimum int64) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return fresh(w.last, signed, minimum, time.Now())
+}
+
+func (w *wallet) publishLatest(ctx context.Context, signed *types.SignedHeader, minimum int64) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := w.publish(signed, minimum); err != nil {
+		return err
+	}
+	return w.checkReply(ctx, signed, minimum)
+}
+
 func (w *wallet) publish(signed *types.SignedHeader, minimum int64) error {
 	if err := fresh(w.last, signed, minimum, time.Now()); err != nil {
 		return err
 	}
-	if w.ownerAnchor != nil && !consistent(w.ownerAnchor, signed) {
+	// A verified private prefix is also a lower bound for new latest
+	// queries, even if a later block interrupted the previous replay.
+	if !w.consistentWithIndex(signed) || (w.follow != nil && signed.Height < w.follow.head.Height) {
 		return errStale
 	}
 	if w.last != nil && w.last.Height == signed.Height {

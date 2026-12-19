@@ -25,8 +25,9 @@ var (
 )
 
 type snapshotSource struct {
-	path string
-	pin  string
+	path   string
+	pin    string
+	follow bool
 }
 
 type ownedCoin struct {
@@ -41,15 +42,19 @@ type ownerBalance struct {
 }
 
 type ownerIndex struct {
-	signed *types.SignedHeader
-	pin    utxo.Hash
-	owners map[utxo.Hash]*ownerBalance
+	signed   *types.SignedHeader
+	pin      utxo.Hash
+	owners   map[utxo.Hash]*ownerBalance
+	liveBase int64 // Zero for historical discovery.
 }
 
 type ownerPage struct {
 	checkpoint
 	Historical     bool         `json:"historical"`
-	SnapshotSHA256 string       `json:"snapshot_sha256"`
+	SnapshotSHA256 string       `json:"snapshot_sha256,omitempty"`
+	BaseSHA256     string       `json:"base_snapshot_sha256,omitempty"`
+	BaseHeight     int64        `json:"base_height,string,omitempty"`
+	ExpiresAt      *time.Time   `json:"expires_at,omitempty"`
 	Owner          string       `json:"owner"`
 	TotalAtoms     string       `json:"total_atoms"`
 	TotalQBTC      string       `json:"total_qbtc"`
@@ -59,19 +64,48 @@ type ownerPage struct {
 	NextCursor     string       `json:"next_cursor,omitempty"`
 }
 
-func (s snapshotSource) load(manifest []byte) (*ownerIndex, error) {
-	if s.path == "" && s.pin == "" {
-		return nil, nil
+func (s snapshotSource) load(manifest []byte) (*ownerIndex, *qledger.Follower, error) {
+	if s.path == "" && s.pin == "" && !s.follow {
+		return nil, nil, nil
 	}
 	pin, err := parseHash(s.pin)
 	if s.path == "" || err != nil {
-		return nil, errors.New("expected --snapshot and a lowercase --snapshot-pin")
+		return nil, nil, errors.New("expected --snapshot and a lowercase --snapshot-pin")
 	}
-	state, err := qledger.ReadSnapshot(s.path, manifest, pin)
+	var state *qledger.Snapshot
+	var replay *qledger.Follower
+	if s.follow {
+		replay, state, err = qledger.FollowSnapshot(s.path, manifest, pin)
+	} else {
+		state, err = qledger.ReadSnapshot(s.path, manifest, pin)
+	}
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	return buildOwnerIndex(state, pin)
+	idx, err := buildOwnerIndex(state, pin)
+	if err != nil {
+		return nil, nil, errors.Join(err, replay.Close())
+	}
+	return idx, replay, nil
+}
+
+func (b *ownerBalance) add(c ownedCoin) error {
+	total, err := b.total.Add(c.value)
+	if err != nil {
+		return err
+	}
+	b.total = total
+	b.outputs = append(b.outputs, c)
+	return nil
+}
+
+func (b *ownerBalance) sort() {
+	slices.SortFunc(b.outputs, func(a, b ownedCoin) int {
+		if c := bytes.Compare(a.point.TxID[:], b.point.TxID[:]); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.point.Index, b.point.Index)
+	})
 }
 
 // Only the authenticated snapshot reader supplies this map. It checks all
@@ -91,20 +125,12 @@ func buildOwnerIndex(state *qledger.Snapshot, pin utxo.Hash) (*ownerIndex, error
 			balance = &ownerBalance{}
 			idx.owners[coin.Owner] = balance
 		}
-		total, err := balance.total.Add(coin.Value)
-		if err != nil {
+		if err := balance.add(ownedCoin{point, coin.Value, coin.First}); err != nil {
 			return nil, err
 		}
-		balance.total = total
-		balance.outputs = append(balance.outputs, ownedCoin{point, coin.Value, coin.First})
 	}
 	for _, balance := range idx.owners {
-		slices.SortFunc(balance.outputs, func(a, b ownedCoin) int {
-			if c := bytes.Compare(a.point.TxID[:], b.point.TxID[:]); c != 0 {
-				return c
-			}
-			return cmp.Compare(a.point.Index, b.point.Index)
-		})
+		balance.sort()
 	}
 	return idx, nil
 }
@@ -177,7 +203,11 @@ func (w *wallet) installIndex(idx *ownerIndex) error {
 func (idx *ownerIndex) cursor(owner utxo.Hash, offset int) string {
 	pos := binary.BigEndian.AppendUint64(nil, uint64(offset))
 	h := sha256.New()
-	h.Write([]byte("QBTC/QNR2/owner-page/v1\x00"))
+	if idx.liveBase > 0 {
+		h.Write([]byte("QBTC/QNR2/owner-page/live/v1\x00"))
+	} else {
+		h.Write([]byte("QBTC/QNR2/owner-page/v1\x00"))
+	}
 	h.Write([]byte(idx.signed.ChainID))
 	h.Write(idx.pin[:])
 	h.Write(owner[:])
@@ -186,6 +216,22 @@ func (idx *ownerIndex) cursor(owner utxo.Hash, offset int) string {
 	h.Write(idx.signed.AppHash)
 	h.Write(pos)
 	return hex.EncodeToString(h.Sum(pos))
+}
+
+// Bind a continuation before doing any replay. Its position must also
+// exist in the exact verified balance before returning a page.
+func (idx *ownerIndex) cursorStart(owner utxo.Hash, cursor string) (int, error) {
+	if cursor == "" {
+		return 0, nil
+	}
+	if len(cursor) != 2*(8+sha256.Size) {
+		return 0, errRequest
+	}
+	pos, err := strconv.ParseUint(cursor[:16], 16, strconv.IntSize-1)
+	if err != nil || pos == 0 || pos%qledger.MaxQueryPoints != 0 || idx.cursor(owner, int(pos)) != cursor {
+		return 0, errRequest
+	}
+	return int(pos), nil
 }
 
 func (idx *ownerIndex) discover(req request, minimum int64) (ownerPage, error) {
@@ -204,22 +250,21 @@ func (idx *ownerIndex) discover(req request, minimum int64) (ownerPage, error) {
 		balance = &ownerBalance{}
 	}
 	n := len(balance.outputs)
-	start := 0
-	if req.Cursor != "" {
-		if len(req.Cursor) != 2*(8+sha256.Size) {
-			return ownerPage{}, errRequest
-		}
-		pos, err := strconv.ParseUint(req.Cursor[:16], 16, 64)
-		if err != nil || pos == 0 || pos >= uint64(n) || pos%qledger.MaxQueryPoints != 0 || idx.cursor(owner, int(pos)) != req.Cursor {
-			return ownerPage{}, errRequest
-		}
-		start = int(pos)
+	start, err := idx.cursorStart(owner, req.Cursor)
+	if err != nil || (start != 0 && start >= n) {
+		return ownerPage{}, errRequest
 	}
 	end := min(n, start+qledger.MaxQueryPoints)
 	out := ownerPage{
-		checkpoint: checkpointOf(idx.signed), Historical: true, SnapshotSHA256: hex.EncodeToString(idx.pin[:]),
+		checkpoint: checkpointOf(idx.signed), Historical: idx.liveBase == 0,
 		Owner: req.Owner, TotalAtoms: balance.total.String(), TotalQBTC: balance.total.QBTCString(),
 		Offset: start, TotalOutputs: n, Coins: make([]coinResult, 0, end-start),
+	}
+	if out.Historical {
+		out.SnapshotSHA256 = hex.EncodeToString(idx.pin[:])
+	} else {
+		expires := idx.signed.Time.Add(time.Minute)
+		out.BaseHeight, out.BaseSHA256, out.ExpiresAt = idx.liveBase, hex.EncodeToString(idx.pin[:]), &expires
 	}
 	for _, coin := range balance.outputs[start:end] {
 		name := hex.EncodeToString(coin.point.TxID[:]) + ":" + strconv.FormatUint(uint64(coin.point.Index), 10)

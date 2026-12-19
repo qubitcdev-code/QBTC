@@ -3,6 +3,7 @@ package qledger
 import (
 	"bytes"
 	"fmt"
+	"time"
 
 	ml "github.com/cometbft/cometbft/crypto/mldsa65"
 	sm "github.com/cometbft/cometbft/state"
@@ -51,6 +52,28 @@ func proofChain(doc *types.GenesisDoc) (sm.State, error) {
 // at height one. The caller must compare AppHash and LastResultsHash to the
 // prior independent execution before accepting the returned inputs.
 func VerifyBlock(doc *types.GenesisDoc, prev, b *types.Block, commit *types.Commit) (Block, error) {
+	if prev == nil {
+		return verifyLinkedBlock(doc, nil, b, commit)
+	}
+	if doc == nil || b == nil || b.Height < 2 || prev.LastCommit == nil || prev.Height != b.Height-1 || prev.ChainID != doc.ChainID {
+		return Block{}, errInvalid
+	}
+	parts, err := prev.MakePartSet(types.BlockPartSizeBytes)
+	if err != nil {
+		return Block{}, err
+	}
+	parent := blockParent{types.BlockID{Hash: prev.Header.Hash(), PartSetHeader: parts.Header()}, prev.Time}
+	return verifyLinkedBlock(doc, &parent, b, commit)
+}
+
+// A verified snapshot has the parent time and its signed successor's
+// complete parent ID even when the parent body has already been pruned.
+type blockParent struct {
+	id types.BlockID
+	at time.Time
+}
+
+func verifyLinkedBlock(doc *types.GenesisDoc, prev *blockParent, b *types.Block, commit *types.Commit) (Block, error) {
 	if b == nil || b.LastCommit == nil || b.Height < 1 ||
 		len(b.AppHash) != 32 || len(b.LastResultsHash) != 32 {
 		return Block{}, errInvalid
@@ -72,19 +95,15 @@ func VerifyBlock(doc *types.GenesisDoc, prev, b *types.Block, commit *types.Comm
 			return Block{}, errInvalid
 		}
 	} else {
-		if prev == nil || prev.LastCommit == nil || prev.Height != b.Height-1 || prev.ChainID != doc.ChainID {
+		if prev == nil {
 			return Block{}, errInvalid
 		}
 		if err := proofSlots(chain.Validators, b.LastCommit); err != nil {
 			return Block{}, fmt.Errorf("embedded slots: %w", err)
 		}
-		parts, err := prev.MakePartSet(types.BlockPartSizeBytes)
-		if err != nil {
-			return Block{}, err
-		}
-		chain.LastBlockID = types.BlockID{Hash: prev.Header.Hash(), PartSetHeader: parts.Header()}
-		chain.LastBlockHeight = prev.Height
-		chain.LastBlockTime = prev.Time
+		chain.LastBlockID = prev.id
+		chain.LastBlockHeight = b.Height - 1
+		chain.LastBlockTime = prev.at
 		chain.LastValidators = chain.Validators
 	}
 	verifier := finality.Verifier{ChainID: chain.ChainID, AppVersion: AppVersion, Validators: chain.Validators}

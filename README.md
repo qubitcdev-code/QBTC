@@ -186,6 +186,7 @@ Use [fresh QNR2 homes](docs/testing/qnr2-node.md) on one private host. The lab r
 - [Export and restore application snapshots](docs/testing/qnr2-snapshot.md) with a signed successor and a bounded local replay. Keep signer state and the archival journal separate.
 - [Measure sustained signed transfers](docs/testing/qnr2-sustained.md) on a disposable Docker bridge. The optional throughput setting changes local block timing. Results describe one test host.
 - [Run the light wallet](docs/testing/qnr2-wallet.md) against the archive. Pin the manifest separately and verify [outpoint proofs and receipts](docs/protocol/qnr2-wallet.md). The loopback API accepts signed transfers, reports balances for supplied outpoints and optionally [lists historical outputs by owner](docs/protocol/qnr2-owner-index.md) from a verified local snapshot.
+- [Refresh owner balances](docs/testing/qnr2-wallet.md#follow-a-snapshot) from that snapshot with the optional `--follow` mode. It verifies and executes up to 128 intervening blocks per request. Use `discover_live` for a fresh signed height and `discover` for the original snapshot.
 
 These experiments do not activate a public network or issue mainnet assets.
 

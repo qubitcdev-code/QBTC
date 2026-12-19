@@ -97,7 +97,12 @@ func walletManifest(t *testing.T) []byte {
 
 func signWalletHeader(t *testing.T, doc *types.GenesisDoc, header *types.Header) types.SignedHeader {
 	t.Helper()
-	parent := types.BlockID{Hash: header.Hash(), PartSetHeader: header.LastBlockID.PartSetHeader}
+	return walletDecision(t, doc, header, header.LastBlockID.PartSetHeader, header.Time)
+}
+
+func walletDecision(t *testing.T, doc *types.GenesisDoc, header *types.Header, parts types.PartSetHeader, voteTime time.Time) types.SignedHeader {
+	t.Helper()
+	parent := types.BlockID{Hash: header.Hash(), PartSetHeader: parts}
 	c := &types.Commit{Height: header.Height, BlockID: parent, Signatures: make([]types.CommitSig, 4)}
 	for j := range 4 {
 		seed := [ml.SeedSize]byte{byte(11 + j)}
@@ -105,7 +110,7 @@ func signWalletHeader(t *testing.T, doc *types.GenesisDoc, header *types.Header)
 		must(t, err)
 		for i, v := range doc.Validators {
 			if bytes.Equal(v.Address, key.PubKey().Address()) {
-				c.Signatures[i] = types.CommitSig{BlockIDFlag: types.BlockIDFlagCommit, Timestamp: header.Time, ValidatorAddress: v.Address}
+				c.Signatures[i] = types.CommitSig{BlockIDFlag: types.BlockIDFlagCommit, Timestamp: voteTime, ValidatorAddress: v.Address}
 				c.Signatures[i].Signature, err = key.Sign(c.VoteSignBytes(doc.ChainID, int32(i)))
 				must(t, err)
 			}

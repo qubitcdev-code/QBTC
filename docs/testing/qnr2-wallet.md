@@ -2,16 +2,18 @@
 
 [Issue 204](https://github.com/qubitcdev-code/QBTC/issues/204) |
 [Proof rules](../protocol/qnr2-wallet.md) |
-[Historical owner index](../protocol/qnr2-owner-index.md)
+[Historical owner index](../protocol/qnr2-owner-index.md) |
+[Live owner index](../protocol/qnr2-follow.md)
 
 ## Trust and scope
 
 Use one trusted workstation, a private state directory and a trusted
 clock. Use an isolated QNR2 observer with its transaction index enabled.
 Obtain the binary manifest and pin its SHA-256 separately at creation.
-Do not learn the pin from the server. The client downloads proofs and
-signed headers without downloading full blocks or running consensus.
-It does not participate in validation. A quorum attests execution.
+Do not learn the pin from the server. By default the client downloads
+proofs and signed headers. Only live owner discovery downloads and
+executes full blocks. The wallet never participates in consensus.
+A quorum attests execution.
 The original validator set must remain trustworthy and unchanged.
 
 Supply an explicit numeric loopback or private IPv4 address and port.
@@ -80,8 +82,12 @@ heights as decimal strings to preserve precision in JavaScript.
 - `{"method":"discover","owner":"<owner-id>","min_height":"1"}` lists
   historical outputs from an explicitly configured local snapshot.
   See [Discover outputs](#discover-outputs) for the optional cursor.
+- `{"method":"discover_live","owner":"<owner-id>","min_height":"1"}`
+  follows a pinned snapshot to one fresh signed checkpoint.
+  See [Follow a snapshot](#follow-a-snapshot) for the required flags,
+  catch-up limit and pagination rules.
 
-Status, coins, submit and discover accept optional min_height. Every success
+All methods except receipt accept optional min_height. Every success
 includes the execution height
 `height`, `chain`, `app_hash`, `results_hash`, the signed successor block
 hash `successor` and its consensus timestamp `signed_at`. A submit response
@@ -89,6 +95,10 @@ describes the verified state used to preview the spend. Only a receipt
 with `confirmed: true` identifies its authenticated execution height.
 Concurrent calls to the gateway are serialized. Each query has a finite
 timeout. Transport failures never trigger automatic transaction replacement.
+The wallet rechecks freshness and the deadline after saving a checkpoint.
+An expired query returns no balance. If the transfer preview expires before
+the first send, the wallet does not broadcast. After a send, a missing
+acknowledgement still means unknown admission.
 
 ## Acceptance
 
@@ -239,7 +249,7 @@ zero totals. An unavailable index, an unmet minimum or an invalid cursor
 returns HTTP 422. Restart with a newly pinned snapshot to update results.
 A separate stored snapshot checkpoint rejects rollback across restarts.
 Without the snapshot file, the wallet still checks its saved successor
-and serves live methods only. A damaged or incomplete checkpoint stops
+and serves the ordinary light methods. A damaged or incomplete checkpoint stops
 startup. Preserve a trusted backup of the entire private state directory.
 
 This historical index can be older than a minute. It does not change the
@@ -247,6 +257,72 @@ live checkpoint. Verify current inputs using `coins` and review locks
 and fees before submitting any spend. Rewards awaiting a claim do not
 appear in output totals. A successful claim adds its net output at H
 with `first_height` equal to H + 1.
+
+## Follow a snapshot
+
+Stop the earlier gateway. Reopen the same private checkpoint directory
+with the same trusted manifest, snapshot and pins. The observer must
+retain every block after the snapshot. Only use this mode on the
+isolated lab network. Allow temporary disk space for a second execution
+tree and memory for historical and changing owner balances.
+
+```sh
+./qnr2-wallet --experimental --rpc "$RPC" --manifest manifest.bin --pin "$PIN" \
+    --state ./wallet-state --snapshot "$SNAPSHOT" --snapshot-pin "$SNAPSHOT_PIN" \
+    --follow --listen 127.0.0.1:28700
+```
+
+Use the `discover_page` function above and set OWNER to the desired
+lowercase owner ID. Set MIN_HEIGHT to a positive execution height
+obtained independently when a payment requires a known minimum.
+
+```sh
+request=$(jq -cn --arg o "$OWNER" --arg h "${MIN_HEIGHT:-1}" \
+  '{method:"discover_live",owner:$o,min_height:$h}')
+page=$(discover_page "$request")
+printf '%s' "$page" | jq -e --arg o "$OWNER" --arg pin "$SNAPSHOT_PIN" '
+  select(.historical == false and .owner == $o and .offset == 0 and
+         .base_snapshot_sha256 == $pin and .base_height and .expires_at)'
+successor=$(printf '%s' "$page" | jq -er '.successor')
+cursor=$(printf '%s' "$page" | jq -r '.next_cursor // empty')
+if [ -n "$cursor" ]; then
+  next=$(printf '%s' "$request" | jq -c --arg c "$cursor" --arg s "$successor" \
+    '.cursor = $c | .at_successor = $s')
+  discover_page "$next"
+fi
+```
+
+The first page selects one signed target. `height` is the verified
+execution height and `successor` identifies its signed header at
+height + 1. Use the same page checks as for historical discovery with
+`base_snapshot_sha256` and `base_height` identifying the original file.
+Treat totals as including locked coins. Check `first_height` and refresh
+point proofs before spending. The observer sees block and commit reads.
+The owner ID stays local.
+
+A cursor selects the current durable wallet checkpoint. To read another
+owner at that checkpoint, send `at_successor` with the same successor
+hash and omit the cursor. Finish all pages before `expires_at`, 60 seconds
+after the signed time. An advancing status, point proof, transfer preview
+or live discovery can invalidate older live pages. On expiry or a changed
+checkpoint discard partial results and restart with a fresh first page.
+The historical `discover` pages keep using the pinned snapshot.
+
+**Poll regularly.** Each fresh request follows at most 128 new blocks
+from the last published live index. A long-running gateway can advance
+farther over successive queries. No background job advances the index.
+Each command-line invocation or restart rebuilds from the original
+snapshot, even when the saved height has moved ahead. If the gap exceeds
+128 blocks, reopen the same wallet with a newer independently verified
+snapshot and pin. A stale starting snapshot is usable within this gap
+if the target is fresh. Keep the state directory and its height floor.
+
+The gateway deadline is 20 seconds per query. A timeout or unavailable
+history yields no balance. Retry after a transient failure or use a
+newer snapshot if history was pruned. Never treat a failed query as an
+empty address. The local index supports up to 262,143 live coins.
+Permanent transaction IDs can grow throughout the session. A normal
+shutdown removes the private temporary database.
 
 ## Rehearse with Docker
 
@@ -308,14 +384,40 @@ python3 -B scripts/testnet-docker/qnr2_checkpoint.py \
   --evidence "$work/discovery"
 ```
 
-The optional wallet client runs with networking disabled. Each page opens
-the same private checkpoint directory in a new process. No seeds, validator
-homes or node databases are mounted there. For each of four owners the
+Supply `qnr2_discovery.py` alongside the checkpoint scripts. The live
+wallet connects to the observer on the internal bridge. It follows the
+pre-transfer base to one fresh signed state after all 50 payments.
+Every page opens a new wallet process with the same private checkpoint
+directory. Check all four owners and an empty address at that successor.
+After shutdown, match the application and results hashes to an independent
+observer export at the same height. See `summary.json` under `follow`.
+Read that export offline with `discover` and compare the successor
+hash, signed time and every page, including the empty address.
+
+The historical wallet uses a separate directory with networking disabled.
+Neither wallet mounts seeds, validator homes or node databases.
+For each of four owners the
 checker independently derives all 50 grant IDs, subsequent transfer IDs,
-amounts, first heights and aggregate totals at three heights. The fixture
+amounts, first heights and aggregate totals at each height. The fixture
 moves from 50 grants on one owner to 17, 17 and 16 outputs on the others.
 It also checks a partially spent height in between, then rejects the old
 base on reopen. The resulting `summary.json` contains the per-owner page
 counts, output counts and atom balances. The fixture uses single-output
 transfers. The Go tests exercise numeric multi-output ordering, historical
 signatures, locks and signed membership proofs.
+
+### Observed local checks
+
+A fresh Docker rehearsal confirmed 50 transfers with four validators
+and an archival observer. The follower advanced from execution height
+3 to 15. The independently exported checkpoint at height 15 agreed on
+the successor, signed time, AppHash and results hash. The four owners
+had 0, 17, 17 and 16 outputs across six pages. A separate empty owner
+also returned no outputs.
+
+In a separate offline exercise the same indexing code processed
+6,133 transfers from 64 archived signed blocks after height 3,387.
+At height 3,451 all 1,024 live outputs and 67 pages, including the
+empty owner, matched a full snapshot. The historical base stayed
+unchanged. The wallet correctly rejected the old checkpoint as a
+fresh response. This exercise measures replay and indexing only.

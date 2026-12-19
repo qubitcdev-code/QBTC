@@ -167,11 +167,13 @@ func (w *wallet) submit(ctx context.Context, text string, minimum int64) (any, e
 	if err != nil {
 		return nil, errors.New("transfer does not match verified inputs")
 	}
-	if err = w.publish(signed, minimum); err != nil {
-		return nil, err
-	}
 	hash := sha256.Sum256(raw)
 	out := submission{checkpointOf(signed), "unknown", hex.EncodeToString(hash[:]), hex.EncodeToString(id[:]), fee.String()}
+	// Refuse an expired preview before the first send. After that send a
+	// timeout still means unknown admission and must never trigger a retry.
+	if err = w.publishLatest(ctx, signed, minimum); err != nil {
+		return nil, err
+	}
 	ack, err := w.peer.BroadcastTxSync(context.WithValue(ctx, broadcastKey{}, true), raw)
 	if err == nil && ack != nil && bytes.Equal(ack.Hash, hash[:]) {
 		out.Admission = "rejected"
@@ -212,7 +214,7 @@ func (w *wallet) receipt(ctx context.Context, text string) (any, error) {
 	if w.last != nil && (!consistent(w.last, current) || !consistent(w.last, next)) {
 		return nil, errStale
 	}
-	if w.ownerAnchor != nil && (!consistent(w.ownerAnchor, current) || !consistent(w.ownerAnchor, next)) {
+	if !w.consistentWithIndex(current) || !w.consistentWithIndex(next) {
 		return nil, errStale
 	}
 	return receipt{checkpointOf(next), text, tx.Index, true}, nil
@@ -242,12 +244,14 @@ func (w *wallet) execute(ctx context.Context, req request) (any, error) {
 	switch req.Method {
 	case "discover":
 		return w.index.discover(req, minimum)
+	case "discover_live":
+		return w.discoverLive(ctx, req, minimum)
 	case "status":
 		signed, err := w.header(ctx, 0)
 		if err != nil || w.light.VerifyHeader(signed.Height, signed) != nil {
 			return nil, errUnavailable
 		}
-		if err = w.publish(signed, minimum); err != nil {
+		if err = w.publishLatest(ctx, signed, minimum); err != nil {
 			return nil, err
 		}
 		return checkpointOf(signed), nil
@@ -269,7 +273,7 @@ func (w *wallet) execute(ctx context.Context, req request) (any, error) {
 		if err != nil {
 			return nil, err
 		}
-		if err = w.publish(signed, minimum); err != nil {
+		if err = w.publishLatest(ctx, signed, minimum); err != nil {
 			return nil, err
 		}
 		out.checkpoint = checkpointOf(signed)
