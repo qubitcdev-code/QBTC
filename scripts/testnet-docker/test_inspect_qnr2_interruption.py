@@ -41,6 +41,7 @@ class Minutes(unittest.TestCase):
         # One observation per complete minute, then no confirmations in drain.
         times = [i * 60_000_000 + 1 for i in range(30)]
         self.assertEqual(report.slowest(times, 1_950_000_000)["confirmed"], 1)
+        self.assertEqual(report.slowest(times, 1_950_000_000, 7200)["confirmed"], 0)
 
 
 def slot(i, status="unsent", **fields):
@@ -218,6 +219,23 @@ class Interrupted(unittest.TestCase):
             self.assertEqual({f.name for f in directory.iterdir()}, {*filenames, "manifest.bin"})
             for name, data in filenames.items():
                 self.assertEqual((directory / name).read_text(), data)
+            with self.assertRaisesRegex(ValueError, "wrong long profile"):
+                report.inspect(directory, pin, 7200)
+            with patch.object(report, "TWO_HOURS", 3):
+                (directory / "events.jsonl").write_text(json.dumps(dict(ready, duration=3)))
+                with self.assertRaisesRegex(ValueError, "wrong long profile"):
+                    report.inspect(directory, pin, 3)
+                (directory / "benchmark.json").write_text(json.dumps(dict(bench, seconds=3)))
+                with self.assertRaisesRegex(ValueError, "truncated"):
+                    report.inspect(directory, pin, 3)
+                with (directory / "transactions.jsonl").open("a") as stream:
+                    for i in (4, 5):
+                        print(json.dumps(slot(i, Hash="", Fee=0)), file=stream)
+                result = report.inspect(directory, pin, 3)
+                self.assertEqual((result["window_seconds"], result["unsent"]), (3, 4))
+                self.assertFalse(result["accepted"])
+            for name, data in filenames.items():
+                (directory / name).write_text(data)
             for other in (pin.upper(), "0" * 64, ""):
                 with self.assertRaises(ValueError):
                     report.inspect(directory, other)

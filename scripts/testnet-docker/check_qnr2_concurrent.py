@@ -85,7 +85,7 @@ def check(directory):
     return reconcile(directory, receipts, n, spend, result)
 
 
-def reconcile(directory, receipts, grants, spend, result):
+def reconcile(directory, receipts, grants, spend, result, *, block_rows=rows):
     """Check an exact transfer plan in signed execution order."""
     n = len(receipts)
     report = json.loads((directory / "report.json").read_text())
@@ -106,7 +106,7 @@ def reconcile(directory, receipts, grants, spend, result):
     pending = {r["Hash"]: r for r in receipts}
     require(len(pending) == n, "duplicate receipt")
     height = peak = verified = 0
-    for height, raw in enumerate(rows(directory / "blocks.jsonl"), 1):
+    for height, raw in enumerate(block_rows(directory / "blocks.jsonl"), 1):
         block = raw["Block"]
         header = block["header"]
         require(int(header["height"]) == height and header["chain_id"] == report["chain"], "wrong block")

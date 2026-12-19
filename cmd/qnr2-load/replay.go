@@ -106,6 +106,29 @@ func load(name string, v any) error {
 	return cmtjson.Unmarshal(data, v)
 }
 
+// Bound the inputs before reading a manifest or doing any expensive replay.
+// The archive itself stays on disk and the scanner bounds each decision.
+func checkTwoHourFiles(dir string) error {
+	limits := map[string]int64{
+		"manifest.bin": 44 + 4*1992 + 4 + sustainedLanes*57,
+		"blocks.jsonl": 12 << 30,
+		"report.json":  1 << 20,
+	}
+	for i := range 5 {
+		limits[fmt.Sprintf("node%d.json", i)] = 16 << 20
+	}
+	for name, limit := range limits {
+		info, err := os.Stat(filepath.Join(dir, name))
+		if err != nil {
+			return err
+		}
+		if !info.Mode().IsRegular() || info.Size() <= 0 || info.Size() > limit {
+			return fmt.Errorf("%w: invalid two-hour evidence size for %s", mismatch, name)
+		}
+	}
+	return nil
+}
+
 func (r *replay) verify(dir string) ([]byte, error) {
 	f, err := os.Open(filepath.Join(dir, "blocks.jsonl"))
 	if err != nil {
@@ -179,6 +202,11 @@ func run(args []string) error {
 	if mode == "status" {
 		return status(dir)
 	}
+	if mode == "verify-sustain" && len(args) > 2 && args[2] == "7200" {
+		if err := checkTwoHourFiles(dir); err != nil {
+			return err
+		}
+	}
 	manifest, err := os.ReadFile(filepath.Join(dir, "manifest.bin"))
 	if err != nil {
 		return err
@@ -247,8 +275,8 @@ func run(args []string) error {
 	var data []byte
 	switch mode {
 	case "verify-sustain":
-		if len(args) != 3 || !r.selectSustained(args[2]) {
-			return mismatch
+		if !r.selectVerification(args[2:], manifest) {
+			return fmt.Errorf("%w: check the duration and required two-hour manifest pin", mismatch)
 		}
 		data, err = r.verify(dir)
 	case "sustain", "sustain-resident":

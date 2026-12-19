@@ -11,7 +11,7 @@ from pathlib import Path
 import re
 
 from check_qnr2_live import require
-from check_qnr2_sustained import LANES, LONG_SECONDS, MICROS, RATE, TARGET
+from check_qnr2_sustained import LANES, LONG_SECONDS, MICROS, RATE, TARGET, TWO_HOURS, unique
 
 
 SHA256 = re.compile("[0-9a-f]{64}")
@@ -19,12 +19,6 @@ ACKS = ("admitted", "unknown", "rejected", "mismatch")
 CLOCKS = ("SentUS", "AckUS", "IncludedUS", "ConfirmedUS")
 NUMERIC = ("Index", "Height", "Fee", *CLOCKS)
 FIELDS = {*NUMERIC, "Hash", "Status"}
-
-
-def unique(pairs):
-    obj = dict(pairs)
-    require(len(obj) == len(pairs), "duplicate JSON field")
-    return obj
 
 
 def decode(data):
@@ -40,7 +34,9 @@ def metadata(path):
     return decode(data)
 
 
-def read_metadata(directory, pin, *, resident_index=False):
+def read_metadata(directory, pin, seconds=None, *, resident_index=False):
+    seconds = LONG_SECONDS if seconds is None else seconds
+    require(seconds in (LONG_SECONDS, TWO_HOURS), "invalid duration")
     require(SHA256.fullmatch(pin), "invalid external manifest pin")
     require(metadata(directory / "run-status.json") == {"outcome": "incomplete"},
             "expected an incomplete run")
@@ -66,7 +62,7 @@ def read_metadata(directory, pin, *, resident_index=False):
             ready.get("resident_index", False) is resident_index, "unexpected benchmark or index profile")
     for obj, key in ((bench, "seconds"), (ready, "duration")):
         require(type(obj["rate"]) is int and obj["rate"] == RATE and
-                type(obj[key]) is int and obj[key] == LONG_SECONDS, "wrong long profile")
+                type(obj[key]) is int and obj[key] == seconds, "wrong long profile")
     elapsed = bench["elapsed_us"]
     require(type(elapsed) is int and 0 < elapsed < 2**63, "invalid observation duration")
     return elapsed
@@ -79,10 +75,11 @@ def receipts(path):
             yield decode(line)
 
 
-def slowest(times, elapsed):
+def slowest(times, elapsed, seconds=None):
     """Sweep complete minutes through the final fractional second."""
     width = 60 * MICROS
-    last = min(elapsed, LONG_SECONDS * MICROS) - width
+    seconds = LONG_SECONDS if seconds is None else seconds
+    last = min(elapsed, seconds * MICROS) - width
     if last < 0:
         return None
     times = sorted(times)
@@ -154,12 +151,13 @@ def check_blocks(blocks):
     return None
 
 
-def summarize(rows, elapsed):
+def summarize(rows, elapsed, seconds=None):
     lanes, hashes, blocks = {}, set(), {}
     acks, included, confirmed = Counter(), Counter(), Counter()
     changes = Counter()
     times = []
-    total = RATE * LONG_SECONDS
+    seconds = LONG_SECONDS if seconds is None else seconds
+    total = RATE * seconds
     first_unsent = None
     failed_parent = None
     signing = {}
@@ -229,12 +227,15 @@ def summarize(rows, elapsed):
                 no_observed_inclusion=sent - seen, included_without_confirmation=seen - final,
                 partial_confirmation_height=partial, peak_rpc_overlap=peak_rpc(changes),
                 by_ack={k: dict(sent=acks[k], included=included[k], confirmed=confirmed[k]) for k in ACKS},
-                first_unsent=first_unsent, slowest_complete_minute=slowest(times, elapsed))
+                first_unsent=first_unsent, slowest_complete_minute=slowest(times, elapsed, seconds))
 
 
-def inspect(directory, pin, *, resident_index=False):
-    elapsed = read_metadata(directory, pin, resident_index=resident_index)
-    result = summarize(receipts(directory / "transactions.jsonl"), elapsed)
+def inspect(directory, pin, seconds=None, *, resident_index=False):
+    seconds = LONG_SECONDS if seconds is None else seconds
+    elapsed = read_metadata(directory, pin, seconds, resident_index=resident_index)
+    result = summarize(receipts(directory / "transactions.jsonl"), elapsed, seconds)
+    if seconds == TWO_HOURS:
+        result["window_seconds"] = seconds
     if resident_index:
         result["resident_index"] = True
     return dict(result, manifest_sha256=pin)
@@ -245,9 +246,10 @@ def main():
     parser.add_argument("directory", type=Path)
     parser.add_argument("--manifest-pin", required=True)
     parser.add_argument("--resident-index", action="store_true", help="require a resident live index")
+    parser.add_argument("--seconds", type=int, choices=(LONG_SECONDS, TWO_HOURS), default=LONG_SECONDS)
     args = parser.parse_args()
     try:
-        report = inspect(args.directory, args.manifest_pin, resident_index=args.resident_index)
+        report = inspect(args.directory, args.manifest_pin, args.seconds, resident_index=args.resident_index)
     except (ValueError, KeyError, OSError, RecursionError) as error:
         parser.error(str(error))
     print(json.dumps(report, sort_keys=True))

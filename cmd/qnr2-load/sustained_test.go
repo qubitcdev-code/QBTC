@@ -1,11 +1,13 @@
 package main
 
 import (
+	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -25,6 +27,8 @@ func TestSustainedProfiles(t *testing.T) {
 		{1023, "30", 0}, {1024, "5", 0}, {1024, "30s", 0}, {1024, "3000", 0},
 		{1024, "30", 3300}, {1024, "300", 33000}, {1024, "1800", 198000},
 		{2048, "1800", 0}, {1024, "1800s", 0}, {1024, "01800", 0},
+		{1024, "7200", 792000}, {2048, "7200", 0},
+		{1024, "07200", 0}, {1024, "7200s", 0}, {1024, "7201", 0},
 	} {
 		r := replay{grants: tc.grants}
 		if r.selectSustained(tc.seconds) != (tc.count > 0) {
@@ -33,7 +37,7 @@ func TestSustainedProfiles(t *testing.T) {
 		if tc.count == 0 {
 			continue
 		}
-		for _, count := range []int{0, 1024, 3300, 33000, 198000, tc.count - 1, tc.count + 1} {
+		for _, count := range []int{0, 1024, 3300, 33000, 198000, 792000, tc.count - 1, tc.count + 1} {
 			r.transfers = count
 			if r.complete() != (tc.count == count) {
 				t.Fatal("wrong transfer requirement", tc, count)
@@ -49,6 +53,54 @@ func TestSustainedProfiles(t *testing.T) {
 	}
 }
 
+func TestSustainedVerificationPin(t *testing.T) {
+	manifest := []byte("external pin fixture")
+	h := sha256.Sum256(manifest)
+	pin := hex.EncodeToString(h[:])
+	for _, args := range [][]string{{"30"}, {"300"}, {"1800"}, {"7200", pin}} {
+		r := replay{grants: sustainedLanes}
+		if !r.selectVerification(args, manifest) {
+			t.Fatalf("wrong profile %v", args)
+		}
+	}
+	for _, args := range [][]string{nil, {"7200"}, {"7200", ""}, {"7200", strings.ToUpper(pin)},
+		{"7200", pin + "0"}, {"7200", pin, pin}, {"1800", pin}, {"300", pin}, {"30", pin}} {
+		r := replay{grants: sustainedLanes}
+		if r.selectVerification(args, manifest) {
+			t.Fatalf("accepted %v", args)
+		}
+	}
+	r := replay{grants: sustainedLanes}
+	if r.selectVerification([]string{"7200", pin}, append(manifest, 0)) {
+		t.Fatal("accepted a changed manifest")
+	}
+}
+
+func TestTwoHourEvidenceLimits(t *testing.T) {
+	dir := t.TempDir()
+	files := []string{"manifest.bin", "blocks.jsonl", "report.json",
+		"node0.json", "node1.json", "node2.json", "node3.json", "node4.json"}
+	for _, name := range files {
+		if checkTwoHourFiles(dir) == nil {
+			t.Fatal("accepted incomplete evidence")
+		}
+		must(t, os.WriteFile(filepath.Join(dir, name), []byte("x"), 0600))
+	}
+	must(t, checkTwoHourFiles(dir))
+	report := filepath.Join(dir, "report.json")
+	must(t, os.Truncate(report, 1<<20))
+	must(t, checkTwoHourFiles(dir))
+	must(t, os.Truncate(report, 1<<20+1))
+	if checkTwoHourFiles(dir) == nil {
+		t.Fatal("accepted oversized report")
+	}
+	must(t, os.Truncate(report, 1))
+	must(t, os.Truncate(filepath.Join(dir, "blocks.jsonl"), 0))
+	if checkTwoHourFiles(dir) == nil {
+		t.Fatal("accepted empty archive")
+	}
+}
+
 func TestLaneMissStopsOffer(t *testing.T) {
 	rows := make([]receipt, 1)
 	err := offer(t.Context(), nil, time.Now(), sustainedRate, []chan []byte{make(chan []byte, 1)}, rows)
@@ -59,7 +111,7 @@ func TestLaneMissStopsOffer(t *testing.T) {
 
 func TestSustainedRotation(t *testing.T) {
 	// Three representative lanes span all initial recipients. Exercise
-	// every generation reached in the thirty-minute profile, including
+	// every generation reached in the two-hour profile, including
 	// the last partial round, with exact previous-output heights.
 	raw, err := os.ReadFile("../../docs/protocol/testdata/native-v1/vectors.json")
 	must(t, err)
@@ -106,7 +158,7 @@ func TestSustainedRotation(t *testing.T) {
 		t.Fatal("signed uncommitted predecessor")
 	}
 	remaining := [3]uint64{share, share, share}
-	const generations = (198000 + sustainedLanes - 1) / sustainedLanes
+	const generations = (792000 + sustainedLanes - 1) / sustainedLanes
 	for generation := range generations {
 		h := int64(generation*2 + 1)
 		apply(h, txs)

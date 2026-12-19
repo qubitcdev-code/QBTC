@@ -6,6 +6,9 @@ networks with four equal validators and one non-signing observer. Keep FIFO
 ordering, the 128-input limit, transaction encoding, signed execution,
 issuance, fee splitting and all other validity rules unchanged.
 
+The [two-hour profile](qnr2-two-hour.md) uses the same workload with
+its own duration, resource budgets and independent manifest pin.
+
 ## Profile
 
 The earlier 100 TPS offer filled consecutive blocks. With 128 inputs,
@@ -73,7 +76,7 @@ payout wallets. Indices and slots are zero-based.
 
 [Issue 211](https://github.com/qubitcdev-code/QBTC/issues/211) adds a
 separate 1,800-second run. Keep the original 30-second smoke and
-300-second acceptance criteria. Only the long profile requires all of
+300-second acceptance criteria. The thirty-minute profile requires all of
 the following conditions.
 
 * Use FIFO on a new internal Docker bridge with four equal compact
@@ -147,7 +150,7 @@ python3 -B check_qnr2_sustained.py --seconds 1800 --compact-validators \
   --cold-restart --diagnostics ./sustained-1800
 ```
 
-The optional offline `--diagnostics` flag applies only to this profile.
+The optional offline `--diagnostics` flag applies to both long profiles.
 Run it on the same evidence after signature verification. It leaves the
 evidence, the live measurement and all pass criteria unchanged. Compare
 the result without its `diagnostics` field to the original `summary.json`.

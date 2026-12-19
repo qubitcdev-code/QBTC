@@ -12,6 +12,7 @@ import (
 const (
 	sustainedRate  = 110
 	sustainedLanes = 1024
+	twoHours       = 7200
 )
 
 // Both the live and offline callers must explicitly select the same
@@ -27,10 +28,25 @@ func (r *replay) selectSustained(seconds string) bool {
 		r.sustainedSeconds = 300
 	case "1800":
 		r.sustainedSeconds = 1800
+	case "7200":
+		r.sustainedSeconds = twoHours
 	default:
 		return false
 	}
 	return true
+}
+
+// Require an external manifest pin before replaying the two-hour archive.
+// The coordinator keeps this digest outside the driver's writable mount.
+func (r *replay) selectVerification(args []string, manifest []byte) bool {
+	if len(args) == 0 || !r.selectSustained(args[0]) {
+		return false
+	}
+	if r.sustainedSeconds != twoHours {
+		return len(args) == 1
+	}
+	pin := sha256.Sum256(manifest)
+	return len(args) == 2 && args[1] == hex.EncodeToString(pin[:])
 }
 
 func (r *replay) complete() bool {

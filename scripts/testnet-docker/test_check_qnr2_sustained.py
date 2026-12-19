@@ -339,8 +339,8 @@ class CompactInventory(unittest.TestCase):
             root = "f" * 64
             report = dict(height=99, app_hash=root)
 
-            def store(node, tip, size):
-                base = 33 if node < 4 else 1
+            def store(node, tip, size, first=33):
+                base = first if node < 4 else 1
                 sizes = dict.fromkeys(("state.db", "qnr2.db", "blockstore.db"), 4096)
                 sizes["cs.wal"] = size
                 if node == 4:
@@ -359,10 +359,10 @@ class CompactInventory(unittest.TestCase):
             cold = dict(stores=fresh, elapsed_ns=50_000_000_000, heights=[105]*5,
                         tails=[dict(tail) for _ in range(4)])
 
-            def verify(timeout=600):
+            def verify(timeout=600, two_hours=False):
                 (path / "cold.json").write_text(json.dumps(cold))
                 (path / "events.jsonl").write_text("".join(json.dumps(e)+"\n" for e in events))
-                return check_cold(path, report, timeout)
+                return check_cold(path, report, timeout, two_hours=two_hours)
 
             summary = verify()
             self.assertEqual(summary["stores"][2]["sealed_bytes_removed"], 3000)
@@ -390,6 +390,41 @@ class CompactInventory(unittest.TestCase):
             events[2]["elapsed"] = 900
             with self.assertRaisesRegex(ValueError, "cold observations"):
                 verify(1800)
+
+            cold["elapsed_ns"] = 7200 * 10**9
+            events[2].update(elapsed=7210, elapsed_ns=cold["elapsed_ns"])
+            self.assertEqual(verify(7200)["elapsed_ns"], cold["elapsed_ns"])
+            with self.assertRaisesRegex(ValueError, "cold progress"):
+                verify(1800)
+            with patch.dict(events[2], elapsed=7209.999), self.assertRaisesRegex(ValueError, "cold observations"):
+                verify(7200)
+            cold["elapsed_ns"] += 1
+            with self.assertRaisesRegex(ValueError, "cold progress"):
+                verify(7200)
+
+            # All four compact stores have advanced beyond the complete
+            # old archive. The observer still covers every previous hash.
+            fresh[:] = [store(i, 181 + i % 2, 4096, first=113) for i in range(5)]
+            cold["elapsed_ns"] = 900_000_000_000
+            events[2].update(elapsed=915, elapsed_ns=cold["elapsed_ns"], heights=[181] * 5)
+            cold["heights"] = events[2]["heights"]
+            for event, item in zip(events[3:], fresh):
+                event["result"] = f"durable={item['tip']} verified=99 root={root}"
+            with self.assertRaisesRegex((ValueError, RuntimeError), "wrong retained heights"):
+                verify(1800)
+            self.assertEqual(verify(7200, True)["stores"][0]["base"], 113)
+            for node, index in [(4, 100), (4, 120), (1, 0), (2, -1), (3, -1)]:
+                hashes = fresh[node]["hashes"]
+                old = hashes[index]
+                hashes[index] = "b" * 64
+                with self.subTest(node=node, index=index), self.assertRaisesRegex(
+                        (RuntimeError, ValueError), "hash mismatch|hash disagreement"):
+                    verify(7200, True)
+                hashes[index] = old
+            # An observer unable to bridge the gap cannot link the histories.
+            fresh[4] = store(4, 110, 4096)
+            with self.assertRaisesRegex((RuntimeError, ValueError), "wrong retained heights"):
+                verify(7200, True)
 
     def test_linked_inventory(self):
         with tempfile.TemporaryDirectory() as tmp:
