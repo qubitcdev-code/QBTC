@@ -72,6 +72,17 @@ func (h *nodeHome) openApplication(source string, fair bool) (*qledger.Applicati
 type checkpointOptions struct {
 	file, source, digest string
 	height               int64
+	paged                bool
+}
+
+func pagedOption(flags *flag.FlagSet, value *bool) {
+	flags.BoolFunc("paged", "select version 3 with permanent ID pages", func(v string) error {
+		if *value || v != "true" {
+			return errors.New("specify --paged once to select version 3")
+		}
+		*value = true
+		return nil
+	})
 }
 
 func pinOption(flags *flag.FlagSet, name, usage string, value *string) {
@@ -99,6 +110,7 @@ func snapshotCommand(ctx context.Context, args []string) error {
 	if args[0] == "restore" {
 		pinOption(flags, "snapshot-pin", "trusted snapshot SHA-256", &opts.digest)
 	} else {
+		pagedOption(flags, &opts.paged)
 		pinOption(flags, "source-pin", "previously restored application base SHA-256", &opts.source)
 	}
 	if err := flags.Parse(args[1:]); err != nil {
@@ -267,7 +279,11 @@ func (h *nodeHome) checkpoint(ctx context.Context, opts checkpointOptions) (r sn
 		return r, err
 	}
 	if !restore {
-		pin, err = a.ExportSnapshot(opts.file, successor)
+		export := a.ExportSnapshot
+		if opts.paged {
+			export = a.ExportPagedSnapshot
+		}
+		pin, err = export(opts.file, successor)
 		if err != nil {
 			return r, err
 		}

@@ -36,6 +36,13 @@ and close the application before writing JSON.
 
 ## Accounting
 
+The following formulas describe default v1/v2 exports. For
+[`--paged`](qnr2-paged-snapshot.md), add eight bytes of framing
+and charge 32 bytes per ID. Check the base limit separately from
+the total file limit. Also require a fitting permanent ID count.
+Report `max_permanent_ids`, per-row `fits_ids` and version 3
+for fitting rows. The selected format applies to the whole scan.
+
 Size the audited tip once. Work backwards using the exact committed
 rows. Undoing a transfer removes one permanent ID and its outputs,
 and restores its inputs. Undoing a reward claim removes one ID and

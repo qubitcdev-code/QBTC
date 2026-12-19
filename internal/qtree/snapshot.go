@@ -24,6 +24,16 @@ func RebuildSnapshot(db *bolt.DB, count int, scan snapshotScan, want digest) err
 	return w.build(count, scan, want)
 }
 
+// RebuildPagedSnapshot has the same staging and audit requirements as
+// RebuildSnapshot, with the larger budgets reserved for paged imports.
+func RebuildPagedSnapshot(db *bolt.DB, count int, scan snapshotScan, want digest) error {
+	if db == nil {
+		return corrupt
+	}
+	w := snapshotWriter{update: db.Update}
+	return w.buildWithLimits(count, scan, want, pagedLimits())
+}
+
 type snapshotRow struct {
 	key, value []byte
 }
@@ -34,6 +44,10 @@ type snapshotWriter struct {
 }
 
 func (w *snapshotWriter) build(count int, scan snapshotScan, want digest) error {
+	return w.buildWithLimits(count, scan, want, snapshotLimits{records: legacySnapshotRecords, rawBytes: 32 << 20})
+}
+
+func (w *snapshotWriter) buildWithLimits(count int, scan snapshotScan, want digest, limits snapshotLimits) error {
 	if err := w.update(func(tx *bolt.Tx) error {
 		if k, _ := tx.Cursor().First(); k != nil {
 			return corrupt
@@ -47,12 +61,7 @@ func (w *snapshotWriter) build(count int, scan snapshotScan, want digest) error 
 		return err
 	}
 
-	remaining := 32 << 20
-	leaves, err := snapshotLeaves(count, scan, func(k, v []byte) error {
-		if len(k) > remaining || len(v) > remaining-len(k) {
-			return corrupt
-		}
-		remaining -= len(k) + len(v)
+	leaves, err := limits.leaves(count, scan, func(k, v []byte) error {
 		// The scanner may reuse either buffer before the transaction commits.
 		return w.add(records, bytes.Clone(k), bytes.Clone(v))
 	})

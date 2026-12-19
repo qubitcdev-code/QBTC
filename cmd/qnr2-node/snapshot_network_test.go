@@ -99,7 +99,7 @@ func recoverCompact(t *testing.T, bin, wallet, root string, manifest []byte, nex
 	}
 	newer := call(true, "snapshot", compact, file+".newer", h+1, "--source-pin", pin)
 	reference := call(true, "snapshot", compact, file+".reference", h+1)
-	checkWindow := func(home string, exports []snapshotReport, extra ...string) {
+	checkWindow := func(home string, version int, exports []snapshotReport, extra ...string) {
 		t.Helper()
 		args := []string{"snapshot-window", "--experimental", "--home", home,
 			"--manifest-pin", fmt.Sprintf("%x", sha256.Sum256(manifest)), "--height", strconv.FormatInt(h, 10)}
@@ -114,14 +114,29 @@ func recoverCompact(t *testing.T, bin, wallet, root string, manifest []byte, nex
 		for _, exported := range exports {
 			row := w.Rows[exported.Height-h]
 			if row.Height != exported.Height || row.RequiredBytes != exported.Bytes ||
-				row.AppHash != exported.Root || row.ResultsHash != exported.Results || row.Version != 1 {
+				row.AppHash != exported.Root || row.ResultsHash != exported.Results || row.Version != version {
 				t.Fatal("window differs from export", row, exported)
+			}
+			if version == 3 && (w.MaxIDs != 2097152 || row.FitsIDs == nil || !*row.FitsIDs) ||
+				version == 1 && (w.MaxIDs != 0 || row.FitsIDs != nil) {
+				t.Fatal("unexpected ID budget", w.MaxIDs, row.FitsIDs)
 			}
 		}
 	}
-	checkWindow(archive, []snapshotReport{source})
-	checkWindow(compact, []snapshotReport{local, reference})
-	checkWindow(compact, []snapshotReport{candidate, newer}, "--source-pin", pin)
+	checkWindow(archive, 1, []snapshotReport{source})
+	checkWindow(compact, 1, []snapshotReport{local, reference})
+	checkWindow(compact, 1, []snapshotReport{candidate, newer}, "--source-pin", pin)
+	pagedFile := file + ".paged"
+	paged := call(true, "snapshot", archive, pagedFile, h, "--paged")
+	checkWindow(archive, 3, []snapshotReport{paged}, "--paged")
+	restored := call(true, "restore", compact, pagedFile, h, "--snapshot-pin", paged.SHA)
+	checkProfile(filepath.Join(compact, "data", "qnr2-"+paged.SHA+".db"), sha256.Sum256(read(pagedFile)), false)
+	repeated := call(true, "snapshot", compact, pagedFile+".again", h, "--paged", "--source-pin", paged.SHA)
+	back := call(true, "snapshot", compact, pagedFile+".legacy", h+1, "--source-pin", paged.SHA)
+	if paged.SHA == pin || repeated.SHA != paged.SHA || !equalTip(candidate, restored) || back.SHA != reference.SHA {
+		t.Fatal("paged recovery changed the execution or default format")
+	}
+	checkWindow(compact, 3, []snapshotReport{restored, repeated}, "--source-pin", paged.SHA, "--paged")
 	if !equalTip(newer, reference) || newer.SHA != reference.SHA {
 		t.Fatal("re-export disagrees with journal")
 	}

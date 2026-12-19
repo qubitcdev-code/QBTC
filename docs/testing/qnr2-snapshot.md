@@ -1,5 +1,8 @@
 # Offline QNR2 application checkpoints
 
+These examples use default v1/v2 exports. For a larger permanent
+ID set, see [explicit v3 export](qnr2-paged-snapshot.md).
+
 Before exporting, [measure the retained window](qnr2-snapshot-window.md)
 on a stopped home to check the exact file size and live coin limits at
 each candidate height.

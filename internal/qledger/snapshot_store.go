@@ -2,7 +2,6 @@ package qledger
 
 import (
 	"bytes"
-	"crypto/sha256"
 	"io"
 	"os"
 	"path/filepath"
@@ -36,6 +35,18 @@ func readSnapshotInput(path string, limit int64) ([]byte, error) {
 	if err != nil || !os.SameFile(info, st) || st.Size() != info.Size() {
 		return nil, errSnapshot
 	}
+	// A legacy file must never trigger the larger allocation. Establish
+	// the bounded v3 envelope before reading beyond the legacy budget.
+	if info.Size() > maxSnapshotSize {
+		var head [pagedPrefixSize]byte
+		if _, err := f.ReadAt(head[:], 0); err != nil {
+			return nil, errSnapshot
+		}
+		base, ids, err := pagedLayout(head[:])
+		if err != nil || int64(base+ids*32) != info.Size() {
+			return nil, errSnapshot
+		}
+	}
 	raw := make([]byte, int(info.Size()))
 	if _, err = io.ReadFull(f, raw); err != nil {
 		return nil, errSnapshot
@@ -48,7 +59,7 @@ func readSnapshotInput(path string, limit int64) ([]byte, error) {
 }
 
 func loadSnapshotFile(path string, manifest []byte, pin utxo.Hash, collectCoins bool) (*snapshotData, State, []byte, error) {
-	raw, err := readSnapshotInput(path, maxSnapshotSize)
+	raw, err := readSnapshotInput(path, maxPagedSize)
 	if err != nil {
 		return nil, State{}, nil, err
 	}
@@ -65,7 +76,7 @@ func loadSnapshotFile(path string, manifest []byte, pin utxo.Hash, collectCoins 
 // original manifest so spent genesis coins cannot reappear.
 func (s *snapshotData) rebuild(db *bolt.DB, genesis State) (checkpoint, error) {
 	var zero checkpoint
-	n, err := snapshotRecordCount(s.leaves)
+	n, err := s.recordCount()
 	if err != nil {
 		return checkpoint{}, err
 	}
@@ -84,9 +95,11 @@ func (s *snapshotData) rebuild(db *bolt.DB, genesis State) (checkpoint, error) {
 	if err != nil {
 		return checkpoint{}, err
 	}
-	err = qtree.RebuildSnapshot(db, n, func(visit func([]byte, []byte) error) error {
-		return walkSnapshot(s.leaves, visit)
-	}, s.base.root)
+	rebuild := qtree.RebuildSnapshot
+	if len(s.pages) > 0 {
+		rebuild = qtree.RebuildPagedSnapshot
+	}
+	err = rebuild(db, n, s.walk, s.base.root)
 	if err == qtree.ErrSnapshotRoot {
 		return checkpoint{}, errSnapshot
 	}
@@ -156,12 +169,16 @@ func publishSnapshot(path string, build func(string) error) error {
 }
 
 func writeSnapshotFile(path string, raw []byte) error {
+	return (snapshotParts{base: raw}).publish(path)
+}
+
+func (p snapshotParts) publish(path string) error {
 	return publishSnapshot(path, func(tmp string) error {
 		f, err := os.OpenFile(tmp, os.O_WRONLY, 0600)
 		if err != nil {
 			return err
 		}
-		if _, err = f.Write(raw); err == nil {
+		if err = p.write(f); err == nil {
 			err = f.Sync()
 		}
 		closeErr := f.Close()
@@ -180,6 +197,10 @@ func RestoreSnapshot(path string, engineGenesis []byte, file string, pin utxo.Ha
 		return err
 	}
 	s, g, raw, err := loadSnapshotFile(file, manifest, pin, false)
+	if err != nil {
+		return err
+	}
+	parts, err := splitSnapshot(raw)
 	if err != nil {
 		return err
 	}
@@ -202,14 +223,16 @@ func RestoreSnapshot(path string, engineGenesis []byte, file string, pin utxo.Ha
 					{decisions, heightKey(0), zero.root[:]},
 					{journal, k, s.base.row},
 					{decisions, k, s.decision},
-					{snapshotBucket, snapshotKey, raw},
 				} {
 					if err := tx.Bucket(row.bucket).Put(row.key, row.value); err != nil {
 						return err
 					}
 				}
-				return nil
+				return parts.store(tx.Bucket(snapshotBucket))
 			})
+		}
+		if err == nil {
+			err = db.View(func(tx *bolt.Tx) error { return verifyProfile(tx, pin) })
 		}
 		if err == nil {
 			err = db.Sync()
@@ -251,19 +274,11 @@ func (a *Application) SnapshotSuccessor() *types.SignedHeader {
 }
 
 func storedSnapshot(tx *bolt.Tx, manifest []byte, pin utxo.Hash, g State) (*snapshotData, error) {
-	b := tx.Bucket(snapshotBucket)
-	if b == nil {
-		return nil, errSnapshot
+	p, err := storedParts(tx.Bucket(snapshotBucket))
+	if err != nil {
+		return nil, err
 	}
-	c := b.Cursor()
-	k, v := c.First()
-	if !bytes.Equal(k, snapshotKey) {
-		return nil, errSnapshot
-	}
-	if k, _ = c.Next(); k != nil {
-		return nil, errSnapshot
-	}
-	return decodeSnapshot(v, manifest, pin, g, false)
+	return p.decode(manifest, pin, g, false)
 }
 
 func verifyProfile(tx *bolt.Tx, pin utxo.Hash) error {
@@ -274,11 +289,8 @@ func verifyProfile(tx *bolt.Tx, pin utxo.Hash) error {
 		}
 		return nil
 	}
-	if b == nil {
-		return errSnapshot
-	}
-	raw := b.Get(snapshotKey)
-	if len(raw) == 0 || len(raw) > maxSnapshotSize || sha256.Sum256(raw) != pin {
+	p, err := storedParts(b)
+	if err != nil || p.digest() != pin {
 		return errSnapshot
 	}
 	return nil

@@ -42,6 +42,10 @@ counts the tip once and reverses the suffix in memory.
 
 ## Read the result
 
+The fields below describe default v1/v2 selection. Add `--paged`
+to measure the [v3 page budget](qnr2-paged-snapshot.md) and repeat
+that option on export. The two reports can select different heights.
+
 Use the JSON only after a successful exit. Verify `chain_id`,
 `manifest_sha256` and `tip`. The rows cover every height from
 `first` through T - 1, in ascending order. T needs a later signed

@@ -82,3 +82,81 @@ func TestSnapshotRootRejectsIncompleteInput(t *testing.T) {
 		})
 	}
 }
+
+func TestPagedSnapshotLimits(t *testing.T) {
+	const maxRecords = 262144 + 64*32768
+	limits := pagedLimits()
+	if limits.records != maxRecords || limits.rawBytes != (32<<20)+64*32768*34 {
+		t.Fatal("wrong paged record budgets", limits)
+	}
+	unreachable := func(func([]byte, []byte) error) error {
+		t.Fatal("visited a source outside the paged record limit")
+		return nil
+	}
+	if root, err := PagedSnapshotRoot(maxRecords+1, unreachable); err == nil || root != (digest{}) {
+		t.Fatal("accepted oversized count")
+	}
+	db := open(t, filepath.Join(t.TempDir(), "oversized"))
+	if err := RebuildPagedSnapshot(db, maxRecords+1, unreachable, empty); err == nil {
+		t.Fatal("rebuilt oversized count")
+	}
+	requireIncomplete(t, db)
+
+	// Scale both budgets down to three records of 4, 5 and 6 bytes.
+	// Both readers must include key bytes and accumulate across visits.
+	scan := scanTestRows(3)
+	want, err := SnapshotRoot(3, scan)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, l := range []snapshotLimits{{3, 15}, {3, 14}, {2, 15}} {
+		db := open(t, filepath.Join(t.TempDir(), "candidate"))
+		w := snapshotWriter{update: db.Update}
+		root, readErr := l.root(3, scan)
+		writeErr := w.buildWithLimits(3, scan, want, l)
+		if l.records == 3 && l.rawBytes == 15 {
+			if readErr != nil || writeErr != nil || root != want {
+				t.Fatal("rejected inclusive limits", root, readErr, writeErr)
+			}
+		} else {
+			if readErr == nil || writeErr == nil || root != (digest{}) {
+				t.Fatal("accepted oversized input", l)
+			}
+			requireIncomplete(t, db)
+		}
+	}
+}
+
+func TestPagedSnapshotRebuild(t *testing.T) {
+	const count = snapshotBatchSize + 1
+	scan := scanTestRows(count)
+	want, err := SnapshotRoot(count, scan)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := PagedSnapshotRoot(count, scan); err != nil || got != want {
+		t.Fatal("paged commitment differs", got, err)
+	}
+	db := open(t, filepath.Join(t.TempDir(), "tree"))
+	if err := RebuildPagedSnapshot(db, count, scan, want); err != nil {
+		t.Fatal(err)
+	}
+	if err := RebuildPagedSnapshot(db, count, scan, want); err == nil {
+		t.Fatal("reused a populated database")
+	}
+	if err := db.View(func(tx *bolt.Tx) error {
+		got, err := Audit(tx)
+		if err != nil || got != want {
+			return errors.New("paged rebuild failed audit")
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	bad := open(t, filepath.Join(t.TempDir(), "partial"))
+	want[0] ^= 1
+	if err := RebuildPagedSnapshot(bad, count, scan, want); !errors.Is(err, ErrSnapshotRoot) {
+		t.Fatal("expected root mismatch", err)
+	}
+	requireIncomplete(t, bad)
+}

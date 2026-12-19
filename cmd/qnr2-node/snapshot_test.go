@@ -56,6 +56,15 @@ func TestSnapshotWindowRejectsUnverifiedSources(t *testing.T) {
 	}
 	reject(t.Context(), append(args, "--file", "unwanted"), "flag provided but not defined")
 	reject(t.Context(), append(args, "--snapshot-pin", pin), "flag provided but not defined")
+	for _, opts := range [][]string{{"--paged", "--paged"}, {"--paged=false"}} {
+		reject(t.Context(), append(args, opts...), "specify --paged")
+		if err := snapshotCommand(t.Context(), append([]string{"snapshot"}, opts...)); err == nil || !strings.Contains(err.Error(), "specify --paged") {
+			t.Fatal("accepted invalid export selection", err)
+		}
+	}
+	if err := snapshotCommand(t.Context(), []string{"restore", "--paged"}); err == nil || !strings.Contains(err.Error(), "flag provided but not defined") {
+		t.Fatal("accepted export option on restore", err)
+	}
 	reject(t.Context(), append(args, "--source-pin", "bad"), "SHA-256")
 	other := strings.Repeat("ab", 32)
 	reject(t.Context(), append(args[:4:4], other, "--height", "1"), "unexpected manifest pin")

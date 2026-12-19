@@ -18,9 +18,10 @@ database. Normal edits continue to use the incremental algorithm.
 3. Check the record count against the framed payload before allocating
    leaves. Traverse in strict key order across all batch boundaries.
    Write at most 4,096 records per transaction. Each record contributes
-   two 32-byte digests to a sort over the entire input. The tree builder
-   caps this array at 64 MiB. The full snapshot still has its separate
-   32 MiB file limit, including the header and certificate.
+   two 32-byte digests to a sort over the entire input. Default snapshots
+   cap this array at 64 MiB and the file at 32 MiB. The optional
+   [paged format](qnr2-paged-snapshot.md) uses a separate bounded
+   reconstruction profile. All three formats use the same tree layout.
 4. Reconstruct the canonical tree from sorted leaf paths. Visit children
    before their parent. Address each node by the existing incoming edge,
    using zero bits for the root and the parent branch depth plus one

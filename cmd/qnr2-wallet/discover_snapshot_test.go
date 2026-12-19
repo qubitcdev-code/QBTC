@@ -6,9 +6,11 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"testing"
 	"time"
 
@@ -113,6 +115,55 @@ func TestDiscoverSignedSnapshot(t *testing.T) {
 	if len(totals) != 2 || totals[grant.Owner].String() != "1701" || !totals[unclaimed].IsZero() {
 		t.Fatal("unexpected independent scan", totals)
 	}
+
+	t.Run("Paged", func(t *testing.T) {
+		paged := filepath.Join(dir, "paged.snap")
+		v3, err := app.ExportPagedSnapshot(paged, &successor)
+		must(t, err)
+		legacy := snapshotSource{path: file, pin: hex.EncodeToString(pin[:])}
+		current := snapshotSource{path: paged, pin: hex.EncodeToString(v3[:])}
+		// Reopen the same wallet for every page. Both files certify the
+		// same block, so only the exact file pin distinguishes the cursors.
+		init := true
+		read := func(src snapshotSource, req request, foreign string) ownerPage {
+			t.Helper()
+			w, err := openWallet(observer, path, fmt.Sprintf("%x", sha256.Sum256(manifest)), filepath.Join(dir, "paged-state"), init, src)
+			must(t, err)
+			init = false
+			defer w.Close()
+			if foreign != "" {
+				wrong := req
+				wrong.Cursor = foreign
+				if _, err := w.execute(t.Context(), wrong); !errors.Is(err, errRequest) {
+					t.Fatal("accepted a continuation from the other format", err)
+				}
+			}
+			out, err := w.execute(t.Context(), req)
+			must(t, err)
+			p := out.(ownerPage)
+			if !p.Historical || p.SnapshotSHA256 != src.pin || p.Owner != req.Owner || p.checkpoint != checkpointOf(&successor) {
+				t.Fatal("incorrect snapshot identity", p)
+			}
+			return p
+		}
+		for owner, count := range map[utxo.Hash]int{grant.Owner: 18, state.Validators()[1].Owner: 1, unclaimed: 0} {
+			left := request{Method: "discover", Owner: fmt.Sprintf("%x", owner), MinHeight: "3"}
+			right := left
+			for offset := 0; offset < max(1, count); offset += 16 {
+				x, y := read(legacy, left, right.Cursor), read(current, right, left.Cursor)
+				left.Cursor, right.Cursor = x.NextCursor, y.NextCursor
+				more := offset+16 < count
+				if (left.Cursor != "") != more || (right.Cursor != "") != more || more && left.Cursor == right.Cursor {
+					t.Fatal("incorrect file-specific continuation")
+				}
+				x.NextCursor, y.NextCursor, x.SnapshotSHA256, y.SnapshotSHA256 = "", "", "", ""
+				if !reflect.DeepEqual(x, y) || x.Offset != offset || x.TotalOutputs != count || x.Coins == nil ||
+					len(x.Coins) != min(16, count-offset) || x.TotalAtoms != totals[owner].String() || x.TotalQBTC != totals[owner].QBTCString() {
+					t.Fatal("owner pages differ across formats", x, y)
+				}
+			}
+		}
+	})
 
 	// Opening and reopening historical discovery must not require scratch
 	// storage. The separate durable wallet checkpoint remains writable.

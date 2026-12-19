@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from unittest.mock import call, patch
 
-from qnr2_checkpoint import check_money, check_window, cleanup, compare, inspect_export
+from qnr2_checkpoint import check_money, check_window, cleanup, compare, compare_formats, inspect_export, measure_window
 
 
 class CheckpointTest(unittest.TestCase):
@@ -24,7 +24,8 @@ class CheckpointTest(unittest.TestCase):
         args = ("pin", 3, [4, 4, 5], exports)
         check_window(window, *args)
         for name, value in [("rows", rows[::-1]), ("max_live_coins", 262144), ("manifest_sha256", "wrong"),
-                            ("latest_fitting_height", None), ("tip", 7)]:
+                            ("latest_fitting_height", None), ("tip", 7), ("max_permanent_ids", 2097152),
+                            ("rows", [dict(rows[0], fits_ids=True), *rows[1:]])]:
             with self.subTest(name=name), self.assertRaises(RuntimeError):
                 check_window({**window, name: value}, *args)
         for key in ("records", "journal_bytes", "certificate_bytes", "live_coins", "fits_coins",
@@ -34,6 +35,61 @@ class CheckpointTest(unittest.TestCase):
         for key in ("app_hash", "results_hash", "snapshot_bytes"):
             with self.subTest(key=key), self.assertRaises(RuntimeError):
                 check_window(window, *args[:-1], [exports[0], {**exports[1], key: 0}])
+
+    def test_paged_window_checks_id_budget_and_compact_encoding(self):
+        row = dict(height=3, app_hash="h", results_hash="r", live_coins=50, permanent_ids=50, records=101,
+                   certificate_bytes=13908, journal_bytes=224, required_bytes=21025, snapshot_version=3,
+                   fits_bytes=True, fits_coins=True, fits_ids=True)
+        window = dict(manifest_sha256="pin", chain_id="test", tip=4, latest_fitting_height=3, rows=[row],
+                      max_snapshot_bytes=96 << 20, max_live_coins=262143, max_permanent_ids=2097152)
+        export = dict(chain_id="test", tip=4, height=3, app_hash="h", results_hash="r", snapshot_bytes=21025)
+        args = ("pin", 3, [], [export])
+        check_window(window, *args, paged=True)
+        for change in (dict(max_permanent_ids=2097151), dict(max_snapshot_bytes=32 << 20),
+                       dict(rows=[dict(row, fits_ids=False)]), dict(rows=[dict(row, snapshot_version=1)]),
+                       dict(rows=[dict(row, required_bytes=21117)])):
+            with self.subTest(change=change), self.assertRaises(RuntimeError):
+                check_window(dict(window, **change), *args, paged=True)
+        with tempfile.TemporaryDirectory() as work:
+            home = Path(work) / "home"
+            for folder in ("config", "data/state.db", "data/blockstore.db", "validator"):
+                (home / folder).mkdir(parents=True)
+            for file in ("config/genesis.json", "qnr2.json", "data/qnr2-base.db", "data/qnr2.db"):
+                (home / file).write_bytes(b"fixture")
+
+            def staged(*command):
+                self.assertIn("snapshot-window", command)
+                self.assertIn("--network=none", command)
+                self.assertEqual(command.count("--paged"), 1)
+                self.assertEqual(command[command.index("--source-pin") + 1], "base")
+                self.assertEqual(command.count("-v"), 1)
+                mounted = Path(command[command.index("-v") + 1].removesuffix(":/home"))
+                self.assertTrue((mounted / "data/qnr2-base.db").exists())
+                self.assertFalse((mounted / "data/qnr2.db").exists())
+                self.assertFalse((mounted / "validator").exists())
+                return json.dumps(window)
+
+            with patch("qnr2_checkpoint.docker", side_effect=staged):
+                self.assertEqual(measure_window("image", [], home, *args, source="base", paged=True), window)
+
+    def test_paged_file_preserves_default_fields_and_every_id(self):
+        row = dict(chain_id="test", height=13, app_hash="a", results_hash="b")
+        ids = [n.to_bytes(32, "big") for n in range(100)]
+        body = b"same execution"
+        v1 = b"QNR2/SNAPSHOT/1\0" + body + b"".join(b"I" + i + b"\x01" for i in ids)
+        v3 = (b"QNR2/SNAPSHOT/3\0" + (24 + len(body)).to_bytes(4, "little") +
+              (100).to_bytes(4, "little") + body + b"".join(ids))
+        compare_formats(row, row, v1, v3)
+        for field in row:
+            with self.subTest(field=field), self.assertRaises(RuntimeError):
+                compare_formats(row, dict(row, **{field: None}), v1, v3)
+        for offset in (14, 16, 20, 24, len(v3) - 1):
+            bad = bytearray(v3)
+            bad[offset] ^= 1
+            with self.subTest(offset=offset), self.assertRaises(RuntimeError):
+                compare_formats(row, row, v1, bytes(bad))
+        with self.assertRaises(RuntimeError):
+            compare_formats(row, row, v3, v3)
 
     def test_read_only_inspection_uses_public_inputs_and_execution_height(self):
         with tempfile.TemporaryDirectory() as work:
@@ -74,6 +130,17 @@ class CheckpointTest(unittest.TestCase):
                     command.return_value = json.dumps(bad)
                     with self.assertRaisesRegex(RuntimeError, "wrong inspection"):
                         inspect_export(*args)
+                paged = dict(seen, snapshot_version=3, max_snapshot_bytes=96 << 20, remaining_bytes=(96 << 20) - 8,
+                             max_permanent_ids=2097152, remaining_permanent_ids=2097052, id_pages=1)
+                command.return_value = json.dumps(paged)
+                self.assertEqual(inspect_export(*args, paged=True), paged)
+                self.assertNotIn("--paged", command.call_args.args)
+                with self.assertRaisesRegex(RuntimeError, "wrong inspection fields"):
+                    inspect_export(*args)
+                for key in ("remaining_permanent_ids", "max_permanent_ids", "id_pages", "remaining_bytes"):
+                    command.return_value = json.dumps(dict(paged, **{key: 0}))
+                    with self.subTest(key=key), self.assertRaisesRegex(RuntimeError, "wrong inspection " + key):
+                        inspect_export(*args, paged=True)
                 command.return_value = json.dumps(seen)
                 path.write_bytes(b"modified")
                 with self.assertRaisesRegex(RuntimeError, "changed inspection inputs"):
