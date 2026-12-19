@@ -77,6 +77,11 @@ func newFollowFixture(t *testing.T, height int64) *followFixture {
 
 func timedFollowFixture(t *testing.T, height int64, age time.Duration) *followFixture {
 	t.Helper()
+	return followTimeline(t, height, age, age > time.Minute)
+}
+
+func followTimeline(t *testing.T, height int64, age time.Duration, longHalt bool) *followFixture {
+	t.Helper()
 	ctx, dir := t.Context(), t.TempDir()
 	m := pagedManifest(t)
 	binary.LittleEndian.PutUint64(m[36:44], uint64(time.Now().Add(-age).Unix()))
@@ -142,7 +147,7 @@ func timedFollowFixture(t *testing.T, height int64, age time.Duration) *followFi
 		delay := 50 * time.Millisecond
 		if h == 1 {
 			delay = time.Second // Earn enough in block 2 for the claim in block 3.
-		} else if h == 2 && age > time.Minute {
+		} else if h == 2 && longHalt {
 			delay = age - 8*time.Second // A long halt after snapshot export.
 		}
 		signed := walletDecision(t, doc, &b.Header, parts.Header(), b.Time.Add(delay))
