@@ -34,11 +34,15 @@ func InitPaths(tx *bolt.Tx) error {
 }
 
 type nodeIndex struct {
-	bucket *bolt.Bucket
-	byPath bool
+	resident *Resident
+	bucket   *bolt.Bucket
+	byPath   bool
 }
 
 func openIndex(tx *bolt.Tx) (digest, nodeIndex, error) {
+	if tx == nil || tx.DB() == nil {
+		return digest{}, nodeIndex{}, corrupt
+	}
 	m, data := tx.Bucket(meta), tx.Bucket(records)
 	old, current := tx.Bucket(nodes), tx.Bucket(paths)
 	if m == nil && data == nil && old == nil && current == nil {
@@ -74,6 +78,9 @@ func incoming(path digest, bits int) string {
 }
 
 func (idx nodeIndex) lookup(id, path digest, bits int) []byte {
+	if idx.resident != nil {
+		return idx.resident.encoded(id, new([98]byte))
+	}
 	if idx.byPath {
 		return idx.bucket.Get([]byte(incoming(path, bits)))
 	}

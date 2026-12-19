@@ -164,7 +164,7 @@ func (r *replay) measure(dir, keys, subnet string, rate, seconds int) (report []
 						rows[i].Status = "unsent"
 					}
 				}
-				failure = errors.Join(failure, writeReceipts(dir, rows, rate, seconds, time.Since(start)))
+				failure = errors.Join(failure, writeReceipts(dir, rows, rate, seconds, time.Since(start), r.db.ResidentIndex()))
 			}
 		}
 	}()
@@ -214,7 +214,7 @@ func (r *replay) measure(dir, keys, subnet string, rate, seconds int) (report []
 				}
 				<-done
 				saved = true
-				if err = writeReceipts(dir, rows, rate, seconds, time.Since(start)); err != nil {
+				if err = writeReceipts(dir, rows, rate, seconds, time.Since(start), r.db.ResidentIndex()); err != nil {
 					return nil, err
 				}
 				for _, row := range rows {
@@ -270,7 +270,7 @@ func (r *replay) measure(dir, keys, subnet string, rate, seconds int) (report []
 	}
 }
 
-func writeReceipts(dir string, rows []receipt, rate, seconds int, elapsed time.Duration) error {
+func writeReceipts(dir string, rows []receipt, rate, seconds int, elapsed time.Duration, resident bool) error {
 	f, err := os.OpenFile(filepath.Join(dir, "transactions.jsonl"), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 	if err != nil {
 		return err
@@ -285,7 +285,11 @@ func writeReceipts(dir string, rows []receipt, rate, seconds int, elapsed time.D
 	if err = f.Close(); err != nil {
 		return err
 	}
-	data, err := json.Marshal(map[string]int64{"rate": int64(rate), "seconds": int64(seconds), "elapsed_us": elapsed.Microseconds()})
+	metadata := map[string]any{"rate": rate, "seconds": seconds, "elapsed_us": elapsed.Microseconds()}
+	if resident {
+		metadata["resident_index"] = true
+	}
+	data, err := json.Marshal(metadata)
 	if err != nil {
 		return err
 	}

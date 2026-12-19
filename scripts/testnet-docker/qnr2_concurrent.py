@@ -187,6 +187,9 @@ def restart_compact(nodes, homes, inventory, evidence, reserve, audit, event=Non
 
 def run(args, work):
     sustained = getattr(args, "sustain", False)
+    resident = getattr(args, "resident_index", False)
+    require(not resident or sustained, "resident index requires a sustained workload")
+    profile = {"resident_index": True} if resident else {}
     compact = getattr(args, "compact_validators", False)
     cold = getattr(args, "cold_restart", False)
     long_run = args.seconds == LONG_SECONDS
@@ -275,6 +278,7 @@ def run(args, work):
         docker("run", "--rm", *common, *scratch(), "--network=none", "-v", f"{work}:/work",
                tag, "/node", "init", "--experimental", "--root", "/work/homes",
                *(["--compact-validators"] if compact else []),
+               *(["--resident-index"] if resident else []),
                "--bench-grants", LANES if sustained else args.rate * args.seconds)
         pin = digest(wallet / "manifest.bin")
         shutil.copyfile(wallet / "manifest.bin", evidence / "manifest.bin")
@@ -293,14 +297,15 @@ def run(args, work):
         preflight = dict(nodes=nodes, free_bytes=free_bytes[0], available_bytes=available[0]) if long_run else {}
         event("ready", heights=current, duration=args.seconds, rate=args.rate, policy=args.policy, **preflight,
               validators=validators, node_sha256=digest(image / "node"), load_sha256=digest(image / "load"),
-              manifest_sha256=pin, compact_validators=compact, cold_restart=cold)
+              manifest_sha256=pin, compact_validators=compact, cold_restart=cold, **profile)
         print("Pinned manifest SHA-256", pin, flush=True)
         sample("before")
         driver = tag + "-load"
+        mode = "sustain-resident" if resident else "sustain" if sustained else "bench"
         deadline = time.monotonic() + args.seconds + 360
         docker("run", "-d", *common, *scratch(), "--network", tag, "--name", driver, "-v", f"{evidence}:/out",
                "-v", f"{wallet}:/keys:ro", tag, "/load",
-               "sustain" if sustained else "bench", "/out", "/keys", SUBNET,
+               mode, "/out", "/keys", SUBNET,
                *([] if sustained else [args.rate]), args.seconds)
         started = None
 
@@ -319,7 +324,7 @@ def run(args, work):
             if started is None and (evidence / "started").exists():
                 started = now
                 next_sample = now
-                event("load", rate=args.rate, seconds=args.seconds, policy=args.policy)
+                event("load", rate=args.rate, seconds=args.seconds, policy=args.policy, **profile)
             if sustained and not stopped and (evidence / "collected").exists():
                 # Collection ends the RPC phase. The private ledger audit
                 # replays the entire journal and has a separate deadline.
@@ -351,7 +356,8 @@ def run(args, work):
             offline(tag, "/load", "verify", "/out")
         report = json.loads((evidence / "report.json").read_text())
         benchmark = json.loads((evidence / "benchmark.json").read_text())
-        require(benchmark["rate"] == args.rate and benchmark["seconds"] == args.seconds,
+        require(benchmark["rate"] == args.rate and benchmark["seconds"] == args.seconds and
+                benchmark.get("resident_index", False) is resident,
                 "wrong workload profile")
 
         def audit(i, kind):
@@ -361,9 +367,10 @@ def run(args, work):
                 data = home / "data"
                 item = json.loads(offline("-v", f"{data}:/data:ro", tag, "/load", "history", "/data"))
                 item["bytes"] = allocation(data, active=False)
-            result = offline("-v", f"{home}/data:/data", tag, "/load", "replica", "/out", "/data/qnr2.db")
+            replica = "replica-resident" if resident else "replica"
+            result = offline("-v", f"{home}/data:/data", tag, "/load", replica, "/out", "/data/qnr2.db")
             check_replica(result, report)
-            event(kind, node=i, result=result)
+            event(kind, node=i, result=result, **profile)
             return item
 
         inventory = [audit(i, "replica") for i in range(5)]
@@ -374,12 +381,12 @@ def run(args, work):
             if long_run:
                 reserve()
                 event("limits", min_free_bytes=min(free_bytes), min_available_bytes=min(available))
-            metrics = sustained_check(evidence, args.seconds, compact=True, cold=cold)
+            metrics = sustained_check(evidence, args.seconds, compact=True, cold=cold, **profile)
         else:
-            metrics = sustained_check(evidence, args.seconds) if sustained else check(evidence)
+            metrics = sustained_check(evidence, args.seconds, **profile) if sustained else check(evidence)
         summary = {"rate": args.rate, "seconds": args.seconds, "policy": args.policy,
                    "height": report["height"], "app_hash": report["app_hash"],
-                   "resources": summarize(samples)}
+                   "resources": summarize(samples), **profile}
         if sustained:
             reserve()
             summary.update(manifest_sha256=pin, min_free_bytes=min(free_bytes))
@@ -406,6 +413,8 @@ def main():
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--rate", type=int, choices=(10, 50, 100))
     mode.add_argument("--sustain", action="store_true", help="measure signed execution at 110 offered TPS")
+    parser.add_argument("--resident-index", action="store_true",
+                        help="use a resident node index on all five homes and the sustained live driver")
     parser.add_argument("--seconds", type=int, default=30, choices=(5, 30, 300, LONG_SECONDS))
     parser.add_argument("--compact-validators", action="store_true",
                         help="use pruned validators for a full sustained test")
@@ -413,6 +422,8 @@ def main():
                         help="restart and audit all compact-profile nodes after the benchmark")
     parser.add_argument("--policy", choices=("fifo", "fair"), default="fifo")
     args = parser.parse_args()
+    if args.resident_index and not args.sustain:
+        parser.error("--resident-index requires --sustain")
     if args.cold_restart and not args.compact_validators:
         parser.error("--cold-restart requires --compact-validators")
     if args.seconds == LONG_SECONDS and not (args.sustain and args.compact_validators and args.cold_restart):

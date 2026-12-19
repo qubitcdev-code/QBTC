@@ -7,7 +7,6 @@ import (
 
 	abci "github.com/cometbft/cometbft/abci/types"
 	utxo "github.com/qubitcdev-code/QBTC"
-	"github.com/qubitcdev-code/QBTC/internal/qtree"
 	bolt "go.etcd.io/bbolt"
 )
 
@@ -23,15 +22,13 @@ func fingerprint(req utxo.Hash, row []byte) []byte {
 func (a *Application) loadIndex(tx *bolt.Tx) error {
 	j := tx.Bucket(journal)
 	a.genesis = utxo.Hash(j.Get(heightKey(0))[:32])
-	idx := tx.Bucket(decisions)
-	if idx == nil {
-		if a.store.tip.state.height != 0 {
-			return errStore
-		}
-		return nil
+	// Store recovery has already validated every decision. Only a
+	// genesis store may become an application without an index.
+	if !a.store.hasDecisions && a.store.tip.state.height != 0 {
+		return errStore
 	}
-	a.initialized = true
-	return validateIndex(tx, a.store.base, a.store.tip.state.height)
+	a.initialized = a.store.hasDecisions
+	return nil
 }
 
 func validateIndex(tx *bolt.Tx, base, tip int64) error {
@@ -191,7 +188,7 @@ func (a *Application) FinalizeBlock(_ context.Context, r *abci.RequestFinalizeBl
 	if err != nil {
 		return nil, a.halt(err)
 	}
-	root, err := qtree.Preview(tx, changes)
+	root, err := s.tip.state.index.Preview(tx, changes)
 	if err != nil {
 		return nil, a.halt(err)
 	}
@@ -225,7 +222,7 @@ func (a *Application) Commit(context.Context, *abci.RequestCommit) (*abci.Respon
 		if idx == nil || s.tip.state.height+1 != h || idx.Get(heightKey(h)) != nil {
 			return errStore
 		}
-		root, err := qtree.Apply(tx, p.changes)
+		root, err := s.tip.state.index.Apply(tx, p.changes)
 		if err != nil {
 			return err
 		}

@@ -6,10 +6,12 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/cloudflare/circl/sign/mldsa/mldsa65"
+	abci "github.com/cometbft/cometbft/abci/types"
 	ml "github.com/cometbft/cometbft/crypto/mldsa65"
 	cmtjson "github.com/cometbft/cometbft/libs/json"
 	sm "github.com/cometbft/cometbft/state"
@@ -65,6 +67,7 @@ func TestLiveEvidence(t *testing.T) {
 	var w workload
 	must(t, w.init(keys, state))
 	var archive bytes.Buffer
+	var blocks []*types.Block
 	last := &types.Commit{}
 	for h := int64(1); h <= 6; h++ {
 		var txs []types.Tx
@@ -93,6 +96,7 @@ func TestLiveEvidence(t *testing.T) {
 		d := decision{Block: block, Commit: last}
 		b, err := r.check(d)
 		must(t, err)
+		blocks = append(blocks, block)
 		if h == 6 {
 			for i := range 5 {
 				must(t, save(filepath.Join(dir, "node"+string(rune('0'+i))+".json"), d))
@@ -116,6 +120,37 @@ func TestLiveEvidence(t *testing.T) {
 	write("blocks.jsonl", archive.Bytes())
 	verify := func() error { return run([]string{"verify", dir}) }
 	must(t, verify())
+	// The driver and independent replay compute the correct root but
+	// neither records the ABCI decisions required of a durable replica.
+	for _, tc := range []struct {
+		mode, replica, wrong string
+	}{
+		{"sustain", "replica", "replica-resident"},
+		{"sustain-resident", "replica-resident", "replica"},
+		{"verify-sustain", "replica", "replica-resident"},
+	} {
+		t.Run(tc.mode, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "state.db")
+			store, err := openReplay(tc.mode, path, m)
+			must(t, err)
+			if store.ResidentIndex() != (tc.mode == "sustain-resident") {
+				t.Fatal("wrong replay index")
+			}
+			live := replay{doc: doc, db: store, results: sm.TxResultsHash(nil)}
+			got, err := live.verify(dir)
+			must(t, err)
+			must(t, store.Close())
+			if !bytes.Equal(got, report) {
+				t.Fatal("storage changed the signed execution report")
+			}
+			if run([]string{tc.replica, dir, path}) == nil {
+				t.Fatal("accepted a pure replay store without ABCI decisions")
+			}
+			if tc.mode != "verify-sustain" {
+				checkABCIReplica(t, dir, m, doc, blocks, tc.replica, tc.wrong)
+			}
+		})
+	}
 	write("report.json", []byte("{}"))
 	if verify() == nil {
 		t.Fatal("accepted altered accounting")
@@ -136,5 +171,59 @@ func TestLiveEvidence(t *testing.T) {
 	must(t, save(filepath.Join(dir, "node4.json"), decision{Block: nil, Commit: last}))
 	if verify() == nil {
 		t.Fatal("accepted missing successor")
+	}
+}
+
+func checkABCIReplica(t *testing.T, dir string, manifest []byte, doc *types.GenesisDoc, blocks []*types.Block, mode, wrong string) {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "replica.db")
+	if run([]string{mode, dir, path}) == nil {
+		t.Fatal("accepted a missing replica")
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatal("replica audit created a ledger", err)
+	}
+	if mode == "replica-resident" {
+		db, err := qledger.CreateResident(path, manifest)
+		must(t, err)
+		must(t, db.Close())
+	}
+	raw, err := cmtjson.Marshal(doc)
+	must(t, err)
+	app, err := qledger.OpenApplication(path, raw)
+	must(t, err)
+	ctx := t.Context()
+	chain, err := sm.MakeGenesisState(doc)
+	must(t, err)
+	params := doc.ConsensusParams.ToProto()
+	_, err = app.InitChain(ctx, &abci.RequestInitChain{
+		Time: doc.GenesisTime, ChainId: doc.ChainID, InitialHeight: 1, AppStateBytes: doc.AppState,
+		Validators: types.TM2PB.ValidatorUpdates(chain.Validators), ConsensusParams: &params,
+	})
+	must(t, err)
+	for i, b := range blocks[:len(blocks)-1] {
+		req := &abci.RequestFinalizeBlock{
+			Hash: b.Hash(), Height: b.Height, Time: b.Time, Txs: b.Txs.ToSliceOfBytes(),
+			NextValidatorsHash: b.NextValidatorsHash, ProposerAddress: b.ProposerAddress,
+			Misbehavior: b.Evidence.Evidence.ToABCI(), DecidedLastCommit: sm.BuildLastCommitInfo(b, chain.Validators, 1),
+		}
+		_, err = app.FinalizeBlock(ctx, req)
+		must(t, err)
+		_, err = app.Commit(ctx, &abci.RequestCommit{})
+		must(t, err)
+		receipt, err := app.CheckDecision(req)
+		must(t, err)
+		next := blocks[i+1]
+		if !bytes.Equal(receipt.AppHash, next.AppHash) || !bytes.Equal(sm.TxResultsHash(receipt.TxResults), next.LastResultsHash) {
+			t.Fatalf("wrong committed ABCI receipt at height %d", b.Height)
+		}
+	}
+	must(t, app.Close())
+	must(t, run([]string{mode, dir, path}))
+	if run([]string{wrong, dir, path}) == nil {
+		t.Fatal("accepted the wrong durable profile")
+	}
+	if mode == "replica" && run([]string{mode, dir, path, strings.Repeat("0", 64)}) == nil {
+		t.Fatal("accepted an explicit zero snapshot pin")
 	}
 }

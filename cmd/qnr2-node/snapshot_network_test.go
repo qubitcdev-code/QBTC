@@ -12,12 +12,14 @@ import (
 	"path/filepath"
 	"strconv"
 	"testing"
+
+	"github.com/qubitcdev-code/QBTC/internal/qledger"
 )
 
 // The stopped observer and compact validator may have different tips.
 // Compare the same signed execution across nodes and the exact local tip
 // against the validator's original full application journal.
-func recoverCompact(t *testing.T, bin, root string, manifest []byte, h int64) string {
+func recoverCompact(t *testing.T, bin, root string, manifest []byte, h int64, resident bool) string {
 	t.Helper()
 	read := func(path string) []byte {
 		t.Helper()
@@ -32,6 +34,19 @@ func recoverCompact(t *testing.T, bin, root string, manifest []byte, h int64) st
 	compact, archive := filepath.Join(root, "node3"), filepath.Join(root, "node4")
 	db, pos := filepath.Join(compact, "data", "qnr2.db"), filepath.Join(compact, "validator", "state.json")
 	original, signer := read(db), read(pos)
+	checkProfile := func(path string, pin [32]byte, want bool) {
+		t.Helper()
+		s, err := qledger.OpenReplica(path, manifest, pin)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := s.ResidentIndex()
+		if err := s.Close(); err != nil || got != want {
+			t.Fatalf("resident index: got %v, want %v, close: %v", got, want, err)
+		}
+	}
+	checkProfile(db, [32]byte{}, resident)
+	checkProfile(filepath.Join(archive, "data", "qnr2.db"), [32]byte{}, resident)
 	call := func(valid bool, mode, home, name string, height int64, extra ...string) snapshotReport {
 		t.Helper()
 		args := []string{mode, "--experimental", "--home", home, "--manifest-pin", fmt.Sprintf("%x", sha256.Sum256(manifest)), "--file", name, "--height", strconv.FormatInt(height, 10)}
@@ -63,6 +78,7 @@ func recoverCompact(t *testing.T, bin, root string, manifest []byte, h int64) st
 	}
 	call(false, "restore", compact, damaged, h, "--snapshot-pin", pin)
 	candidate := call(true, "restore", compact, file, h, "--snapshot-pin", pin)
+	checkProfile(filepath.Join(compact, "data", "qnr2-"+pin+".db"), sha256.Sum256(read(file)), false)
 	call(false, "restore", compact, file, h, "--snapshot-pin", pin)
 	if source.Root != candidate.Root || source.Results != candidate.Results || source.Chain != candidate.Chain {
 		t.Fatal("cross-node snapshot mismatch")

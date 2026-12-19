@@ -7,8 +7,10 @@ import (
 	"errors"
 	"fmt"
 	"math/rand"
+	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"testing"
 
 	bolt "go.etcd.io/bbolt"
@@ -36,22 +38,61 @@ func layoutDatabase(t testing.TB, path string, page int, initPaths bool) *bolt.D
 	return db
 }
 
+func residentDatabase(t testing.TB, db *bolt.DB) *Resident {
+	t.Helper()
+	var r *Resident
+	if err := db.Update(func(tx *bolt.Tx) error {
+		var err error
+		r, err = InitResident(tx)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return r
+}
+
+func loadIndex(t testing.TB, db *bolt.DB) *Resident {
+	t.Helper()
+	var r *Resident
+	if err := db.View(func(tx *bolt.Tx) error {
+		var err error
+		r, err = LoadResident(tx)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return r
+}
+
+func applyIndex(t testing.TB, db *bolt.DB, r *Resident, changes map[string][]byte) digest {
+	t.Helper()
+	var root digest
+	if err := db.Update(func(tx *bolt.Tx) error {
+		var err error
+		root, err = r.Apply(tx, changes)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return root
+}
+
 // Check the entire raw model as well as the canonical tree and detached
 // proofs, including absence and the distinction between nil and empty.
-func layoutProofs(t *testing.T, db *bolt.DB, root digest, keys []string, model map[string][]byte) [][]byte {
+func layoutProofs(t *testing.T, db *bolt.DB, r *Resident, root digest, keys []string, model map[string][]byte) [][]byte {
 	t.Helper()
 	var proofs [][]byte
 	err := db.View(func(tx *bolt.Tx) error {
-		got, err := Root(tx)
+		got, err := r.Root(tx)
 		if err != nil || got != root {
 			return fmt.Errorf("stored root %x, want %x: %v", got, root, err)
 		}
-		got, err = Audit(tx)
+		got, err = r.Audit(tx)
 		if err != nil || got != root {
 			return fmt.Errorf("audited root %x, want %x: %v", got, root, err)
 		}
 		seen := 0
-		err = Walk(tx, func(k, v []byte) error {
+		err = r.Walk(tx, func(k, v []byte) error {
 			if want, ok := model[string(k)]; !ok || v == nil || !bytes.Equal(v, want) {
 				return fmt.Errorf("unexpected record %x", k)
 			}
@@ -63,11 +104,11 @@ func layoutProofs(t *testing.T, db *bolt.DB, root digest, keys []string, model m
 		}
 		for _, key := range keys {
 			k, want := []byte(key), model[key]
-			v, err := Get(tx, k)
+			v, err := r.Get(tx, k)
 			if err != nil || (v == nil) != (want == nil) || !bytes.Equal(v, want) {
 				return fmt.Errorf("read %x for %x, want %x: %v", v, k, want, err)
 			}
-			v, proof, err := Prove(tx, k)
+			v, proof, err := r.Prove(tx, k)
 			if err != nil || (v == nil) != (want == nil) || !bytes.Equal(v, want) {
 				return fmt.Errorf("proof value %x for %x, want %x: %v", v, k, want, err)
 			}
@@ -114,15 +155,19 @@ func TestLayoutInteroperability(t *testing.T) {
 			dbs := []*bolt.DB{
 				layoutDatabase(t, filepath.Join(dir, "digest.db"), page, false),
 				layoutDatabase(t, filepath.Join(dir, "paths.db"), page, true),
+				layoutDatabase(t, filepath.Join(dir, "resident.db"), page, false),
 			}
+			indexes := []*Resident{nil, nil, residentDatabase(t, dbs[2])}
 			model := map[string][]byte{}
 			root := empty
 			check := func() [][]byte {
 				t.Helper()
-				a := layoutProofs(t, dbs[0], root, keys, model)
-				b := layoutProofs(t, dbs[1], root, keys, model)
-				if !reflect.DeepEqual(a, b) {
-					t.Fatal("different proof bytes across layouts")
+				a := layoutProofs(t, dbs[0], nil, root, keys, model)
+				for i := 1; i < len(dbs); i++ {
+					b := layoutProofs(t, dbs[i], indexes[i], root, keys, model)
+					if !reflect.DeepEqual(a, b) {
+						t.Fatalf("different proof bytes in layout %d", i)
+					}
 				}
 				return a
 			}
@@ -134,6 +179,10 @@ func TestLayoutInteroperability(t *testing.T) {
 						t.Fatal(err)
 					}
 					dbs[i] = layoutDatabase(t, path, page, false)
+					indexes[i] = loadIndex(t, dbs[i])
+					if (indexes[i] != nil) != (i == 2) {
+						t.Fatal("wrong index on reopen")
+					}
 				}
 			}
 			previous := check()
@@ -142,7 +191,7 @@ func TestLayoutInteroperability(t *testing.T) {
 				var predicted digest
 				for j, db := range dbs {
 					err := db.View(func(tx *bolt.Tx) error {
-						got, err := Preview(tx, batch)
+						got, err := indexes[j].Preview(tx, batch)
 						if err != nil {
 							return err
 						}
@@ -156,7 +205,7 @@ func TestLayoutInteroperability(t *testing.T) {
 						t.Fatal(err)
 					}
 					err = db.Update(func(tx *bolt.Tx) error {
-						got, err := Apply(tx, batch)
+						got, err := indexes[j].Apply(tx, batch)
 						if err != nil || got != predicted {
 							return fmt.Errorf("staged root %x, want %x: %v", got, predicted, err)
 						}
@@ -169,8 +218,8 @@ func TestLayoutInteroperability(t *testing.T) {
 				if !reflect.DeepEqual(previous, check()) {
 					t.Fatalf("rollback changed proofs at step %d", i)
 				}
-				for _, db := range dbs {
-					if got := apply(t, db, batch, false); got != predicted {
+				for j, db := range dbs {
+					if got := applyIndex(t, db, indexes[j], batch); got != predicted {
 						t.Fatalf("commit changed predicted root at step %d", i)
 					}
 				}
@@ -232,21 +281,56 @@ func layoutCoins(start, count int, spend bool) map[string][]byte {
 	return changes
 }
 
-func benchmarkLayout(b *testing.B, page, ids int, paths bool) {
-	db := layoutDatabase(b, filepath.Join(b.TempDir(), "tree.db"), page, paths)
+// These are process-wide, post-GC Go heap observations. They include
+// unrelated live objects and omit the file mapping and kernel caches.
+func layoutHeap() uint64 {
+	runtime.GC()
+	var m runtime.MemStats
+	runtime.ReadMemStats(&m)
+	return m.HeapAlloc
+}
+
+func benchmarkLayout(b *testing.B, page, ids int, layout string) {
+	path := filepath.Join(b.TempDir(), "tree.db")
+	fileSize := func() int64 {
+		info, err := os.Stat(path)
+		if err != nil {
+			b.Fatal(err)
+		}
+		return info.Size()
+	}
+	baseline := layoutHeap()
+	db := layoutDatabase(b, path, page, layout == "paths")
+	var r *Resident
+	if layout == "resident" {
+		r = residentDatabase(b, db)
+	}
 	for start := 0; start < ids-layoutLanes; start += 4096 {
 		batch := map[string][]byte{}
 		for i := start; i < min(start+4096, ids-layoutLanes); i++ {
 			batch[layoutKey('I', i)] = []byte{1}
 		}
-		apply(b, db, batch, false)
+		applyIndex(b, db, r, batch)
 	}
-	apply(b, db, layoutCoins(ids-layoutLanes, layoutLanes, false), true)
+	root := applyIndex(b, db, r, layoutCoins(ids-layoutLanes, layoutLanes, false))
+	auditRoot := func() {
+		if err := db.View(func(tx *bolt.Tx) error {
+			got, err := r.Audit(tx)
+			if err != nil || got != root {
+				return fmt.Errorf("audit %x, want %x: %v", got, root, err)
+			}
+			return nil
+		}); err != nil {
+			b.Fatal(err)
+		}
+	}
+	auditRoot()
+	initialSize := fileSize()
+	runtime.GC()
 
 	b.ReportAllocs()
 	before := db.Stats().TxStats
 	next := ids
-	var root digest
 	for b.Loop() {
 		b.StopTimer()
 		changes := layoutCoins(next, layoutBatch, true)
@@ -254,7 +338,7 @@ func benchmarkLayout(b *testing.B, page, ids int, paths bool) {
 		b.StartTimer()
 		err := db.Update(func(tx *bolt.Tx) error {
 			var err error
-			root, err = Apply(tx, changes)
+			root, err = r.Apply(tx, changes)
 			return err
 		})
 		if err != nil {
@@ -267,25 +351,20 @@ func benchmarkLayout(b *testing.B, page, ids int, paths bool) {
 	b.ReportMetric(float64(after.GetWrite()-before.GetWrite())/n, "writes/transfer")
 	b.ReportMetric(float64(after.GetSpill()-before.GetSpill())/n, "spills/transfer")
 	b.ReportMetric(float64(b.Elapsed().Nanoseconds())/n, "ns/transfer")
-	if err := db.View(func(tx *bolt.Tx) error {
-		got, err := Audit(tx)
-		if err != nil || got != root {
-			return fmt.Errorf("final audit %x, want %x: %v", got, root, err)
-		}
-		return nil
-	}); err != nil {
-		b.Fatal(err)
-	}
+	b.ReportMetric(float64(fileSize()-initialSize), "file-growth-B")
+	b.ReportMetric(float64(baseline), "heap-base-B")
+	b.ReportMetric(float64(layoutHeap()), "heap-live-B")
+	auditRoot()
 }
 
-// Use a fixed count such as -benchtime=32x so both layouts receive the
+// Use a fixed count such as -benchtime=32x so all layouts receive the
 // same growing sequence. One operation commits 64 transfer-shaped edits.
 func BenchmarkLayoutWrites(b *testing.B) {
 	for _, page := range []int{4096, 16384} {
 		for _, ids := range []int{1024, 33000, 198000} {
-			for _, layout := range []string{"digest", "paths"} {
+			for _, layout := range []string{"digest", "paths", "resident"} {
 				b.Run(fmt.Sprintf("page=%d/ids=%d/%s", page, ids, layout), func(b *testing.B) {
-					benchmarkLayout(b, page, ids, layout == "paths")
+					benchmarkLayout(b, page, ids, layout)
 				})
 			}
 		}

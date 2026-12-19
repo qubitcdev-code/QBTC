@@ -49,12 +49,23 @@ func prepareCut(t *testing.T, db *Store) Block {
 }
 
 func TestStoreCrash(t *testing.T) {
+	testStoreCrash(t, false)
+}
+
+func testStoreCrash(t *testing.T, resident bool) {
+	t.Helper()
+	test := t.Name()
 	if phase := os.Getenv("QNR2_TEST_KILL"); phase != "" {
 		path := os.Getenv("QNR2_TEST_PATH")
 		if _, err := os.Lstat(path); !os.IsNotExist(err) {
 			t.Fatal("expected a fresh database path")
 		}
-		db := openFixture(t, path)
+		var db *Store
+		if resident {
+			db = residentFixture(t, path)
+		} else {
+			db = openFixture(t, path)
+		}
 		b := prepareCut(t, db)
 		db.hook = func(stage string) error {
 			if phase == stage {
@@ -84,7 +95,7 @@ func TestStoreCrash(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "crash.db")
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 			defer cancel()
-			cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestStoreCrash$")
+			cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^"+test+"$")
 			cmd.Env = append(os.Environ(), "QNR2_TEST_PATH="+path, "QNR2_TEST_KILL="+phase)
 			deadline, _ := ctx.Deadline()
 			out, err := cmd.CombinedOutput()
@@ -99,6 +110,9 @@ func TestStoreCrash(t *testing.T) {
 				t.Fatal("missing crash marker", err)
 			}
 			db := openFixture(t, path)
+			if db.ResidentIndex() != resident {
+				t.Fatal("crash recovery changed the node layout")
+			}
 			recovered, root := db.Tip()
 			expected := oldRoot
 			if phase == "committed" {

@@ -153,8 +153,8 @@ func TestBenchmarkTelemetry(t *testing.T) {
 		{Index: 0, Hash: "abc", Fee: 8, SentUS: 0, AckUS: 100, Status: "admitted", Height: 8, IncludedUS: 500000, ConfirmedUS: 1500000},
 		{Index: 1, Hash: "def", Fee: 16, SentUS: 10000, AckUS: 10500, Status: "unknown", Height: 9, IncludedUS: 1500000, ConfirmedUS: 6000000},
 	}
-	must(t, writeReceipts(dir, rows, 100, 5, 6000001*time.Microsecond))
-	if writeReceipts(dir, nil, 10, 30, 0) == nil {
+	must(t, writeReceipts(dir, rows, 100, 5, 6000001*time.Microsecond, false))
+	if writeReceipts(dir, nil, 10, 30, 0, false) == nil {
 		t.Fatal("overwrote existing receipt log")
 	}
 	data, err := os.ReadFile(filepath.Join(dir, "transactions.jsonl"))
@@ -174,7 +174,16 @@ func TestBenchmarkTelemetry(t *testing.T) {
 	must(t, err)
 	var meta map[string]int64
 	must(t, json.Unmarshal(data, &meta))
-	if meta["rate"] != 100 || meta["seconds"] != 5 || meta["elapsed_us"] != 6000001 {
+	if len(meta) != 3 || meta["rate"] != 100 || meta["seconds"] != 5 || meta["elapsed_us"] != 6000001 {
 		t.Fatalf("incorrect offer or drain timing: %v", meta)
+	}
+	dir = t.TempDir()
+	must(t, writeReceipts(dir, rows, sustainedRate, 30, 31*time.Second, true))
+	data, err = os.ReadFile(filepath.Join(dir, "benchmark.json"))
+	must(t, err)
+	var profile map[string]any
+	must(t, json.Unmarshal(data, &profile))
+	if len(profile) != 4 || profile["resident_index"] != true || profile["elapsed_us"] != float64(31_000_000) {
+		t.Fatalf("wrong live replay profile: %v", profile)
 	}
 }

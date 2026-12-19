@@ -109,16 +109,28 @@ func decode(b []byte, id digest) (node, error) {
 
 // Root returns the stored digest without walking the tree.
 func Root(tx *bolt.Tx) (digest, error) {
-	root, _, err := openIndex(tx)
+	return (*Resident)(nil).Root(tx)
+}
+
+func (r *Resident) Root(tx *bolt.Tx) (digest, error) {
+	root, _, err := r.openIndex(tx)
 	return root, err
 }
 
 // Walk visits raw records in key order. Slices are read-only and transaction
 // scoped. Use Audit for authentication.
 func Walk(tx *bolt.Tx, visit func([]byte, []byte) error) error {
-	if _, err := Root(tx); err != nil {
+	return (*Resident)(nil).Walk(tx, visit)
+}
+
+func (r *Resident) Walk(tx *bolt.Tx, visit func([]byte, []byte) error) error {
+	if _, err := r.Root(tx); err != nil {
 		return err
 	}
+	return walkRecords(tx, visit)
+}
+
+func walkRecords(tx *bolt.Tx, visit func([]byte, []byte) error) error {
 	if data := tx.Bucket(records); data != nil {
 		return data.ForEach(func(k, v []byte) error {
 			if v == nil {
@@ -134,11 +146,12 @@ func Walk(tx *bolt.Tx, visit func([]byte, []byte) error) error {
 // retire nodes from the snapshot. Keep the two sets separate because
 // an edit can also restore a retired node by its original digest.
 type batch struct {
-	tree    *bolt.Bucket
-	staged  map[digest]node
-	retired map[digest]struct{}
-	byPath  bool
-	pending map[string]*locatedNode
+	resident *Resident
+	tree     *bolt.Bucket
+	staged   map[digest]node
+	retired  map[digest]struct{}
+	byPath   bool
+	pending  map[string]*locatedNode
 }
 
 func newBatch(tree *bolt.Bucket) batch {
@@ -150,7 +163,14 @@ func (b batch) read(id digest) (node, error) {
 		// Private, immutable copy hashed by save.
 		return n, nil
 	}
-	if _, gone := b.retired[id]; gone || b.tree == nil {
+	if _, gone := b.retired[id]; gone {
+		return node{}, corrupt
+	}
+	if b.resident != nil {
+		var buf [98]byte
+		return decode(b.resident.encoded(id, &buf), id)
+	}
+	if b.tree == nil {
 		return node{}, corrupt
 	}
 	return decode(b.tree.Get(id[:]), id)
@@ -277,18 +297,26 @@ func (b batch) update(id digest, e edit, minDepth int) (digest, error) {
 
 // Get returns an authenticated copy, or nil for absence.
 func Get(tx *bolt.Tx, key []byte) ([]byte, error) {
+	return (*Resident)(nil).Get(tx, key)
+}
+
+func (r *Resident) Get(tx *bolt.Tx, key []byte) ([]byte, error) {
 	if len(key) == 0 || len(key) > bolt.MaxKeySize {
 		return nil, badKey
 	}
-	root, idx, err := openIndex(tx)
+	root, idx, err := r.openIndex(tx)
 	if err != nil {
 		return nil, err
 	}
-	if tx.Bucket(records) == nil {
+	data := tx.Bucket(records)
+	if data == nil {
 		return nil, nil
 	}
-	v := tx.Bucket(records).Get(key)
-	_, err = batch{tree: idx.bucket, byPath: idx.byPath}.update(root, edit{path: hash('K', key), before: v}, 0)
+	v := data.Get(key)
+	if v == nil && data.Bucket(key) != nil {
+		return nil, corrupt
+	}
+	_, err = batch{tree: idx.bucket, byPath: idx.byPath, resident: r}.update(root, edit{path: hash('K', key), before: v}, 0)
 	if err != nil {
 		return nil, err
 	}
@@ -309,7 +337,19 @@ func Apply(tx *bolt.Tx, changes map[string][]byte) (digest, error) {
 }
 
 func updateRoot(tx *bolt.Tx, changes map[string][]byte, write bool) (digest, error) {
-	root, idx, err := openIndex(tx)
+	return (*Resident)(nil).updateRoot(tx, changes, write)
+}
+
+func (r *Resident) Preview(tx *bolt.Tx, changes map[string][]byte) (digest, error) {
+	return r.updateRoot(tx, changes, false)
+}
+
+func (r *Resident) Apply(tx *bolt.Tx, changes map[string][]byte) (digest, error) {
+	return r.updateRoot(tx, changes, true)
+}
+
+func (r *Resident) updateRoot(tx *bolt.Tx, changes map[string][]byte, write bool) (digest, error) {
+	root, idx, err := r.openIndex(tx)
 	if err != nil {
 		return digest{}, err
 	}
@@ -321,7 +361,7 @@ func updateRoot(tx *bolt.Tx, changes map[string][]byte, write bool) (digest, err
 		keys = append(keys, k)
 	}
 	slices.Sort(keys)
-	if write && idx.bucket == nil {
+	if write && r == nil && idx.bucket == nil {
 		for _, name := range [][]byte{records, nodes, meta} {
 			if _, err := tx.CreateBucket(name); err != nil {
 				return digest{}, err
@@ -335,6 +375,7 @@ func updateRoot(tx *bolt.Tx, changes map[string][]byte, write bool) (digest, err
 		b = batch{tree: idx.bucket, byPath: true, pending: make(map[string]*locatedNode)}
 	} else {
 		b = newBatch(idx.bucket)
+		b.resident = r
 	}
 	for _, key := range keys {
 		k, v := []byte(key), changes[key]
@@ -364,11 +405,16 @@ func updateRoot(tx *bolt.Tx, changes map[string][]byte, write bool) (digest, err
 	if !write {
 		return root, nil
 	}
-	if err := b.flush(); err != nil {
-		return digest{}, err
+	if r == nil {
+		if err := b.flush(); err != nil {
+			return digest{}, err
+		}
 	}
 	if err := tx.Bucket(meta).Put(rootKey, root[:]); err != nil {
 		return digest{}, err
+	}
+	if r != nil {
+		r.publish(tx, root, b.staged, b.retired)
 	}
 	return root, nil
 }

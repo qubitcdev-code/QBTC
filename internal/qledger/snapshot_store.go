@@ -249,7 +249,7 @@ func OpenSnapshot(path string, manifest []byte, pin utxo.Hash) (*Store, error) {
 	if pin == (utxo.Hash{}) {
 		return nil, errSnapshot
 	}
-	return openStore(path, manifest, pin)
+	return openStore(path, manifest, pin, openOrCreate)
 }
 
 func OpenSnapshotApplication(path string, engineGenesis []byte, pin utxo.Hash) (*Application, error) {

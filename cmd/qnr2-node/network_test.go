@@ -50,14 +50,18 @@ func reservePorts(t *testing.T) (int, func()) {
 }
 
 func TestLiveQNR2Restart(t *testing.T) {
-	testLiveQNR2Restart(t, false)
+	testLiveQNR2Restart(t, false, false)
 }
 
 func TestCompactQNR2Restart(t *testing.T) {
-	testLiveQNR2Restart(t, true)
+	testLiveQNR2Restart(t, true, false)
 }
 
-func testLiveQNR2Restart(t *testing.T, compact bool) {
+func TestResidentQNR2Restart(t *testing.T) {
+	testLiveQNR2Restart(t, true, true)
+}
+
+func testLiveQNR2Restart(t *testing.T, compact, resident bool) {
 	if testing.Short() {
 		t.Skip("starts five local nodes")
 	}
@@ -67,7 +71,7 @@ func testLiveQNR2Restart(t *testing.T, compact bool) {
 		t.Fatalf("build: %v %s", err, output)
 	}
 	base, release := reservePorts(t)
-	if _, err := initialize(root, base, 1, compact); err != nil {
+	if _, err := initializeProfile(root, base, 1, compact, resident); err != nil {
 		t.Fatal(err)
 	}
 	raw, err := os.ReadFile(filepath.Join(root, "coordinator", "genesis.json"))
@@ -154,10 +158,16 @@ func testLiveQNR2Restart(t *testing.T, compact bool) {
 		if err := processes[3].Process.Kill(); err != nil {
 			t.Fatal(err)
 		}
-		if err := processes[3].Wait(); err == nil {
-			t.Fatal("validator unexpectedly exited cleanly")
-		}
+		err := processes[3].Wait()
 		processes[3] = nil
+		failed, ok := err.(*exec.ExitError)
+		if !ok || ctx.Err() != nil {
+			t.Fatalf("expected validator kill before deadline, got %v", err)
+		}
+		status, ok := failed.Sys().(syscall.WaitStatus)
+		if !ok || !status.Signaled() || status.Signal() != syscall.SIGKILL {
+			t.Fatalf("unexpected validator exit: %v", err)
+		}
 	}
 	h := wait(3)
 	if compact {
@@ -197,7 +207,7 @@ func testLiveQNR2Restart(t *testing.T, compact bool) {
 	if compact {
 		stop(3)
 		stop(4)
-		recovered = recoverCompact(t, binary, root, manifest, h-2)
+		recovered = recoverCompact(t, binary, root, manifest, h-2, resident)
 		start(4)
 		start(3)
 		h = wait(h + 4)
