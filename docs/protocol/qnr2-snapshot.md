@@ -4,6 +4,7 @@
 [Issue 215](https://github.com/qubitcdev-code/QBTC/issues/215) |
 [Execution](qnr2-execution.md) | [Finality](qnr2-finality.md) |
 [Recovery](qnr2-comet.md) | [Retention](qnr2-retention.md)
+| [Retained capacity](qnr2-snapshot-window.md)
 
 ## Scope and trust
 

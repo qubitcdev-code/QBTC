@@ -5,9 +5,11 @@ package qledger
 import (
 	"bytes"
 	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"os"
 	"path/filepath"
+	"reflect"
 	"testing"
 	"time"
 
@@ -20,6 +22,39 @@ import (
 type boundaryInput struct {
 	point utxo.Outpoint
 	coin  Coin
+}
+
+func commitScaleBlock(t *testing.T, a *Application, b *types.Block) {
+	t.Helper()
+	_, err := a.FinalizeBlock(t.Context(), signedRequest(t, a, b))
+	appMust(t, err)
+	_, err = a.Commit(t.Context(), nil)
+	appMust(t, err)
+}
+
+func newSnapshotScale(t *testing.T) (walletFixture, *types.Block, *mldsa65.PrivateKey, boundaryInput) {
+	t.Helper()
+	f := makeWallet(t)
+	a := f.app
+	// The fixture has two live coins and five permanent IDs at height two.
+	// A real reward claim adds one of each and matures in the next block.
+	state, _ := a.Store().Tip()
+	_, sk := mldsa65.NewKeyFromSeed(&[mldsa65.SeedSize]byte{1})
+	claim, err := qclaims.Sign(sk, state.network, 0, state.counters.Redeemed[0], utxo.AmountFromUint64(1_000_000))
+	appMust(t, err)
+	var owners [4]utxo.Hash
+	for i, v := range state.validators {
+		owners[i] = v.Owner
+	}
+	batch := qclaims.New(state.network, 3, owners, state.counters, state.Totals())
+	out, err := batch.Accept(claim)
+	appMust(t, err)
+	prev := snapshotNext(t, a, f.current, claim)
+	commitScaleBlock(t, a, prev)
+	change := boundaryInput{point: utxo.Outpoint{TxID: out.ID}}
+	change.coin, err = a.Store().Lookup(change.point)
+	appMust(t, err)
+	return f, prev, sk, change
 }
 
 // Spend exactly one atom in fees. Keep the change in output zero and
@@ -93,6 +128,32 @@ func boundaryExport(t *testing.T, a *Application, file string, signed *types.Sig
 	return pin
 }
 
+func TestSnapshotWindowSameBlockConsolidation(t *testing.T) {
+	f, prev, sk, change := newSnapshotScale(t)
+	state, _ := f.app.Store().Tip()
+	height := prev.Height + 1
+	split, first := boundarySpend(t, sk, state.network, height, 16, change)
+	inputs := []boundaryInput{first}
+	for i := uint32(1); i < 16; i++ {
+		in := first
+		in.point.Index = i
+		in.coin.Value = utxo.AmountFromUint64(1)
+		inputs = append(inputs, in)
+	}
+	join, _ := boundarySpend(t, sk, state.network, height, 1, inputs...)
+	last := snapshotNext(t, f.app, prev, split, join)
+	commitScaleBlock(t, f.app, last)
+	// Undo the consolidation before removing the sixteen intermediate
+	// outputs. The committed state only has three live coins.
+	w := compareWindowExports(t, f.app, []*types.SignedHeader{
+		f.signed(t, prev, types.BlockIDFlagCommit),
+		f.signed(t, last, types.BlockIDFlagCommit),
+	})
+	if w.Rows[0].LiveCoins != 2 || w.Rows[0].IDs != 5 || w.Rows[1].LiveCoins != 3 || w.Rows[1].IDs != 6 {
+		t.Fatal("incorrect claim or same-block consolidation", w)
+	}
+}
+
 func TestSnapshotVersionTransitions(t *testing.T) {
 	if testing.Short() {
 		t.Skip("requires a full audit of over 245,000 live coins")
@@ -102,35 +163,9 @@ func TestSnapshotVersionTransitions(t *testing.T) {
 		// Never reuse the destination or expose a database or signing keys.
 		appMust(t, os.Mkdir(export, 0700))
 	}
-	f := makeWallet(t)
+	f, prev, sk, change := newSnapshotScale(t)
 	a := f.app
-	commit := func(b *types.Block) {
-		t.Helper()
-		_, err := a.FinalizeBlock(t.Context(), signedRequest(t, a, b))
-		appMust(t, err)
-		_, err = a.Commit(t.Context(), nil)
-		appMust(t, err)
-	}
-
-	// The fixture has two live coins and five permanent IDs at height two.
-	// A real reward claim adds one of each and matures in the next block.
 	state, _ := a.Store().Tip()
-	_, sk := mldsa65.NewKeyFromSeed(&[mldsa65.SeedSize]byte{1})
-	claim, err := qclaims.Sign(sk, state.network, 0, state.counters.Redeemed[0], utxo.AmountFromUint64(1_000_000))
-	appMust(t, err)
-	var owners [4]utxo.Hash
-	for i, v := range state.validators {
-		owners[i] = v.Owner
-	}
-	batch := qclaims.New(state.network, 3, owners, state.counters, state.Totals())
-	out, err := batch.Accept(claim)
-	appMust(t, err)
-	prev := snapshotNext(t, a, f.current, claim)
-	commit(prev)
-	change := boundaryInput{point: utxo.Outpoint{TxID: out.ID}}
-	change.coin, err = a.Store().Lookup(change.point)
-	appMust(t, err)
-
 	// One input and 16 outputs increase the count by 16 including the
 	// permanent ID. 10 + 16,383 * 16 + 6 reaches exactly 262,144.
 	for i := range 128 {
@@ -143,14 +178,14 @@ func TestSnapshotVersionTransitions(t *testing.T) {
 			txs[j], change = boundarySpend(t, sk, state.network, prev.Height+1, width, change)
 		}
 		prev = snapshotNext(t, a, prev, txs...)
-		commit(prev)
+		commitScaleBlock(t, a, prev)
 	}
 	dir := t.TempDir()
 	single, fresh := boundarySpend(t, sk, state.network, prev.Height+1, 1, change)
 	next := snapshotNext(t, a, prev, single)
 	first := f.signed(t, next, types.BlockIDFlagCommit)
 	v1 := boundaryExport(t, a, filepath.Join(dir, "first"), first, '1', 245753, 16390)
-	commit(next)
+	commitScaleBlock(t, a, next)
 
 	// One additional ID requires v2. Consolidating three inputs to one
 	// output then drops the count by one despite adding another ID.
@@ -185,7 +220,8 @@ func TestSnapshotVersionTransitions(t *testing.T) {
 	if coin, err := restored.Store().Lookup(merged.point); err != nil || coin != merged.coin {
 		t.Fatal("consolidation lost after restart", err)
 	}
-	after := f.signed(t, snapshotNext(t, a, last), types.BlockIDFlagCommit)
+	empty := snapshotNext(t, a, last)
+	after := f.signed(t, empty, types.BlockIDFlagCommit)
 	later := boundaryExport(t, restored, filepath.Join(dir, "later"), after, '1', 245751, 16392)
 	control, err := a.ExportSnapshot(filepath.Join(dir, "control"), after)
 	appMust(t, err)
@@ -200,6 +236,132 @@ func TestSnapshotVersionTransitions(t *testing.T) {
 				t.Fatal("changed transition fixture", name)
 			}
 			appMust(t, writeSnapshotFile(filepath.Join(export, name+".snap"), data))
+		}
+	}
+	appMust(t, restored.Close())
+	commitScaleBlock(t, a, empty) // Honor the empty successor already signed for height 134.
+	transitions, err := a.SnapshotWindow(t.Context(), []*types.SignedHeader{
+		first, f.signed(t, last, types.BlockIDFlagCommit), after,
+	})
+	appMust(t, err)
+	if len(transitions.Rows) != 3 {
+		t.Fatal("incomplete version window")
+	}
+	for i, name := range []string{"first", "large", "later"} {
+		st, err := os.Stat(filepath.Join(dir, name))
+		appMust(t, err)
+		row := transitions.Rows[i]
+		if row.Height != 131+int64(i) || row.Version != []int{1, 2, 1}[i] || row.RequiredBytes != st.Size() {
+			t.Fatal("version or size mismatch", row)
+		}
+	}
+	checkSnapshotCoinWindow(t, f, empty, sk, merged)
+}
+
+func checkSnapshotCoinWindow(t *testing.T, f walletFixture, prev *types.Block, sk *mldsa65.PrivateKey, change boundaryInput) {
+	t.Helper()
+	a := f.app
+	state, _ := a.Store().Tip()
+	// 245,751 + 1,092 * 15 + 12 reaches the inclusive live coin limit.
+	for left := 1093; left > 0; {
+		txs := make([]types.Tx, min(128, left))
+		for j := range txs {
+			left--
+			width := 16
+			if left == 0 {
+				width = 13
+			}
+			txs[j], change = boundarySpend(t, sk, state.network, prev.Height+1, width, change)
+		}
+		prev = snapshotNext(t, a, prev, txs...)
+		commitScaleBlock(t, a, prev)
+	}
+	split, fresh := boundarySpend(t, sk, state.network, prev.Height+1, 2, change)
+	over := snapshotNext(t, a, prev, split)
+	first := f.signed(t, over, types.BlockIDFlagCommit)
+	dir := t.TempDir()
+	base, db := filepath.Join(dir, "base"), filepath.Join(dir, "window.db")
+	pin := boundaryExport(t, a, base, first, '2', 262143, 17485)
+	genesis, _ := appProfile(t)
+	appMust(t, RestoreSnapshot(db, genesis, base, pin))
+	restored := openRestored(t, db, pin)
+	applyBoth(t, a, restored, over)
+	overRow := len(a.store.tip.row)
+
+	// Spend both split outputs and one earlier coin to regain one free slot.
+	inputs := []boundaryInput{fresh}
+	for _, source := range []boundaryInput{fresh, change} {
+		p := utxo.Outpoint{TxID: source.point.TxID, Index: 1}
+		c, err := a.Store().Lookup(p)
+		appMust(t, err)
+		inputs = append(inputs, boundaryInput{p, c})
+	}
+	merge, merged := boundarySpend(t, sk, state.network, over.Height+1, 1, inputs...)
+	back := snapshotNext(t, a, over, merge)
+	applyBoth(t, a, restored, back)
+	headers := []*types.SignedHeader{first, f.signed(t, back, types.BlockIDFlagCommit)}
+	w, err := restored.SnapshotWindow(t.Context(), headers)
+	appMust(t, err)
+	cert, err := headers[1].ToProto().Marshal()
+	appMust(t, err)
+	overBytes := int64(164 + 421 + 262144*94 + 17486*34 + overRow + len(cert))
+	if w.Latest == nil || *w.Latest != 143 || len(w.Rows) != 2 || w.Rows[1].FitsCoins || w.Rows[1].RequiredBytes != overBytes {
+		t.Fatal("lost the last usable base before consolidation", w)
+	}
+	only, err := restored.SnapshotWindow(t.Context(), headers[1:])
+	appMust(t, err)
+	if only.Latest != nil || !reflect.DeepEqual(only.Rows, w.Rows[1:]) {
+		t.Fatal("selected a height outside the over-limit window", only)
+	}
+	t.Logf("height=144 coins=262144 ids=17486 required_bytes=%d latest_fitting_height=%d", overBytes, *w.Latest)
+	rejected := filepath.Join(dir, "oversized")
+	if _, err := restored.ExportSnapshot(rejected, headers[1]); !errors.Is(err, errSnapshotCapacity) {
+		t.Fatal("unexpected live coin overflow result", err)
+	}
+	if _, err := os.Lstat(rejected); !os.IsNotExist(err) {
+		t.Fatal("published an oversized snapshot", err)
+	}
+	appMust(t, restored.Close())
+	restored = openRestored(t, db, pin)
+	if coin, err := restored.Store().Lookup(merged.point); err != nil || coin != merged.coin {
+		t.Fatal("lost the merged coin on restart", err)
+	}
+	tip := snapshotNext(t, a, back)
+	applyBoth(t, a, restored, tip)
+	headers = append(headers, f.signed(t, tip, types.BlockIDFlagCommit))
+	full, err := a.SnapshotWindow(t.Context(), headers)
+	appMust(t, err)
+	got, err := restored.SnapshotWindow(t.Context(), headers)
+	appMust(t, err)
+	if !reflect.DeepEqual(full, got) || got.Tip != 146 || got.Latest == nil || *got.Latest != 145 ||
+		len(got.Rows) != 3 || !reflect.DeepEqual(w.Rows, got.Rows[:2]) {
+		t.Fatal("snapshot window diverged across recovery", full, got)
+	}
+	later := filepath.Join(dir, "later")
+	end := boundaryExport(t, restored, later, headers[2], '2', 262142, 17487)
+	control, err := a.ExportSnapshot(filepath.Join(dir, "control"), headers[2])
+	appMust(t, err)
+	if end != control {
+		t.Fatal("consolidated export differs from full history")
+	}
+	for i, want := range []struct {
+		coins int64
+		file  string
+		v     int
+	}{{262143, base, 2}, {262144, "", 0}, {262142, later, 2}} {
+		r := got.Rows[i]
+		if r.Height != int64(143+i) || r.LiveCoins != want.coins || r.IDs != int64(17485+i) ||
+			r.Records != want.coins+r.IDs+1 || !r.FitsBytes || r.FitsCoins != (want.file != "") ||
+			r.Version != want.v || r.AppHash != hex.EncodeToString(headers[i].AppHash) ||
+			r.ResultsHash != hex.EncodeToString(headers[i].LastResultsHash) {
+			t.Fatal("wrong signed capacity at the live coin boundary", r)
+		}
+		if want.file != "" {
+			st, err := os.Stat(want.file)
+			appMust(t, err)
+			if r.RequiredBytes != st.Size() {
+				t.Fatal("window differs from actual file size", r)
+			}
 		}
 	}
 }

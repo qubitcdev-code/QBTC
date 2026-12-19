@@ -99,6 +99,29 @@ func recoverCompact(t *testing.T, bin, wallet, root string, manifest []byte, nex
 	}
 	newer := call(true, "snapshot", compact, file+".newer", h+1, "--source-pin", pin)
 	reference := call(true, "snapshot", compact, file+".reference", h+1)
+	checkWindow := func(home string, exports []snapshotReport, extra ...string) {
+		t.Helper()
+		args := []string{"snapshot-window", "--experimental", "--home", home,
+			"--manifest-pin", fmt.Sprintf("%x", sha256.Sum256(manifest)), "--height", strconv.FormatInt(h, 10)}
+		cmd := exec.CommandContext(t.Context(), bin, append(args, extra...)...)
+		cmd.Stderr = os.Stderr
+		raw, err := cmd.Output()
+		var w qledger.SnapshotWindow
+		if err != nil || json.Unmarshal(raw, &w) != nil || w.Tip != exports[0].Tip ||
+			len(w.Rows) != int(w.Tip-h) || w.Latest == nil || *w.Latest != w.Tip-1 {
+			t.Fatalf("window: %v, %s", err, raw)
+		}
+		for _, exported := range exports {
+			row := w.Rows[exported.Height-h]
+			if row.Height != exported.Height || row.RequiredBytes != exported.Bytes ||
+				row.AppHash != exported.Root || row.ResultsHash != exported.Results || row.Version != 1 {
+				t.Fatal("window differs from export", row, exported)
+			}
+		}
+	}
+	checkWindow(archive, []snapshotReport{source})
+	checkWindow(compact, []snapshotReport{local, reference})
+	checkWindow(compact, []snapshotReport{candidate, newer}, "--source-pin", pin)
 	if !equalTip(newer, reference) || newer.SHA != reference.SHA {
 		t.Fatal("re-export disagrees with journal")
 	}

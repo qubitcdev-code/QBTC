@@ -1,13 +1,69 @@
 package main
 
 import (
+	"bytes"
+	"context"
 	"crypto/sha256"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/qubitcdev-code/QBTC/internal/qledger"
 )
+
+func TestSnapshotWindowRejectsUnverifiedSources(t *testing.T) {
+	if historyWindow+pruneInterval-1 != qledger.MaxSnapshotWindow {
+		t.Fatal("different application and engine window limits")
+	}
+	root := filepath.Join(t.TempDir(), "net")
+	if _, err := initialize(root, 28656, 1, true); err != nil {
+		t.Fatal(err)
+	}
+	home := filepath.Join(root, "node0")
+	h, err := (labNetwork{}).openHome(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pin := fmt.Sprintf("%x", sha256.Sum256(h.manifest))
+	args := []string{"--experimental", "--home", home, "--manifest-pin", pin, "--height", "1"}
+	reject := func(ctx context.Context, flags []string, message string) {
+		t.Helper()
+		var out bytes.Buffer
+		err := snapshotWindowCommand(ctx, flags, &out)
+		if err == nil || out.Len() != 0 || !strings.Contains(err.Error(), message) {
+			t.Fatalf("window flags %v: %v, %s", flags, err, out.String())
+		}
+	}
+	reject(t.Context(), args, "exclusive QNR2 home lock")
+	if err := h.lock.Close(); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	reject(ctx, args, "canceled")
+	reject(t.Context(), args, "") // No committed successor.
+	reject(t.Context(), args[1:], "requires")
+	reject(t.Context(), args[:5], "requires")
+	reject(t.Context(), append(args, "unexpected"), "requires")
+	for _, value := range []string{"0", "-1", "01", "9223372036854775808"} {
+		reject(t.Context(), append(args[:6:6], value), "positive decimal")
+	}
+	for _, opt := range [][]string{{"--experimental"}, {"--home", home}, {"--height", "1"},
+		{"--manifest-pin", pin}, {"--source-pin", pin, "--source-pin", pin}} {
+		reject(t.Context(), append(args, opt...), "specify")
+	}
+	reject(t.Context(), append(args, "--file", "unwanted"), "flag provided but not defined")
+	reject(t.Context(), append(args, "--snapshot-pin", pin), "flag provided but not defined")
+	reject(t.Context(), append(args, "--source-pin", "bad"), "SHA-256")
+	other := strings.Repeat("ab", 32)
+	reject(t.Context(), append(args[:4:4], other, "--height", "1"), "unexpected manifest pin")
+	reject(t.Context(), append(args, "--source-pin", other), "no such file")
+	if _, err := os.Stat(filepath.Join(home, "data", "qnr2-"+other+".db")); !os.IsNotExist(err) {
+		t.Fatal("window created a candidate database")
+	}
+}
 
 func TestSnapshotHomeLockAndSelection(t *testing.T) {
 	root := filepath.Join(t.TempDir(), "net")

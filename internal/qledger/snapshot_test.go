@@ -200,6 +200,18 @@ func TestSnapshotReplayAndRenewal(t *testing.T) {
 	b := openRestored(t, db2, renewed)
 	matchApplications(t, f.app, b)
 	applyBoth(t, f.app, b, fifth)
+	headers := []*types.SignedHeader{
+		f.signed(t, f.successor, types.BlockIDFlagCommit),
+		f.signed(t, fourth, types.BlockIDFlagCommit),
+		next,
+	}
+	window := compareWindowExports(t, f.app, headers)
+	if w := compareWindowExports(t, b, headers[2:]); !reflect.DeepEqual(w.Rows, window.Rows[2:]) {
+		t.Fatal("restored window disagrees with full history")
+	}
+	if _, err := b.SnapshotWindow(ctx, headers); err == nil {
+		t.Fatal("measured a row below the restored base")
+	}
 	appMust(t, b.Close())
 	matchApplications(t, f.app, openRestored(t, db2, renewed))
 }

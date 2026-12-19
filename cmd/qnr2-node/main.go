@@ -41,11 +41,14 @@ func run(ctx context.Context, args []string) error {
 	if len(args) > 0 && args[0] == "inspect-snapshot" {
 		return inspectSnapshotCommand(ctx, args[1:], os.Stdout)
 	}
+	if len(args) > 0 && args[0] == "snapshot-window" {
+		return snapshotWindowCommand(ctx, args[1:], os.Stdout)
+	}
 	if len(args) > 0 && (args[0] == "snapshot" || args[0] == "restore") {
 		return snapshotCommand(ctx, args)
 	}
 	if len(args) == 0 || (args[0] != "init" && args[0] != "start") {
-		return errors.New("usage: qnr2-node init|start|snapshot|restore|inspect-snapshot --experimental [options]")
+		return errors.New("usage: qnr2-node init|start|snapshot|restore|inspect-snapshot|snapshot-window --experimental [options]")
 	}
 	flags := flag.NewFlagSet(args[0], flag.ContinueOnError)
 	opt := flags.Bool("experimental", false, "enable disposable QNR2 network")

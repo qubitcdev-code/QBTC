@@ -29,6 +29,55 @@ def compare(source, restored, local):
     require(0 < restored["height"] < restored["tip"], "missing replay tail")
 
 
+def check_window(window, pin, start, payments, exports):
+    # Every transfer spends one output and creates one in this rehearsal.
+    tip = window["tip"]
+    require(window["manifest_sha256"] == pin and window["chain_id"] == exports[0]["chain_id"],
+            "wrong window identity")
+    require(window["max_snapshot_bytes"] == 32 << 20 and window["max_live_coins"] == 262143,
+            "wrong snapshot limits")
+    require(tip == exports[-1]["tip"] and 1 <= tip - start <= 79 and
+            window["latest_fitting_height"] == tip - 1 and
+            [r["height"] for r in window["rows"]] == list(range(start, tip)), "wrong window range")
+    for r in window["rows"]:
+        ids = 50 + sum(h <= r["height"] for h in payments)
+        require(r["permanent_ids"] == ids and r["live_coins"] == 50 and r["records"] == ids + 51,
+                "wrong window record counts")
+        size = 164 + r["certificate_bytes"] + r["journal_bytes"] + 421 + 50 * 94 + ids * 34
+        require(r["fits_bytes"] is True and r["fits_coins"] is True and r["snapshot_version"] == 1
+                and r["required_bytes"] == size, "wrong snapshot sizing")
+    for export in exports:
+        row = window["rows"][export["height"] - start]
+        require(row["required_bytes"] == export["snapshot_bytes"] and
+                all(row[k] == export[k] for k in ("height", "app_hash", "results_hash")),
+                "window disagrees with export")
+
+
+def measure_window(tag, common, home, pin, start, payments, exports, source=None):
+    # Stage only the stopped engine, identity and selected application.
+    # Neither the signer nor the original home is mounted in this container.
+    name = f"qnr2-{source}.db" if source else "qnr2.db"
+    with tempfile.TemporaryDirectory(dir=home.parent) as tmp:
+        copy = Path(tmp)
+        for folder in ("config", "data"):
+            (copy / folder).mkdir(mode=0o700)
+        files = ["qnr2.json", "config/genesis.json", "data/" + name]
+        if (home / "data/qnr2-retention").exists():
+            files.append("data/qnr2-retention")
+        for item in files:
+            shutil.copy(home / item, copy / item)
+        for store in ("state.db", "blockstore.db"):
+            shutil.copytree(home / "data" / store, copy / "data" / store)
+        before = digest(copy / "data" / name)
+        output = docker("run", "--rm", *common, "--network=none", "-v", f"{copy}:/home", tag,
+                        "/node", "snapshot-window", "--experimental", "--home", "/home",
+                        "--height", start, "--manifest-pin", pin, *(["--source-pin", source] if source else []))
+        require(digest(copy / "data" / name) == before, "window changed the application file")
+        window = json.loads(output)
+        check_window(window, pin, start, payments, exports)
+        return window
+
+
 def check_money(manifest, report, candidate):
     # The independent replay checked all spends and owner balances.
     # Empty blocks after its checkpoint do not move coins or charge fees.
@@ -191,7 +240,8 @@ def run(args, work):
                 require(row[key] == report[key], f"wrong post-recovery {key}")
             check_money(manifest, report, row)
         # Take another base with both spent inputs and follow-up transfers.
-        heights = {json.loads(x)["Height"] for x in (out / "transactions.jsonl").read_text().splitlines()}
+        payments = [json.loads(x)["Height"] for x in (out / "transactions.jsonl").read_text().splitlines()]
+        heights = set(payments)
         require(len(heights) >= 2, "need a nonempty suffix")
         first = min(heights)
         middle = checkpoint(0, "snapshot", first, "middle", "--source-pin", pin)
@@ -202,6 +252,17 @@ def run(args, work):
         summary = dict(manifest_sha256=manifest_pin, base=base, local=local, restored=restored,
                        latest=latest, archive=archive, replicas=replicas, metrics=metrics,
                        middle=middle, normal=normal, recovered=recovered)
+        if args.window:
+            # The final row uses this node's seen commit. The nodes can have
+            # different tips or vote sets at their respective tips.
+            tail = checkpoint(0, "snapshot", latest["tip"] - 1, "tail", "--source-pin", pin)
+            end = checkpoint(4, "snapshot", archive["tip"] - 1, "end")
+            summary["window_exports"] = dict(restored=tail, archive=end)
+            summary["windows"] = dict(
+                restored=measure_window(tag, common, homes[0], manifest_pin, height, payments,
+                                        [base, middle, latest, tail], pin),
+                archive=measure_window(tag, common, homes[4], manifest_pin, height, payments,
+                                       [base, normal, archive, end]))
         if args.inspect:
             summary["inspection"] = inspect_export(tag, label, out / "manifest.bin", manifest_pin,
                                                    files / "full", archive, report)
@@ -224,6 +285,7 @@ def main():
     for arg in ("node", "load", "evidence"):
         parser.add_argument("--" + arg, type=Path, required=True)
     parser.add_argument("--inspect", action="store_true", help="verify the public export in a read-only container")
+    parser.add_argument("--window", action="store_true", help="compare retained heights with measured exports")
     parser.add_argument("--wallet", type=Path, help="also check live and historical owner discovery")
     args = parser.parse_args()
     require(all(p.is_file() for p in (args.node, args.load)), "expected Linux binaries")

@@ -1,5 +1,9 @@
 # Offline QNR2 application checkpoints
 
+Before exporting, [measure the retained window](qnr2-snapshot-window.md)
+on a stopped home to check the exact file size and live coin limits at
+each candidate height.
+
 To verify a portable file and [inspect its capacity](qnr2-inspection.md)
 without an engine, use `qnr2-node inspect-snapshot`.
 For the private disk tree used by restoration, replay and wallet
