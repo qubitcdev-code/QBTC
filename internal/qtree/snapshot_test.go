@@ -60,7 +60,7 @@ func TestSnapshotRootRejectsIncompleteInput(t *testing.T) {
 		{"error", 1, []string{"a"}, []byte{1}, failure},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			root, err := SnapshotRoot(tc.count, func(visit func([]byte, []byte) error) error {
+			scan := func(visit func([]byte, []byte) error) error {
 				if tc.count < 0 || tc.count > 1<<20 {
 					t.Fatal("visited a source outside the memory bound")
 				}
@@ -69,10 +69,16 @@ func TestSnapshotRootRejectsIncompleteInput(t *testing.T) {
 					_ = visit([]byte(key), tc.value)
 				}
 				return tc.err
-			})
+			}
+			root, err := SnapshotRoot(tc.count, scan)
 			if err == nil || root != (digest{}) || (tc.err != nil && !errors.Is(err, tc.err)) {
 				t.Fatal("expected no root and a scan failure", root, err)
 			}
+			db := open(t, filepath.Join(t.TempDir(), "tree"))
+			if err := RebuildSnapshot(db, tc.count, scan, empty); err == nil || (tc.err != nil && !errors.Is(err, tc.err)) {
+				t.Fatal("expected a failed import", err)
+			}
+			requireIncomplete(t, db)
 		})
 	}
 }

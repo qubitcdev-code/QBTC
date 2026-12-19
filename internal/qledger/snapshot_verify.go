@@ -37,15 +37,12 @@ func (s *snapshotData) verifyTree(g State) error {
 			return errSnapshot
 		}
 	}
-	if len(s.leaves) < 4 || len(s.leaves) > maxSnapshotSize {
-		return errSnapshot
-	}
-	n := le.Uint32(s.leaves)
-	if n == 0 || n > uint32((len(s.leaves)-4)/minRecordSize) {
-		return errSnapshot
+	n, err := snapshotRecordCount(s.leaves)
+	if err != nil {
+		return err
 	}
 	ids := 0
-	root, err := qtree.SnapshotRoot(int(n), func(visit func([]byte, []byte) error) error {
+	root, err := qtree.SnapshotRoot(n, func(visit func([]byte, []byte) error) error {
 		return walkSnapshot(s.leaves, func(k, v []byte) error {
 			if k[0] == 'I' {
 				ids++

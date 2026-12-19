@@ -99,17 +99,26 @@ func snapshotField(b *bytes.Buffer, limit int) []byte {
 	return b.Next(int(n))
 }
 
+// Validate the count against the bounded payload before allocating leaves.
+func snapshotRecordCount(raw []byte) (int, error) {
+	if len(raw) < 4 || len(raw) > maxSnapshotSize {
+		return 0, errSnapshot
+	}
+	n := le.Uint32(raw)
+	if n == 0 || n > uint32((len(raw)-4)/minRecordSize) {
+		return 0, errSnapshot
+	}
+	return int(n), nil
+}
+
 // The type byte determines both widths. Strict ordering excludes duplicates
 // even when importing the tree across multiple database transactions.
 func walkSnapshot(raw []byte, visit func([]byte, []byte) error) error {
-	if len(raw) < 4 || len(raw) > maxSnapshotSize {
-		return errSnapshot
+	n, err := snapshotRecordCount(raw)
+	if err != nil {
+		return err
 	}
-	n := le.Uint32(raw)
 	raw = raw[4:]
-	if n == 0 || n > uint32(len(raw)/minRecordSize) {
-		return errSnapshot
-	}
 	var prev []byte
 	var coins uint32
 	var header bool
