@@ -36,7 +36,8 @@ go build -o ./qnr2-node ./cmd/qnr2-node
 Use regular, stable input files. Supply each named option once. Both
 digests must be lowercase, nonzero, 64-character hexadecimal strings.
 The manifest must fit the existing QNR2 grant limit. The portable file
-must fit 32 MiB. Allow memory for those bytes, the decoded manifest,
+must fit 32 MiB for v1/v2 or 96 MiB for the optional
+[paged format](qnr2-paged-snapshot.md). Allow memory for those bytes, the decoded manifest,
 the journal row and 64 bytes of leaf digests per record, plus runtime
 overhead. The reader checks the manifest, exact file
 bytes, canonical encoding, signed successor, execution commitments,
@@ -56,7 +57,7 @@ contains no owner list or signing material.
 | `height`, `successor_height` | Execution H and its signed successor H+1 |
 | `app_hash`, `results_hash` | State and ordered execution results for H |
 | `snapshot_version`, `snapshot_bytes` | Canonical portable version and actual length |
-| `max_snapshot_bytes`, `remaining_bytes` | 33,554,432 and the unused bytes in this file |
+| `max_snapshot_bytes`, `remaining_bytes` | 33,554,432 for v1/v2 or 100,663,296 for v3, and that limit minus the file length |
 | `live_coins`, `max_live_coins`, `remaining_live_coins` | Live outputs including locked coins, 262,143 and the unused slots |
 | `permanent_ids`, `records` | All retained IDs including genesis and the total of IDs, coins and one monetary header |
 | `gross_atoms`, `burned_atoms`, `live_atoms`, `unclaimed_atoms` | Gross equals burned plus live plus unclaimed |
@@ -67,6 +68,10 @@ Amounts are decimal strings in atoms. Use exact integer arithmetic.
 Heights, byte sizes and counts are JSON integers. Preserve integer
 precision when reading them. All reported monetary values describe H,
 even when the exporting application advanced beyond H.
+
+A v3 report also includes `id_pages`, `max_permanent_ids` and
+`remaining_permanent_ids`. Each ID occupies 32 bytes on disk.
+Check the independent ID count and base budget even with bytes left.
 
 The v1/v2 boundary is 262,144 total records. Version 2 permits more
 permanent IDs without raising either limit. Spending multiple coins can

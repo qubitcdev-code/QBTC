@@ -37,13 +37,17 @@ func (s *snapshotData) verifyTree(g State) error {
 			return errSnapshot
 		}
 	}
-	n, err := snapshotRecordCount(s.leaves)
+	n, err := s.recordCount()
 	if err != nil {
 		return err
 	}
 	ids := 0
-	root, err := qtree.SnapshotRoot(n, func(visit func([]byte, []byte) error) error {
-		return walkSnapshot(s.leaves, func(k, v []byte) error {
+	compute := qtree.SnapshotRoot
+	if len(s.pages) > 0 {
+		compute = qtree.PagedSnapshotRoot
+	}
+	root, err := compute(n, func(visit func([]byte, []byte) error) error {
+		return s.walk(func(k, v []byte) error {
 			if k[0] == 'I' {
 				ids++
 			}
@@ -54,19 +58,25 @@ func (s *snapshotData) verifyTree(g State) error {
 		return errSnapshot
 	}
 
-	// The verified raw order is C, H, I. All IDs form a contiguous suffix
-	// of 33-byte keys and one-byte values. Search those original bytes
-	// without retaining a second copy of every permanent ID.
+	// Search the original authenticated bytes without a duplicate ID map.
+	// Both formats order IDs identically. V3 omits the type and value.
 	const width = 33 + 1
-	table := s.leaves[len(s.leaves)-ids*width:]
+	idAt := func(i int) []byte {
+		if len(s.pages) > 0 {
+			start := i % idsPerPage * 32
+			return s.pages[i/idsPerPage][start : start+32]
+		}
+		start := len(s.leaves) - (ids-i)*width + 1
+		return s.leaves[start : start+32]
+	}
 	getID := func(key []byte) ([]byte, error) {
-		i, ok := sort.Find(ids, func(i int) int {
-			return bytes.Compare(key, table[i*width:i*width+33])
+		_, ok := sort.Find(ids, func(i int) int {
+			return bytes.Compare(key[1:], idAt(i))
 		})
 		if !ok {
 			return nil, errSnapshot
 		}
-		return table[i*width+33 : (i+1)*width], nil
+		return []byte{1}, nil
 	}
 	for k, want := range g.changes {
 		if k[0] == 'I' {
@@ -75,7 +85,5 @@ func (s *snapshotData) verifyTree(g State) error {
 			}
 		}
 	}
-	return s.base.state.auditRecords(func(visit func([]byte, []byte) error) error {
-		return walkSnapshot(s.leaves, visit)
-	}, getID)
+	return s.base.state.auditRecords(s.walk, getID)
 }

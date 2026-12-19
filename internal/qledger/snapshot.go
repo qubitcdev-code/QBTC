@@ -53,6 +53,7 @@ type snapshotData struct {
 	base                          checkpoint
 	parent                        utxo.Hash
 	certificate, decision, leaves []byte
+	pages                         [][]byte
 }
 
 func decodeSuccessor(raw []byte) (*types.SignedHeader, error) {
@@ -118,7 +119,10 @@ func walkSnapshot(raw []byte, visit func([]byte, []byte) error) error {
 	if err != nil {
 		return err
 	}
-	raw = raw[4:]
+	return walkRecords(raw[4:], n, false, visit)
+}
+
+func walkRecords(raw []byte, n int, paged bool, visit func([]byte, []byte) error) error {
 	var prev []byte
 	var coins uint32
 	var header bool
@@ -138,6 +142,9 @@ func walkSnapshot(raw []byte, visit func([]byte, []byte) error) error {
 			header = true
 			k, v = 1, stateHeaderSize
 		case 'I':
+			if paged {
+				return errSnapshot
+			}
 			k, v = 33, 1
 		default:
 			return errSnapshot
@@ -234,13 +241,24 @@ func snapshotInputs(network utxo.Hash, txs [][]byte) error {
 }
 
 func decodeSnapshot(raw, manifest []byte, pin utxo.Hash, g State, collectCoins bool) (*snapshotData, error) {
-	if len(raw) > maxSnapshotSize || pin == (utxo.Hash{}) || sha256.Sum256(raw) != pin {
+	p, err := splitSnapshot(raw)
+	if err != nil {
+		return nil, err
+	}
+	return p.decode(manifest, pin, g, collectCoins)
+}
+
+func (p snapshotParts) decode(manifest []byte, pin utxo.Hash, g State, collectCoins bool) (*snapshotData, error) {
+	if p.validate() != nil || pin == (utxo.Hash{}) || p.digest() != pin {
 		return nil, errSnapshot
 	}
-	in := bytes.NewBuffer(raw)
+	in := bytes.NewBuffer(p.base)
 	want := sha256.Sum256(manifest)
 	version := string(in.Next(len(snapshotMagic)))
-	if (version != snapshotMagic && version != snapshotMagicV2) || !bytes.Equal(in.Next(32), want[:]) || in.Len() < 8 {
+	if version == snapshotMagicV3 {
+		in.Next(8)
+	}
+	if !bytes.Equal(in.Next(32), want[:]) || in.Len() < 8 {
 		return nil, errSnapshot
 	}
 	h := int64(le.Uint64(in.Next(8)))
@@ -280,7 +298,8 @@ func decodeSnapshot(raw, manifest []byte, pin utxo.Hash, g State, collectCoins b
 		return nil, errSnapshot
 	}
 	s.leaves = in.Bytes()
-	if len(s.leaves) < 4 || version != snapshotVersion(le.Uint32(s.leaves)) {
+	s.pages = p.pages
+	if len(s.leaves) < 4 || (version != snapshotMagicV3 && version != snapshotVersion(le.Uint32(s.leaves))) {
 		return nil, errSnapshot
 	}
 	// Only the public wallet reader needs a second copy of all live coins.
@@ -288,7 +307,7 @@ func decodeSnapshot(raw, manifest []byte, pin utxo.Hash, g State, collectCoins b
 		s.Coins = make(map[utxo.Outpoint]Coin)
 	}
 	var header []byte
-	err = walkSnapshot(s.leaves, func(k, v []byte) error {
+	err = s.walk(func(k, v []byte) error {
 		switch k[0] {
 		case 'C':
 			p := utxo.Outpoint{TxID: utxo.Hash(k[1:33]), Index: le.Uint32(k[33:])}
@@ -329,6 +348,16 @@ func decodeSnapshot(raw, manifest []byte, pin utxo.Hash, g State, collectCoins b
 // ExportSnapshot publishes a canonical file for the execution immediately
 // preceding successor. Record the returned digest independently.
 func (a *Application) ExportSnapshot(path string, successor *types.SignedHeader) (utxo.Hash, error) {
+	return a.exportSnapshot(path, successor, false)
+}
+
+// ExportPagedSnapshot selects v3 explicitly. Never promote a legacy export
+// on overflow or derive the chosen format from the source database.
+func (a *Application) ExportPagedSnapshot(path string, successor *types.SignedHeader) (utxo.Hash, error) {
+	return a.exportSnapshot(path, successor, true)
+}
+
+func (a *Application) exportSnapshot(path string, successor *types.SignedHeader, paged bool) (utxo.Hash, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if !a.initialized || a.fatal != nil || a.pending != nil || successor == nil || successor.Header == nil || successor.Height < 2 {
@@ -359,25 +388,27 @@ func (a *Application) ExportSnapshot(path string, successor *types.SignedHeader)
 	if err != nil || len(cert) > maxSnapshotHeader {
 		return utxo.Hash{}, errSnapshot
 	}
-	x := snapshotExport{height: h, certificate: cert}
+	x := snapshotExport{height: h, certificate: cert, paged: paged}
 	if err = s.audit(*g, &x); err != nil {
 		return utxo.Hash{}, err
 	}
-	pin := sha256.Sum256(x.file)
+	pin := x.file.digest()
 	// Reparse the exact bytes and authenticate the successor, monetary
 	// header and checkpoint. Capture already audited the reconstructed tree.
-	if _, err = decodeSnapshot(x.file, s.manifest, pin, *g, false); err != nil {
+	if _, err = x.file.decode(s.manifest, pin, *g, false); err != nil {
 		return utxo.Hash{}, err
 	}
-	if err = writeSnapshotFile(path, x.file); err != nil {
+	if err = x.file.publish(path); err != nil {
 		return utxo.Hash{}, err
 	}
 	return pin, nil
 }
 
 type snapshotExport struct {
-	height            int64
-	certificate, file []byte
+	height      int64
+	certificate []byte
+	paged       bool
+	file        snapshotParts
 }
 
 // Capture only from the independent reconstruction of the audited source.
@@ -397,7 +428,12 @@ func (x *snapshotExport) capture(source, tree *bolt.Tx, manifest []byte, c check
 		return errSnapshot
 	}
 	m := sha256.Sum256(manifest)
-	raw := append([]byte(snapshotMagic), m[:]...)
+	raw := []byte(snapshotMagic)
+	if x.paged {
+		raw = make([]byte, pagedPrefixSize, pagedPrefixSize+len(m))
+		copy(raw, snapshotMagicV3)
+	}
+	raw = append(raw, m[:]...)
 	raw = le.AppendUint64(raw, uint64(x.height))
 	raw = le.AppendUint32(raw, uint32(len(x.certificate)))
 	raw = append(raw, x.certificate...)
@@ -407,9 +443,34 @@ func (x *snapshotExport) capture(source, tree *bolt.Tx, manifest []byte, c check
 	raw = append(raw, d...)
 	offset := len(raw)
 	raw = le.AppendUint32(raw, 0)
-	var count uint32
+	var count, ids, coins uint32
 	err := c.state.index.Walk(tree, func(k, v []byte) error {
+		if x.paged && len(k) == 37 && k[0] == 'C' {
+			coins++
+			if coins > maxSnapshotCoins {
+				return errPagedCapacity
+			}
+		}
+		if x.paged && len(k) == 33 && k[0] == 'I' {
+			if ids >= maxPagedIDs {
+				return errPagedCapacity
+			}
+			if len(v) != 1 || v[0] != 1 {
+				return errSnapshot
+			}
+			if ids%idsPerPage == 0 {
+				x.file.pages = append(x.file.pages, make([]byte, 0, idPageSize))
+			}
+			i := len(x.file.pages) - 1
+			x.file.pages[i] = append(x.file.pages[i], k[1:]...)
+			ids++
+			count++
+			return nil
+		}
 		if len(k)+len(v) > maxSnapshotSize-len(raw) {
+			if x.paged {
+				return errPagedCapacity
+			}
 			return errSnapshotCapacity
 		}
 		count++
@@ -421,7 +482,12 @@ func (x *snapshotExport) capture(source, tree *bolt.Tx, manifest []byte, c check
 		return err
 	}
 	le.PutUint32(raw[offset:], count)
-	copy(raw, snapshotVersion(count))
-	x.file = raw
+	if x.paged {
+		le.PutUint32(raw[16:], uint32(len(raw)))
+		le.PutUint32(raw[20:], ids)
+	} else {
+		copy(raw, snapshotVersion(count))
+	}
+	x.file.base = raw
 	return nil
 }

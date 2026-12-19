@@ -25,6 +25,7 @@ type SnapshotWindow struct {
 	Tip      int64              `json:"tip"`
 	MaxBytes int64              `json:"max_snapshot_bytes"`
 	MaxCoins int64              `json:"max_live_coins"`
+	MaxIDs   int64              `json:"max_permanent_ids,omitempty"`
 	Latest   *int64             `json:"latest_fitting_height"`
 	Rows     []SnapshotCapacity `json:"rows"`
 }
@@ -41,6 +42,7 @@ type SnapshotCapacity struct {
 	RequiredBytes    int64  `json:"required_bytes"`
 	FitsBytes        bool   `json:"fits_bytes"`
 	FitsCoins        bool   `json:"fits_coins"`
+	FitsIDs          *bool  `json:"fits_ids,omitempty"`
 	Version          int    `json:"snapshot_version,omitempty"`
 }
 
@@ -49,16 +51,25 @@ type snapshotCounts struct {
 }
 
 func (c snapshotCounts) measure(certificate, row int) (SnapshotCapacity, error) {
+	return c.size(certificate, row, false)
+}
+
+func (c snapshotCounts) size(certificate, row int, paged bool) (SnapshotCapacity, error) {
 	// Magic, manifest, height, two lengths, parent, decision and count.
 	const framing = len(snapshotMagic) + 32 + 8 + 4 + 4 + 32 + 64 + 4
 	if certificate < 1 || certificate > maxSnapshotHeader || row < 64 || row > maxSnapshotRow || c.ids < 0 || c.coins < 0 {
 		return SnapshotCapacity{}, errSnapshot
 	}
 	n := int64(framing + certificate + row + 1 + stateHeaderSize)
-	if c.ids > (math.MaxInt64-n)/34 {
+	width, limit := int64(34), int64(maxSnapshotSize)
+	if paged {
+		n += 8
+		width, limit = 32, maxPagedSize
+	}
+	if c.ids > (math.MaxInt64-n)/width {
 		return SnapshotCapacity{}, errSnapshot
 	}
-	n += c.ids * 34
+	n += c.ids * width
 	if c.coins > (math.MaxInt64-n)/94 {
 		return SnapshotCapacity{}, errSnapshot
 	}
@@ -66,9 +77,16 @@ func (c snapshotCounts) measure(certificate, row int) (SnapshotCapacity, error) 
 	r := SnapshotCapacity{
 		CertificateBytes: certificate, JournalBytes: row,
 		IDs: c.ids, LiveCoins: c.coins, Records: c.ids + c.coins + 1,
-		RequiredBytes: n, FitsBytes: n <= maxSnapshotSize, FitsCoins: c.coins <= maxSnapshotCoins,
+		RequiredBytes: n, FitsBytes: n <= limit, FitsCoins: c.coins <= maxSnapshotCoins,
 	}
-	if r.FitsBytes && r.FitsCoins {
+	if paged {
+		ok := c.ids > 0 && c.ids <= maxPagedIDs
+		r.FitsIDs = &ok
+		r.FitsBytes = r.FitsBytes && n-width*c.ids <= maxSnapshotSize
+		if r.FitsBytes && r.FitsCoins && ok {
+			r.Version = 3
+		}
+	} else if r.FitsBytes && r.FitsCoins {
 		r.Version = 1
 		if r.Records > maxV1Records {
 			r.Version = 2
@@ -111,6 +129,15 @@ func (c *snapshotCounts) undo(network utxo.Hash, b Block) error {
 // state. Count the tip once, then walk the matching audited journal back
 // through the bounded suffix without reconstructing a tree per height.
 func (a *Application) SnapshotWindow(ctx context.Context, successors []*types.SignedHeader) (SnapshotWindow, error) {
+	return a.snapshotWindow(ctx, successors, false)
+}
+
+// PagedSnapshotWindow uses the v3 envelope and permanent ID page budget.
+func (a *Application) PagedSnapshotWindow(ctx context.Context, successors []*types.SignedHeader) (SnapshotWindow, error) {
+	return a.snapshotWindow(ctx, successors, true)
+}
+
+func (a *Application) snapshotWindow(ctx context.Context, successors []*types.SignedHeader, paged bool) (SnapshotWindow, error) {
 	var w SnapshotWindow
 	err := a.view(func(tx *bolt.Tx, s State) error {
 		store := a.store
@@ -125,6 +152,10 @@ func (a *Application) SnapshotWindow(ctx context.Context, successors []*types.Si
 		pin := sha256.Sum256(store.manifest)
 		w = SnapshotWindow{ChainID: a.doc.ChainID, Manifest: hex.EncodeToString(pin[:]), Tip: s.height,
 			MaxBytes: maxSnapshotSize, MaxCoins: maxSnapshotCoins, Rows: make([]SnapshotCapacity, len(successors))}
+		if paged {
+			w.MaxIDs = maxPagedIDs
+			w.MaxBytes = maxPagedSize
+		}
 		var counts snapshotCounts
 		var header bool
 		if err := s.index.Walk(tx, func(k, v []byte) error {
@@ -189,7 +220,7 @@ func (a *Application) SnapshotWindow(ctx context.Context, successors []*types.Si
 				!bytes.Equal(signed.LastResultsHash, sm.TxResultsHash(response(utxo.Hash(raw[:32]), len(b.Transactions)).TxResults)) {
 				return errSnapshot
 			}
-			r, err := counts.measure(len(cert), len(raw))
+			r, err := counts.size(len(cert), len(raw), paged)
 			if err != nil {
 				return err
 			}

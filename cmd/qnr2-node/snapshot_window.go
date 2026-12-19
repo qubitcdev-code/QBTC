@@ -16,7 +16,8 @@ import (
 
 func snapshotWindowCommand(ctx context.Context, args []string, out io.Writer) error {
 	flags := flag.NewFlagSet("snapshot-window", flag.ContinueOnError)
-	var opt bool
+	var opt, paged bool
+	pagedOption(flags, &paged)
 	var dir, manifest, source string
 	var height int64
 	flags.BoolFunc("experimental", "enable offline QNR2 snapshot sizing", func(v string) error {
@@ -64,7 +65,7 @@ func snapshotWindowCommand(ctx context.Context, args []string, out io.Writer) er
 	if pin != sha256.Sum256(h.manifest) {
 		return errors.New("unexpected manifest pin")
 	}
-	report, err := h.snapshotWindow(ctx, height, source)
+	report, err := h.snapshotWindow(ctx, height, source, paged)
 	if err != nil {
 		return err
 	}
@@ -74,7 +75,7 @@ func snapshotWindowCommand(ctx context.Context, args []string, out io.Writer) er
 	return json.NewEncoder(out).Encode(report)
 }
 
-func (h *nodeHome) snapshotWindow(ctx context.Context, height int64, source string) (w qledger.SnapshotWindow, err error) {
+func (h *nodeHome) snapshotWindow(ctx context.Context, height int64, source string, paged bool) (w qledger.SnapshotWindow, err error) {
 	a, err := h.openApplication(source, false)
 	if err != nil {
 		return w, err
@@ -89,6 +90,9 @@ func (h *nodeHome) snapshotWindow(ctx context.Context, height int64, source stri
 	}
 	if err = checkStartup(a, h.doc, h.config.DBDir()); err != nil {
 		return w, err
+	}
+	if paged {
+		return a.PagedSnapshotWindow(ctx, successors)
 	}
 	return a.SnapshotWindow(ctx, successors)
 }

@@ -17,6 +17,9 @@ from qnr2_live import docker, require
 
 
 SUBNET = "172.29.209.0/24"
+MAX_IDS = 2_097_152
+V1 = b"QNR2/SNAPSHOT/1\0"
+V3 = b"QNR2/SNAPSHOT/3\0"
 
 
 def compare(source, restored, local):
@@ -29,13 +32,29 @@ def compare(source, restored, local):
     require(0 < restored["height"] < restored["tip"], "missing replay tail")
 
 
-def check_window(window, pin, start, payments, exports):
+def compare_formats(default, paged, v1, v3):
+    # On the same stopped observer, the only differences are the framing
+    # and the encoding of the 50 grant IDs and 50 accepted transfers.
+    for key in ("chain_id", "height", "app_hash", "results_hash"):
+        require(default[key] == paged[key], f"formats disagree on {key}")
+    require(v1.startswith(V1) and v3.startswith(V3), "wrong snapshot magic")
+    base = int.from_bytes(v3[16:20], "little")
+    require(int.from_bytes(v3[20:24], "little") == 100 and base >= 24 and len(v3) == base + 100 * 32,
+            "wrong paged framing")
+    ids = b"".join(b"I" + v3[k:k+32] + b"\x01" for k in range(base, len(v3), 32))
+    require(v1 == V1 + v3[24:base] + ids, "paged export changed default snapshot bytes")
+
+
+def check_window(window, pin, start, payments, exports, paged=False):
     # Every transfer spends one output and creates one in this rehearsal.
     tip = window["tip"]
     require(window["manifest_sha256"] == pin and window["chain_id"] == exports[0]["chain_id"],
             "wrong window identity")
-    require(window["max_snapshot_bytes"] == 32 << 20 and window["max_live_coins"] == 262143,
+    limit = (96 if paged else 32) << 20
+    require(window["max_snapshot_bytes"] == limit and window["max_live_coins"] == 262143,
             "wrong snapshot limits")
+    require(window.get("max_permanent_ids") == MAX_IDS if paged else "max_permanent_ids" not in window,
+            "wrong window ID limit")
     require(tip == exports[-1]["tip"] and 1 <= tip - start <= 79 and
             window["latest_fitting_height"] == tip - 1 and
             [r["height"] for r in window["rows"]] == list(range(start, tip)), "wrong window range")
@@ -43,9 +62,12 @@ def check_window(window, pin, start, payments, exports):
         ids = 50 + sum(h <= r["height"] for h in payments)
         require(r["permanent_ids"] == ids and r["live_coins"] == 50 and r["records"] == ids + 51,
                 "wrong window record counts")
-        size = 164 + r["certificate_bytes"] + r["journal_bytes"] + 421 + 50 * 94 + ids * 34
-        require(r["fits_bytes"] is True and r["fits_coins"] is True and r["snapshot_version"] == 1
-                and r["required_bytes"] == size, "wrong snapshot sizing")
+        size = 164 + r["certificate_bytes"] + r["journal_bytes"] + 421 + 50 * 94
+        size += 8 + ids * 32 if paged else ids * 34
+        require(r.get("fits_ids") is True if paged else "fits_ids" not in r, "wrong window ID fit")
+        require(r["fits_bytes"] is True and r["fits_coins"] is True and r["required_bytes"] == size and
+                type(r["snapshot_version"]) is int and r["snapshot_version"] == (3 if paged else 1),
+                "wrong snapshot sizing")
     for export in exports:
         row = window["rows"][export["height"] - start]
         require(row["required_bytes"] == export["snapshot_bytes"] and
@@ -53,7 +75,7 @@ def check_window(window, pin, start, payments, exports):
                 "window disagrees with export")
 
 
-def measure_window(tag, common, home, pin, start, payments, exports, source=None):
+def measure_window(tag, common, home, pin, start, payments, exports, source=None, paged=False):
     # Stage only the stopped engine, identity and selected application.
     # Neither the signer nor the original home is mounted in this container.
     name = f"qnr2-{source}.db" if source else "qnr2.db"
@@ -71,10 +93,11 @@ def measure_window(tag, common, home, pin, start, payments, exports, source=None
         before = digest(copy / "data" / name)
         output = docker("run", "--rm", *common, "--network=none", "-v", f"{copy}:/home", tag,
                         "/node", "snapshot-window", "--experimental", "--home", "/home",
-                        "--height", start, "--manifest-pin", pin, *(["--source-pin", source] if source else []))
+                        "--height", start, "--manifest-pin", pin, *(["--source-pin", source] if source else []),
+                        *(["--paged"] if paged else []))
         require(digest(copy / "data" / name) == before, "window changed the application file")
         window = json.loads(output)
-        check_window(window, pin, start, payments, exports)
+        check_window(window, pin, start, payments, exports, paged=paged)
         return window
 
 
@@ -93,7 +116,7 @@ def check_money(manifest, report, candidate):
             candidate["tip_burned_atoms"] == report["burned"], "wrong fee split")
 
 
-def inspect_export(tag, label, manifest, pin, path, archive, report):
+def inspect_export(tag, label, manifest, pin, path, archive, report, paged=False):
     """Check the 50-grant rehearsal at H, without mounting a home or a scratch tree."""
     require(archive["height"] == report["height"] and report["transfers"] == 50 and
             report["claims"] == 0, "wrong inspection workload")
@@ -105,12 +128,15 @@ def inspect_export(tag, label, manifest, pin, path, archive, report):
     seen = json.loads(line)
     # Compare execution totals with the verified report. The exporter's
     # tip may include security rewards earned after this checkpoint.
+    limit = (96 if paged else 32) << 20
     expected = dict(chain_id=report["chain"], height=report["height"], successor_height=report["height"] + 1,
                     app_hash=report["app_hash"], results_hash=report["results_hash"], manifest_sha256=pin,
-                    snapshot_sha256=archive["sha256"], snapshot_version=1, snapshot_bytes=path.stat().st_size,
-                    max_snapshot_bytes=32 << 20, remaining_bytes=(32 << 20) - path.stat().st_size,
+                    snapshot_sha256=archive["sha256"], snapshot_version=3 if paged else 1, snapshot_bytes=path.stat().st_size,
+                    max_snapshot_bytes=limit, remaining_bytes=limit - path.stat().st_size,
                     live_coins=50, max_live_coins=262143, remaining_live_coins=262093,
                     permanent_ids=100, records=151, rewards_atoms=report["subsidies"])
+    if paged:
+        expected.update(max_permanent_ids=MAX_IDS, remaining_permanent_ids=MAX_IDS - 100, id_pages=1)
     for name in ("gross", "burned", "live", "unclaimed", "issued", "fees", "redeemed"):
         expected[name + "_atoms"] = report[name]
     require(isinstance(seen, dict) and seen.keys() == expected.keys(), "wrong inspection fields")
@@ -173,12 +199,16 @@ def run(args, work):
         docker("rm", *nodes)
         nodes.clear()
 
-    def checkpoint(i, mode, height, name, *extra):
+    def checkpoint(i, mode, height, name, *extra, paged=args.paged):
         line = docker("run", "--rm", *common, "--network=none", "-v", f"{homes[i]}:/home",
                       "-v", f"{files}:/public", tag, "/node", mode, "--experimental", "--home", "/home",
-                      "--manifest-pin", manifest_pin, "--file", f"/public/{name}", "--height", height, *extra)
+                      "--manifest-pin", manifest_pin, "--file", f"/public/{name}", "--height", height, *extra,
+                      *(["--paged"] if mode == "snapshot" and paged else []))
         row = json.loads(line)
         require(row["height"] == height and row["sha256"] == digest(files / name), "wrong export pin")
+        with (files / name).open("rb") as f:
+            require(f.read(16) == (V3 if paged else V1), "unexpected snapshot format")
+        require(row["snapshot_bytes"] == (files / name).stat().st_size, "wrong export length")
         return row
 
     docker("build", "--network=none", "-t", tag, image)
@@ -252,6 +282,10 @@ def run(args, work):
         summary = dict(manifest_sha256=manifest_pin, base=base, local=local, restored=restored,
                        latest=latest, archive=archive, replicas=replicas, metrics=metrics,
                        middle=middle, normal=normal, recovered=recovered)
+        if args.paged:
+            default = checkpoint(4, "snapshot", report["height"], "default", paged=False)
+            compare_formats(default, archive, (files / "default").read_bytes(), (files / "full").read_bytes())
+            summary["default_export"] = default
         if args.window:
             # The final row uses this node's seen commit. The nodes can have
             # different tips or vote sets at their respective tips.
@@ -260,12 +294,15 @@ def run(args, work):
             summary["window_exports"] = dict(restored=tail, archive=end)
             summary["windows"] = dict(
                 restored=measure_window(tag, common, homes[0], manifest_pin, height, payments,
-                                        [base, middle, latest, tail], pin),
+                                        [base, middle, latest, tail], pin, paged=args.paged),
                 archive=measure_window(tag, common, homes[4], manifest_pin, height, payments,
-                                       [base, normal, archive, end]))
+                                       [base, normal, archive, end], paged=args.paged))
         if args.inspect:
             summary["inspection"] = inspect_export(tag, label, out / "manifest.bin", manifest_pin,
-                                                   files / "full", archive, report)
+                                                   files / "full", archive, report, paged=args.paged)
+            if args.paged:
+                summary["default_inspection"] = inspect_export(tag, label, out / "manifest.bin", manifest_pin,
+                                                               files / "default", default, report)
         if args.wallet:
             matched = checkpoint(4, "snapshot", follow["height"], "follow")
             for key in ("height", "chain_id", "app_hash", "results_hash"):
@@ -286,6 +323,7 @@ def main():
         parser.add_argument("--" + arg, type=Path, required=True)
     parser.add_argument("--inspect", action="store_true", help="verify the public export in a read-only container")
     parser.add_argument("--window", action="store_true", help="compare retained heights with measured exports")
+    parser.add_argument("--paged", action="store_true", help="exercise v3 exports and compare the ordinary v1 file")
     parser.add_argument("--wallet", type=Path, help="also check live and historical owner discovery")
     args = parser.parse_args()
     require(all(p.is_file() for p in (args.node, args.load)), "expected Linux binaries")

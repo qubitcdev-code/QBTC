@@ -318,6 +318,9 @@ func checkSnapshotCoinWindow(t *testing.T, f walletFixture, prev *types.Block, s
 	if _, err := restored.ExportSnapshot(rejected, headers[1]); !errors.Is(err, errSnapshotCapacity) {
 		t.Fatal("unexpected live coin overflow result", err)
 	}
+	if _, err := restored.ExportPagedSnapshot(rejected, headers[1]); !errors.Is(err, errPagedCapacity) {
+		t.Fatal("wrong paged live coin capacity result", err)
+	}
 	if _, err := os.Lstat(rejected); !os.IsNotExist(err) {
 		t.Fatal("published an oversized snapshot", err)
 	}

@@ -31,7 +31,11 @@ or roll back signing material as part of application recovery. Publication
 of a ready node is a separate offline step. This format enables no public
 state sync or automatic fallback to genesis replay.
 
-## Canonical portable file
+## Default portable file
+
+Versions 1 and 2 use the layout below. The optional
+[paged format](qnr2-paged-snapshot.md) stores the same state with
+a separate budget for permanent IDs. Select it explicitly on export.
 
 All integers use little endian unless defined by an embedded protocol.
 The maximum file size is 32 MiB. Fields occur once in this order.

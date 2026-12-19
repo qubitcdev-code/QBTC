@@ -324,6 +324,8 @@ The gateway deadline is 20 seconds per query. A timeout or unavailable
 history yields no balance. Retry after a transient failure or use a
 newer snapshot if history was pruned. Never treat a failed query as an
 empty address. The local index supports up to 262,143 live coins.
+It accepts [paged snapshots](qnr2-paged-snapshot.md) with the same
+manifest and snapshot pin checks. Reset pagination when changing files.
 Permanent transaction IDs can grow throughout the session. A normal
 shutdown removes the private temporary database.
 

@@ -17,21 +17,43 @@ type auditLeaf struct {
 // soon as each visit returns. It must stop and return the first error.
 type snapshotScan = func(visit func(key, value []byte) error) error
 
+const legacySnapshotRecords = 1 << 20
+
+type snapshotLimits struct {
+	records, rawBytes int
+}
+
+func pagedLimits() snapshotLimits {
+	return snapshotLimits{records: 2_359_296, rawBytes: 100 << 20}
+}
+
 // SnapshotRoot computes a commitment from strictly ordered raw records. It
 // accepts at most 64 MiB of leaf digests, enough for every 32 MiB portable
 // checkpoint. It cannot validate an existing database. Use Audit for that.
 func SnapshotRoot(count int, scan snapshotScan) (digest, error) {
-	leaves, err := snapshotLeaves(count, scan, nil)
+	return snapshotLimits{records: legacySnapshotRecords}.root(count, scan)
+}
+
+// PagedSnapshotRoot applies the paged format's limits to the reconstructed
+// records, including the key prefixes and values omitted from ID pages.
+func PagedSnapshotRoot(count int, scan snapshotScan) (digest, error) {
+	return pagedLimits().root(count, scan)
+}
+
+func (l snapshotLimits) root(count int, scan snapshotScan) (digest, error) {
+	leaves, err := l.leaves(count, scan, nil)
 	if err != nil {
 		return digest{}, err
 	}
 	return reconstruct(leaves, nil)
 }
 
-func snapshotLeaves(count int, scan snapshotScan, put func([]byte, []byte) error) ([]auditLeaf, error) {
-	if count < 0 || count > 1<<20 || scan == nil {
+func (l snapshotLimits) leaves(count int, scan snapshotScan, put func([]byte, []byte) error) ([]auditLeaf, error) {
+	if count < 0 || count > l.records || scan == nil {
 		return nil, corrupt
 	}
+	// Only the original read-only entry point bounds the digest count alone.
+	remaining := l.rawBytes
 	leaves := make([]auditLeaf, 0, count)
 	var prev []byte
 	var failed error
@@ -43,6 +65,13 @@ func snapshotLeaves(count int, scan snapshotScan, put func([]byte, []byte) error
 			bytes.Compare(prev, k) >= 0 || v == nil {
 			failed = corrupt
 			return failed
+		}
+		if l.rawBytes != 0 {
+			if len(k) > remaining || len(v) > remaining-len(k) {
+				failed = corrupt
+				return failed
+			}
+			remaining -= len(k) + len(v)
 		}
 		if put != nil {
 			if failed = put(k, v); failed != nil {

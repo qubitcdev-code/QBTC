@@ -24,6 +24,9 @@ type SnapshotInspection struct {
 	RemainingBytes  int            `json:"remaining_bytes"`
 	Records         int            `json:"records"`
 	IDs             int            `json:"permanent_ids"`
+	MaxIDs          int            `json:"max_permanent_ids,omitempty"`
+	RemainingIDs    *int           `json:"remaining_permanent_ids,omitempty"`
+	IDPages         int            `json:"id_pages,omitempty"`
 	LiveCoins       int            `json:"live_coins"`
 	MaxCoins        int            `json:"max_live_coins"`
 	RemainingCoins  int            `json:"remaining_live_coins"`
@@ -67,7 +70,7 @@ func InspectSnapshot(manifestFile, file string, manifestPin, snapshotPin utxo.Ha
 	// Count the same validated bytes. A later stat or reread could describe
 	// a different file. The monetary header counts as exactly one record.
 	var coins, ids int
-	if err := walkSnapshot(s.leaves, func(key, _ []byte) error {
+	if err := s.walk(func(key, _ []byte) error {
 		switch key[0] {
 		case 'C':
 			coins++
@@ -78,16 +81,22 @@ func InspectSnapshot(manifestFile, file string, manifestPin, snapshotPin utxo.Ha
 	}); err != nil {
 		return nil, err
 	}
-	version := 1
+	version, limit, maxIDs := 1, maxSnapshotSize, 0
+	var remaining *int
 	if string(raw[:len(snapshotMagic)]) == snapshotMagicV2 {
 		version = 2
+	} else if len(s.pages) > 0 {
+		version, limit, maxIDs = 3, maxPagedSize, maxPagedIDs
+		free := maxIDs - ids
+		remaining = &free
 	}
 	return &SnapshotInspection{
 		Chain:       s.Successor.ChainID,
 		ManifestSHA: hex.EncodeToString(manifestPin[:]), SHA: hex.EncodeToString(snapshotPin[:]),
 		Height: state.Height(), SuccessorHeight: s.Successor.Height,
 		Root: hex.EncodeToString(s.Successor.AppHash), Results: hex.EncodeToString(s.Successor.LastResultsHash),
-		Version: version, Bytes: len(raw), MaxBytes: maxSnapshotSize, RemainingBytes: maxSnapshotSize - len(raw),
+		Version: version, Bytes: len(raw), MaxBytes: limit, RemainingBytes: limit - len(raw),
+		MaxIDs: maxIDs, RemainingIDs: remaining, IDPages: len(s.pages),
 		Records: coins + ids + 1, IDs: ids, LiveCoins: coins, MaxCoins: maxSnapshotCoins, RemainingCoins: maxSnapshotCoins - coins,
 		Gross: totals.Gross, Burned: totals.Burned, Live: state.Live(), Unclaimed: left,
 		Issued: totals.Issued, Rewards: totals.Rewards, Fees: counters.Fees, Redeemed: counters.Redeemed,

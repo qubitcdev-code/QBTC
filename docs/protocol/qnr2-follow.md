@@ -24,7 +24,8 @@ of enumeration to a remote user.
 
 ## Advance to one target
 
-1. Reconstruct the complete authenticated tree of the pinned v1 or v2
+1. Reconstruct the complete authenticated tree of the pinned v1, v2
+   or [v3](qnr2-paged-snapshot.md)
    snapshot at height H in a private, disposable database. Keep the
    historical address index immutable. Its signed header at H + 1 already
    fixes the first new block ID. Retain the checked time of H.
