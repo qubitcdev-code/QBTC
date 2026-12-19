@@ -44,6 +44,34 @@ def check_money(manifest, report, candidate):
             candidate["tip_burned_atoms"] == report["burned"], "wrong fee split")
 
 
+def inspect_export(tag, label, manifest, pin, path, archive, report):
+    """Check the 50-grant rehearsal at H, without mounting a home or a scratch tree."""
+    require(archive["height"] == report["height"] and report["transfers"] == 50 and
+            report["claims"] == 0, "wrong inspection workload")
+    line = docker("run", "--rm", "--label", label, "--network=none", "--read-only", "--pull=never",
+                  "--user", f"{os.getuid()}:{os.getgid()}", "--env", "TMPDIR=/missing",
+                  "-v", f"{manifest}:/manifest.bin:ro", "-v", f"{path}:/checkpoint:ro",
+                  tag, "/node", "inspect-snapshot", "--experimental", "--manifest", "/manifest.bin",
+                  "--manifest-pin", pin, "--file", "/checkpoint", "--snapshot-pin", archive["sha256"])
+    seen = json.loads(line)
+    # Compare execution totals with the verified report. The exporter's
+    # tip may include security rewards earned after this checkpoint.
+    expected = dict(chain_id=report["chain"], height=report["height"], successor_height=report["height"] + 1,
+                    app_hash=report["app_hash"], results_hash=report["results_hash"], manifest_sha256=pin,
+                    snapshot_sha256=archive["sha256"], snapshot_version=1, snapshot_bytes=path.stat().st_size,
+                    max_snapshot_bytes=32 << 20, remaining_bytes=(32 << 20) - path.stat().st_size,
+                    live_coins=50, max_live_coins=262143, remaining_live_coins=262093,
+                    permanent_ids=100, records=151, rewards_atoms=report["subsidies"])
+    for name in ("gross", "burned", "live", "unclaimed", "issued", "fees", "redeemed"):
+        expected[name + "_atoms"] = report[name]
+    require(isinstance(seen, dict) and seen.keys() == expected.keys(), "wrong inspection fields")
+    for key, value in expected.items():
+        require(type(seen[key]) is type(value) and seen[key] == value, f"wrong inspection {key}")
+    require(digest(manifest) == pin and digest(path) == archive["sha256"] and
+            seen["snapshot_bytes"] == archive["snapshot_bytes"], "changed inspection inputs")
+    return seen
+
+
 def cleanup(tag, network, label):
     # Include one-shot commands even after a client timeout.
     for name in docker("ps", "-aq", "--filter", "label=" + label).split():
@@ -174,6 +202,9 @@ def run(args, work):
         summary = dict(manifest_sha256=manifest_pin, base=base, local=local, restored=restored,
                        latest=latest, archive=archive, replicas=replicas, metrics=metrics,
                        middle=middle, normal=normal, recovered=recovered)
+        if args.inspect:
+            summary["inspection"] = inspect_export(tag, label, out / "manifest.bin", manifest_pin,
+                                                   files / "full", archive, report)
         if args.wallet:
             matched = checkpoint(4, "snapshot", follow["height"], "follow")
             for key in ("height", "chain_id", "app_hash", "results_hash"):
@@ -192,6 +223,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for arg in ("node", "load", "evidence"):
         parser.add_argument("--" + arg, type=Path, required=True)
+    parser.add_argument("--inspect", action="store_true", help="verify the public export in a read-only container")
     parser.add_argument("--wallet", type=Path, help="also check live and historical owner discovery")
     args = parser.parse_args()
     require(all(p.is_file() for p in (args.node, args.load)), "expected Linux binaries")

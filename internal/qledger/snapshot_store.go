@@ -3,7 +3,6 @@ package qledger
 import (
 	"bytes"
 	"crypto/sha256"
-	"errors"
 	"io"
 	"os"
 	"path/filepath"
@@ -126,33 +125,8 @@ func (s *snapshotData) rebuild(db *bolt.DB, genesis State) (checkpoint, error) {
 	return zero, err
 }
 
-// Wallet reads and offline inspections require the same full audit.
-// Close the scratch database before removing its private directory.
-func (s *snapshotData) verifyTree(g State) (err error) {
-	dir, err := os.MkdirTemp("", "qnr2-snapshot-*")
-	if err != nil {
-		return err
-	}
-	defer func() {
-		if cleanup := os.RemoveAll(dir); cleanup != nil {
-			err = errors.Join(err, cleanup)
-		}
-	}()
-	db, err := bolt.Open(filepath.Join(dir, "tree.db"), 0600, &bolt.Options{NoSync: true})
-	if err != nil {
-		return err
-	}
-	defer func() {
-		if closeErr := db.Close(); closeErr != nil {
-			err = errors.Join(err, closeErr)
-		}
-	}()
-	_, err = s.rebuild(db, g)
-	return err
-}
-
-// ReadSnapshot checks the portable digest and full tree in a disposable
-// reconstruction. It never opens the supplied file as a database.
+// ReadSnapshot checks the digest and reconstructs the full tree in memory.
+// Only the authenticated owner data and successor survive verification.
 func ReadSnapshot(path string, manifest []byte, pin utxo.Hash) (*Snapshot, error) {
 	s, g, _, err := loadSnapshotFile(path, manifest, pin, true)
 	if err != nil {

@@ -36,11 +36,13 @@ go build -o ./qnr2-node ./cmd/qnr2-node
 Use regular, stable input files. Supply each named option once. Both
 digests must be lowercase, nonzero, 64-character hexadecimal strings.
 The manifest must fit the existing QNR2 grant limit. The portable file
-must fit 32 MiB. Allow local temporary space for a private database
-larger than the input. The reader checks the manifest, exact file
+must fit 32 MiB. Allow memory for those bytes, the decoded manifest,
+the journal row and 64 bytes of leaf digests per record, plus runtime
+overhead. The reader checks the manifest, exact file
 bytes, canonical encoding, signed successor, execution commitments,
-reconstructed tree, genesis IDs and monetary invariants. The temporary
-tree is closed and removed before the command reports success.
+reconstructed tree, genesis IDs and monetary invariants. The
+[read-only check](qnr2-read-only.md) requires no writable scratch
+directory. Restore and live replay still need database storage.
 
 ## Result
 

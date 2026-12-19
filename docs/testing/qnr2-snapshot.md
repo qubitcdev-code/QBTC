@@ -142,10 +142,11 @@ successor spent it. This is an offline capacity test using public test
 keys and simulated block times. See the separate
 [sustained run](qnr2-sustained.md) for confirmation throughput.
 
-Reserve several GiB of temporary disk space. The 32 MiB cap applies
-only to the portable file. A complete journal, restored application,
-disposable verification tree, wallet index and database mappings require
-additional resources.
+Reserve several GiB of temporary disk space for the scale tests. The
+32 MiB cap applies only to the portable file. A complete journal,
+restored application, wallet index and database mappings require
+additional resources. [Read-only inspection](qnr2-read-only.md)
+reconstructs the canonical root in memory without an on-disk tree.
 
 ### Observed local results
 

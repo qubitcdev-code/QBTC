@@ -114,6 +114,9 @@ func TestDiscoverSignedSnapshot(t *testing.T) {
 		t.Fatal("unexpected independent scan", totals)
 	}
 
+	// Opening and reopening historical discovery must not require scratch
+	// storage. The separate durable wallet checkpoint remains writable.
+	t.Setenv("TMPDIR", filepath.Join(dir, "missing"))
 	args := []string{"--experimental", "--rpc", observer, "--manifest", path, "--pin", fmt.Sprintf("%x", sha256.Sum256(manifest)),
 		"--state", filepath.Join(dir, "state"), "--snapshot", file, "--snapshot-pin", hex.EncodeToString(pin[:]), "--init"}
 	for owner, total := range totals {
