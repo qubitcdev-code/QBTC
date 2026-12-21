@@ -107,6 +107,8 @@ class LongRun(unittest.TestCase):
             receipts.append(dict(Index=i, Fee=8 << (i % 3), Height=height, Status="admitted", SentUS=sent,
                                  AckUS=sent+100, IncludedUS=(height-1)*1_000_000, ConfirmedUS=height*1_000_000))
         result = performance(receipts, 1800, 1_980_000_000)
+        # Keep the original field order for byte comparisons with archived summaries.
+        self.assertEqual(list(result).index("lanes"), list(result).index("sustained_100_tps") + 1)
         self.assertEqual(sum(r["Fee"] for r in receipts), 3_696_000)
         self.assertEqual(result["confirmed_tps_with_drain"], 100)
         self.assertEqual(len(result["windows"]), 30)

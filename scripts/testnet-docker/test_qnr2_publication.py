@@ -34,6 +34,62 @@ class Publication(unittest.TestCase):
                            for k, kind in enumerate(("replica", "cold_replica")) for i in range(5))
         self.events.append(self.low)
 
+    def test_standard_partial_publications(self):
+        summary = self.path / "summary.json"
+        resources = self.path / "resources.json"
+        check.check_index_publication(self.path, False)
+        summary.write_text(json.dumps(dict(lanes=1024, offered_tps=110)))
+        check.check_index_publication(self.path, False)
+        resources.write_text(json.dumps(dict(rate=110)))
+        for profile, passed in (("smoke", False), ("sustained", True)):
+            result = dict(profile=profile, sustained_100_tps=passed)
+            summary.write_text(json.dumps(dict(**result, lanes=1024, offered_tps=110)))
+            check.check_index_publication(self.path, False, result=result)
+            summary.write_text(json.dumps(dict(result, sustained_100_tps=not passed)))
+            with self.assertRaisesRegex(ValueError, "sustained_100_tps"):
+                check.check_index_publication(self.path, False, result=result)
+
+    def test_standalone_legacy_publication(self):
+        for name in ("resources.json", "summary.json"):
+            path = self.path / name
+            path.write_text(json.dumps(dict(historical_counter=4)))
+            check.check_index_publication(self.path, False)
+            path.write_text(json.dumps(dict(historical_counter=4, target_tps=200)))
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, "target_tps"):
+                check.check_index_publication(self.path, False)
+            path.unlink()
+
+    def test_benchmark_metadata_cannot_publish_success(self):
+        for workload in (check.STANDARD, check.HIGH_RATE):
+            for flag in ("sustained_100_tps", "sustained_200_tps"):
+                for value in (True, False, None):
+                    record = dict(workload.markers(), **{flag: value})
+                    with self.subTest(record=record), self.assertRaisesRegex(ValueError, "throughput result"):
+                        workload.check_markers(record)
+
+    def test_standard_rejects_mixed_publications(self):
+        result = dict(profile="sustained", sustained_100_tps=True)
+        profile = dict(resident_index=True, packed_journal=True)
+        documents = {"summary.json": dict(**result, **profile, offered_tps=110, lanes=1024),
+                     "resources.json": dict(**profile, rate=110)}
+        for name, document in documents.items():
+            (self.path / name).write_text(json.dumps(document))
+        check.check_index_publication(self.path, **profile, result=result)
+        for name, document in documents.items():
+            cases = dict(target_tps=[200, 100, None], sustained_200_tps=[True, False, None])
+            if name == "summary.json":
+                cases.update(offered_tps=[220, 110.0, "110"], lanes=[2048, 1024.0, None],
+                             rate=[110], sustained_100_tps=[False, 1], profile=["pilot", "smoke"])
+            else:
+                cases.update(rate=[220, 110.0, "110"], lanes=[1024, 2048],
+                             offered_tps=[110], sustained_100_tps=[True], profile=["sustained"])
+            for key, values in cases.items():
+                for value in values:
+                    with self.subTest(file=name, field=key, value=value), self.assertRaisesRegex(ValueError, key):
+                        (self.path / name).write_text(json.dumps(dict(document, **{key: value})))
+                        check.check_index_publication(self.path, **profile, result=result)
+            (self.path / name).write_text(json.dumps(document))
+
     def test_short_reserve_includes_offline_checks(self):
         self.assertEqual(check.short_observations(self.events, self.pin, 301_000_000, 1002),
                          dict(samples=30, min_free_bytes=4 << 30, observed_seconds=303))

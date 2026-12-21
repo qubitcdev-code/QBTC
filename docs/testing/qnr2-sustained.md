@@ -212,6 +212,28 @@ The harness records the minimum observed free space in
 resources.json. Preserve summary.json, resources.json and the public
 evidence. Any failed gate fails the run.
 
+### Checking historical reports
+
+The [standard publication check](https://github.com/qubitcdev-code/QBTC/issues/247)
+keeps older partial reports readable. Where present, the summary uses
+integer `offered_tps` of 110 and `lanes` of 1024. Its `profile` and
+`sustained_100_tps` must agree with the recomputed result. The resource
+report uses integer `rate` of 110. Keep these fields in their original
+files. Neither standard file carries `target_tps` or `sustained_200_tps`,
+even with a null or false value.
+To reproduce historical output bytes, the standard checker emits
+`sustained_100_tps` immediately before `lanes`. Readers accept either
+key order.
+
+Keep both success flags out of workload metadata. Only the computed
+summary may report a throughput result. This applies to the benchmark
+record and the ready, load and replica observations for either target.
+
+These checks leave the existing requirements for missing files unchanged.
+Always use the result recomputed from receipts after signed replay. Only
+the pinned and observer maintenance profiles reproduce both publications
+in full.
+
 ## Driver interface
 
 For manual operation, use private disk-backed temporary directories.
