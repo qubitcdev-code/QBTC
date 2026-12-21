@@ -167,12 +167,12 @@ func appendMiningGrants(raw []byte, owner utxo.Hash, count int) []byte {
 }
 
 func initialize(root string, port, grants int, compact bool) (string, error) {
-	return initializeProfile(root, port, grants, compact, false)
+	return initializeStorage(root, port, grants, compact, false, false)
 }
 
 // Creation is exclusive. A failed attempt is never resumed or overwritten.
-// The database marker selects the index on every subsequent open.
-func initializeProfile(root string, port, grants int, compact, resident bool) (string, error) {
+// Database markers select the index and journal on every subsequent open.
+func initializeStorage(root string, port, grants int, compact, resident, packed bool) (string, error) {
 	if root == "" || port < 1024 || port > 65526 {
 		return "", errors.New("init requires a new root and port base 1024..65526")
 	}
@@ -243,7 +243,11 @@ func initializeProfile(root string, port, grants int, compact, resident bool) (s
 	}
 
 	create := qledger.Open
-	if resident {
+	if packed {
+		create = func(path string, m []byte) (*qledger.Store, error) {
+			return qledger.CreatePacked(path, m, resident)
+		}
+	} else if resident {
 		create = qledger.CreateResident
 	}
 	for _, home := range homes {
@@ -258,8 +262,8 @@ func initializeProfile(root string, port, grants int, compact, resident bool) (s
 		if err != nil {
 			return "", err
 		}
-		if ledger.ResidentIndex() != resident {
-			return "", errors.Join(errors.New("unexpected ledger index profile"), ledger.Close())
+		if ledger.ResidentIndex() != resident || ledger.PackedJournal() != packed {
+			return "", errors.Join(errors.New("unexpected ledger storage profile"), ledger.Close())
 		}
 		if err = ledger.Close(); err != nil {
 			return "", err

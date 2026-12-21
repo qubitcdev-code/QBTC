@@ -283,16 +283,59 @@ class Rotation(unittest.TestCase):
             (d / "benchmark.json").write_text(json.dumps(bench))
             with self.assertRaisesRegex(ValueError, "replay index"):
                 check(d, 30)
-            with self.assertRaisesRegex(ValueError, "incomplete resident"):
+            with self.assertRaisesRegex(ValueError, "incomplete replica storage"):
                 check(d, 30, resident_index=True)
             events = [dict(kind="ready", **profile), dict(kind="load", **profile)]
             events += [dict(kind="replica", node=i, result=f"durable=32 verified=31 root={report['app_hash']}", **profile)
                        for i in range(5)]
             (d / "events.jsonl").write_text("".join(json.dumps(e)+"\n" for e in events))
             self.assertEqual(check(d, 30, resident_index=True), dict(result, **profile))
+            for event in events:
+                event["packed_journal"] = True
+            (d / "events.jsonl").write_text("".join(json.dumps(e)+"\n" for e in events))
+            with self.assertRaisesRegex(ValueError, "journal"):
+                check(d, 30, resident_index=True)
+            self.assertEqual(check(d, 30, resident_index=True, packed_journal=True),
+                             dict(result, packed_journal=True, **profile))
+            for name, key in (("events.jsonl", "packed_journal"), ("benchmark.json", "resident_index"),
+                              ("report.json", "app_hash")):
+                path = d / name
+                saved = path.read_text()
+                field = json.dumps(key) + ":"
+                path.write_text(saved.replace(field, field + " false, " + field))
+                with self.assertRaisesRegex(ValueError, "duplicate JSON"):
+                    check(d, 30, resident_index=True, packed_journal=True)
+                path.write_text(saved)
 
 
 class CompactInventory(unittest.TestCase):
+    def test_packed_journal_observations(self):
+        report = dict(height=31, app_hash="f" * 64)
+        profile = dict(packed_journal=True)
+        events = [dict(kind="ready", **profile), dict(kind="load", **profile)]
+        events += [dict(kind=kind, node=i, result="durable=32 verified=31 root=" + report["app_hash"], **profile)
+                   for kind in ("replica", "cold_replica") for i in range(5)]
+        check_index_profile(events, {}, False, True, report, **profile)
+        for item in events:
+            for value in (None, 1, False, "packed"):
+                with patch.dict(item, packed_journal=value), self.assertRaisesRegex(ValueError, "journal"):
+                    check_index_profile(events, {}, False, True, report, **profile)
+        with self.assertRaisesRegex(ValueError, "journal"):
+            check_index_profile(events, {}, False, True, report)
+        with self.assertRaisesRegex(ValueError, "journal"):
+            check_index_profile(events, profile, False, True, report, **profile)
+        with self.assertRaisesRegex(ValueError, "incomplete"):
+            check_index_profile(events[:-1], {}, False, True, report, **profile)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)
+            for name in ("summary.json", "resources.json"):
+                with self.assertRaises(ValueError):
+                    check_index_publication(path, False, **profile)
+                (path / name).write_text(json.dumps(profile))
+            check_index_publication(path, False, **profile)
+            with self.assertRaises(ValueError):
+                check_index_publication(path, False)
+
     def test_resident_index_observations(self):
         root = "f" * 64
         report = dict(height=31, app_hash=root)

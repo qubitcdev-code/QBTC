@@ -20,8 +20,15 @@ func fingerprint(req utxo.Hash, row []byte) []byte {
 }
 
 func (a *Application) loadIndex(tx *bolt.Tx) error {
-	j := tx.Bucket(journal)
-	a.genesis = utxo.Hash(j.Get(heightKey(0))[:32])
+	j, err := journalFor(tx)
+	if err != nil {
+		return err
+	}
+	initial, err := j.read(0)
+	if err != nil {
+		return err
+	}
+	a.genesis = utxo.Hash(initial[:32])
 	// Store recovery has already validated every decision. Only a
 	// genesis store may become an application without an index.
 	if !a.store.hasDecisions && a.store.tip.state.height != 0 {
@@ -31,33 +38,27 @@ func (a *Application) loadIndex(tx *bolt.Tx) error {
 	return nil
 }
 
-func validateIndex(tx *bolt.Tx, base, tip int64) error {
-	j, idx := tx.Bucket(journal), tx.Bucket(decisions)
-	if j == nil || idx == nil || len(j.Get(heightKey(0))) != 96 {
-		return errStore
+// Walk the decision index and journal in lockstep so recovery validates
+// every key and fingerprint without reading or decoding any row twice.
+func decisionCursor(tx *bolt.Tx, genesis []byte, required bool) (*bolt.Cursor, error) {
+	idx := tx.Bucket(decisions)
+	if idx == nil {
+		if required {
+			return nil, errStore
+		}
+		return nil, nil
 	}
-	genesis := j.Get(heightKey(0))[:32]
-	var expected int64
-	err := idx.ForEach(func(key, data []byte) error {
-		if !bytes.Equal(key, heightKey(expected)) {
-			return errStore
-		}
-		if expected == 0 {
-			if !bytes.Equal(data, genesis) {
-				return errStore
-			}
-			expected = max(1, base)
-			return nil
-		} else {
-			row := j.Get(key)
-			if len(row) < 64 || len(data) != 64 || !bytes.Equal(data, fingerprint(utxo.Hash(data[:32]), row)) {
-				return errStore
-			}
-		}
-		expected++
-		return nil
-	})
-	if err != nil || expected-1 != tip {
+	cursor := idx.Cursor()
+	k, v := cursor.First()
+	if len(genesis) != 96 || !bytes.Equal(k, heightKey(0)) || !bytes.Equal(v, genesis[:32]) {
+		return nil, errStore
+	}
+	return cursor, nil
+}
+
+func nextDecision(cursor *bolt.Cursor, key, row []byte) error {
+	k, v := cursor.Next()
+	if !bytes.Equal(k, key) || len(v) != 64 || !bytes.Equal(v, fingerprint(utxo.Hash(v[:32]), row)) {
 		return errStore
 	}
 	return nil
@@ -105,9 +106,13 @@ func (a *Application) CheckDecision(r *abci.RequestFinalizeBlock) (*abci.Respons
 
 func checkedRoot(tx *bolt.Tx, b Block, req utxo.Hash) (utxo.Hash, error) {
 	key := heightKey(b.Height)
-	row := tx.Bucket(journal).Get(key)
+	j, err := journalFor(tx)
+	if err != nil {
+		return utxo.Hash{}, err
+	}
+	row, err := j.read(b.Height)
 	idx := tx.Bucket(decisions)
-	if len(row) < 64 || idx == nil {
+	if err != nil || idx == nil {
 		return utxo.Hash{}, errStore
 	}
 	if !bytes.Equal(idx.Get(key), fingerprint(req, row)) {
@@ -193,7 +198,7 @@ func (a *Application) FinalizeBlock(_ context.Context, r *abci.RequestFinalizeBl
 		return nil, a.halt(err)
 	}
 	row, chain := record(s.tip.chain, root, b.Height, inputs)
-	a.pending = &preview{request: req, next: checkpoint{st, root, chain, row}, changes: changes}
+	a.pending = &preview{request: req, next: checkpoint{state: st, root: root, chain: chain, row: row}, changes: changes}
 	return response(root, len(b.Transactions)), nil
 }
 
@@ -229,7 +234,7 @@ func (a *Application) Commit(context.Context, *abci.RequestCommit) (*abci.Respon
 		if root != p.next.root {
 			return errStore
 		}
-		if err := tx.Bucket(journal).Put(heightKey(h), p.next.row); err != nil {
+		if err := p.next.writeJournal(tx); err != nil {
 			return err
 		}
 		return idx.Put(heightKey(h), fingerprint(p.request, p.next.row))

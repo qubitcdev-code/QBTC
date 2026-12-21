@@ -57,9 +57,13 @@ func (s *Store) HistoricalRoot(height int64) (utxo.Hash, error) {
 		if height < 0 || height > s.tip.state.height || (height > 0 && height < s.base) {
 			return utxo.ErrHeight
 		}
-		raw := tx.Bucket(journal).Get(heightKey(height))
-		if len(raw) < 64 {
-			return errStore
+		j, err := journalFor(tx)
+		if err != nil {
+			return err
+		}
+		raw, err := j.read(height)
+		if err != nil {
+			return err
 		}
 		copy(root[:], raw[:32])
 		return nil

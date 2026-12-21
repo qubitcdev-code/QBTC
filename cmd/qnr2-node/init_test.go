@@ -157,11 +157,16 @@ func TestLiveInitBounds(t *testing.T) {
 }
 
 func TestResidentIndexInit(t *testing.T) {
-	for _, resident := range []bool{false, true} {
+	for _, tc := range []struct{ resident, packed bool }{
+		{false, false}, {true, false}, {false, true}, {true, true},
+	} {
 		root := filepath.Join(t.TempDir(), "network")
 		args := []string{"init", "--experimental", "--root", root, "--compact-validators"}
-		if resident {
+		if tc.resident {
 			args = append(args, "--resident-index")
+		}
+		if tc.packed {
+			args = append(args, "--packed-journal")
 		}
 		if err := run(t.Context(), args); err != nil {
 			t.Fatal(err)
@@ -179,14 +184,31 @@ func TestResidentIndexInit(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			selected := db.ResidentIndex()
-			if err := db.Close(); err != nil || selected != resident {
-				t.Fatalf("node %d: resident=%t, expected %t, close=%v", i, selected, resident, err)
+			resident, packed := db.ResidentIndex(), db.PackedJournal()
+			if err := db.Close(); err != nil || resident != tc.resident || packed != tc.packed {
+				t.Fatalf("node %d: resident=%t, packed=%t, expected %+v, close=%v", i, resident, packed, tc, err)
 			}
 		}
 	}
 	err := run(t.Context(), []string{"start", "--experimental", "--resident-index", "--home", "unused"})
 	if err == nil || !strings.Contains(err.Error(), "flag provided but not defined: -resident-index") {
 		t.Fatal("expected an init-only index flag", err)
+	}
+}
+
+func TestPackedJournalInitOnly(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "network")
+	for _, options := range [][]string{{"--packed-journal=false"}, {"--packed-journal", "--packed-journal"}} {
+		args := append([]string{"init", "--experimental", "--root", root}, options...)
+		if err := run(t.Context(), args); err == nil {
+			t.Fatal("accepted ambiguous journal profile", options)
+		}
+		if _, err := os.Lstat(root); !os.IsNotExist(err) {
+			t.Fatal("invalid journal option created files", err)
+		}
+	}
+	err := run(t.Context(), []string{"start", "--experimental", "--packed-journal", "--home", "unused"})
+	if err == nil || !strings.Contains(err.Error(), "flag provided but not defined: -packed-journal") {
+		t.Fatal("expected an init-only journal flag", err)
 	}
 }

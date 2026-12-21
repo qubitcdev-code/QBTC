@@ -8,6 +8,8 @@ issuance, fee splitting and all other validity rules unchanged.
 
 The [two-hour profile](qnr2-two-hour.md) uses the same workload with
 its own duration, resource budgets and independent manifest pin.
+For [packed node journals](qnr2-packed-journal.md), pass `--packed-journal`
+to both Python commands. The signed replay command stays the same.
 
 ## Profile
 

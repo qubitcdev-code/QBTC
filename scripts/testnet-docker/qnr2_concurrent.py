@@ -208,8 +208,12 @@ def restart_compact(nodes, homes, inventory, evidence, reserve, audit, event=Non
 def run(args, work):
     sustained = getattr(args, "sustain", False)
     resident = getattr(args, "resident_index", False)
+    packed = getattr(args, "packed_journal", False)
     require(not resident or sustained, "resident index requires a sustained workload")
+    require(not packed or sustained, "packed journals require a sustained workload")
     profile = {"resident_index": True} if resident else {}
+    if packed:
+        profile["packed_journal"] = True
     compact = getattr(args, "compact_validators", False)
     cold = getattr(args, "cold_restart", False)
     long_run = args.seconds in LONG_RUNS
@@ -307,6 +311,7 @@ def run(args, work):
                tag, "/node", "init", "--experimental", "--root", "/work/homes",
                *(["--compact-validators"] if compact else []),
                *(["--resident-index"] if resident else []),
+               *(["--packed-journal"] if packed else []),
                "--bench-grants", LANES if sustained else args.rate * args.seconds)
         pin = digest(wallet / "manifest.bin")
         shutil.copyfile(wallet / "manifest.bin", evidence / "manifest.bin")
@@ -385,7 +390,7 @@ def run(args, work):
         report = json.loads((evidence / "report.json").read_text())
         benchmark = json.loads((evidence / "benchmark.json").read_text())
         require(benchmark["rate"] == args.rate and benchmark["seconds"] == args.seconds and
-                benchmark.get("resident_index", False) is resident,
+                benchmark.get("resident_index", False) is resident and "packed_journal" not in benchmark,
                 "wrong workload profile")
 
         def audit(i, kind):
@@ -396,6 +401,8 @@ def run(args, work):
                 item = json.loads(offline("-v", f"{data}:/data:ro", tag, "/load", "history", "/data"))
                 item["bytes"] = allocation(data, active=False)
             replica = "replica-resident" if resident else "replica"
+            if packed:
+                replica += "-packed"
             result = offline("-v", f"{home}/data:/data", tag, "/load", replica, "/out", "/data/qnr2.db")
             check_replica(result, report)
             event(kind, node=i, result=result, **profile)
@@ -450,6 +457,8 @@ def main():
     mode.add_argument("--sustain", action="store_true", help="measure signed execution at 110 offered TPS")
     parser.add_argument("--resident-index", action="store_true",
                         help="use a resident node index on all five homes and the sustained live driver")
+    parser.add_argument("--packed-journal", action="store_true",
+                        help="pack all five node journals and keep the driver and replay plain")
     parser.add_argument("--seconds", type=int, default=30, choices=(5, 30, 300, *LONG_RUNS))
     parser.add_argument("--compact-validators", action="store_true",
                         help="use pruned validators for a full sustained test")
@@ -459,6 +468,8 @@ def main():
     args = parser.parse_args()
     if args.resident_index and not args.sustain:
         parser.error("--resident-index requires --sustain")
+    if args.packed_journal and not args.sustain:
+        parser.error("--packed-journal requires --sustain")
     if args.cold_restart and not args.compact_validators:
         parser.error("--cold-restart requires --compact-validators")
     if args.seconds in LONG_RUNS and not (args.sustain and args.compact_validators and args.cold_restart):

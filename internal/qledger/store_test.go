@@ -49,10 +49,18 @@ func prepareCut(t *testing.T, db *Store) Block {
 }
 
 func TestStoreCrash(t *testing.T) {
-	testStoreCrash(t, false)
+	testStoreCrash(t, false, false)
 }
 
-func testStoreCrash(t *testing.T, resident bool) {
+func TestPackedStoreCrash(t *testing.T) {
+	testStoreCrash(t, false, true)
+}
+
+func TestPackedResidentStoreCrash(t *testing.T) {
+	testStoreCrash(t, true, true)
+}
+
+func testStoreCrash(t *testing.T, resident, packed bool) {
 	t.Helper()
 	test := t.Name()
 	if phase := os.Getenv("QNR2_TEST_KILL"); phase != "" {
@@ -61,7 +69,9 @@ func testStoreCrash(t *testing.T, resident bool) {
 			t.Fatal("expected a fresh database path")
 		}
 		var db *Store
-		if resident {
+		if packed {
+			db = packedFixture(t, path, resident)
+		} else if resident {
 			db = residentFixture(t, path)
 		} else {
 			db = openFixture(t, path)
@@ -110,8 +120,8 @@ func testStoreCrash(t *testing.T, resident bool) {
 				t.Fatal("missing crash marker", err)
 			}
 			db := openFixture(t, path)
-			if db.ResidentIndex() != resident {
-				t.Fatal("crash recovery changed the node layout")
+			if db.ResidentIndex() != resident || db.PackedJournal() != packed {
+				t.Fatal("crash recovery changed the storage layout")
 			}
 			recovered, root := db.Tip()
 			expected := oldRoot

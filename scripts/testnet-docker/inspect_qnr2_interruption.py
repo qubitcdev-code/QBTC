@@ -34,7 +34,7 @@ def metadata(path):
     return decode(data)
 
 
-def read_metadata(directory, pin, seconds=None, *, resident_index=False):
+def read_metadata(directory, pin, seconds=None, *, resident_index=False, packed_journal=False):
     seconds = LONG_SECONDS if seconds is None else seconds
     require(seconds in (LONG_SECONDS, TWO_HOURS), "invalid duration")
     require(SHA256.fullmatch(pin), "invalid external manifest pin")
@@ -55,6 +55,7 @@ def read_metadata(directory, pin, seconds=None, *, resident_index=False):
             ready["policy"] == "fifo" and ready["compact_validators"] is True and
             ready["cold_restart"] is True, "wrong ready event")
     bench = metadata(directory / "benchmark.json")
+    require(ready.get("packed_journal", False) is packed_journal, "unexpected replica journal profile")
     fields = {"seconds", "rate", "elapsed_us"}
     if resident_index:
         fields.add("resident_index")
@@ -230,14 +231,16 @@ def summarize(rows, elapsed, seconds=None):
                 first_unsent=first_unsent, slowest_complete_minute=slowest(times, elapsed, seconds))
 
 
-def inspect(directory, pin, seconds=None, *, resident_index=False):
+def inspect(directory, pin, seconds=None, *, resident_index=False, packed_journal=False):
     seconds = LONG_SECONDS if seconds is None else seconds
-    elapsed = read_metadata(directory, pin, seconds, resident_index=resident_index)
+    elapsed = read_metadata(directory, pin, seconds, resident_index=resident_index, packed_journal=packed_journal)
     result = summarize(receipts(directory / "transactions.jsonl"), elapsed, seconds)
     if seconds == TWO_HOURS:
         result["window_seconds"] = seconds
     if resident_index:
         result["resident_index"] = True
+    if packed_journal:
+        result["packed_journal"] = True
     return dict(result, manifest_sha256=pin)
 
 
@@ -246,10 +249,12 @@ def main():
     parser.add_argument("directory", type=Path)
     parser.add_argument("--manifest-pin", required=True)
     parser.add_argument("--resident-index", action="store_true", help="require a resident live index")
+    parser.add_argument("--packed-journal", action="store_true", help="require a packed replica profile at startup")
     parser.add_argument("--seconds", type=int, choices=(LONG_SECONDS, TWO_HOURS), default=LONG_SECONDS)
     args = parser.parse_args()
     try:
-        report = inspect(args.directory, args.manifest_pin, args.seconds, resident_index=args.resident_index)
+        report = inspect(args.directory, args.manifest_pin, args.seconds, resident_index=args.resident_index,
+                         packed_journal=args.packed_journal)
     except (ValueError, KeyError, OSError, RecursionError) as error:
         parser.error(str(error))
     print(json.dumps(report, sort_keys=True))
