@@ -8,6 +8,10 @@ issuance, fee splitting and all other validity rules unchanged.
 
 The [two-hour profile](qnr2-two-hour.md) uses the same workload with
 its own duration, resource budgets and independent manifest pin.
+The separate [200 TPS experiment](qnr2-200.md) requires an explicit
+target at generation and replay, a new manifest and its own thresholds.
+Without the selector the controller still schedules 110 transfers per
+second and checks the original 100 TPS target.
 For [packed node journals](qnr2-packed-journal.md), pass `--packed-journal`
 to both Python commands. The signed replay command stays the same.
 

@@ -12,13 +12,22 @@ import (
 const (
 	sustainedRate  = 110
 	sustainedLanes = 1024
+	highRate       = 220
+	highLanes      = 2048
 	twoHours       = 7200
 )
 
 // Both the live and offline callers must explicitly select the same
 // profile. An incomplete long run cannot satisfy a shorter grant count.
-func (r *replay) selectSustained(seconds string) bool {
-	if r.grants != sustainedLanes {
+func (r *replay) selectSustained(seconds string, target ...string) bool {
+	rate, lanes := sustainedRate, sustainedLanes
+	if len(target) > 0 {
+		if len(target) != 1 || target[0] != "200" || seconds == "7200" {
+			return false
+		}
+		rate, lanes = highRate, highLanes
+	}
+	if r.grants != lanes {
 		return false
 	}
 	switch seconds {
@@ -33,20 +42,27 @@ func (r *replay) selectSustained(seconds string) bool {
 	default:
 		return false
 	}
+	r.offerRate = rate
 	return true
 }
 
-// Require an external manifest pin before replaying the two-hour archive.
+// Require an external manifest pin before two-hour or high-rate replay.
 // The coordinator keeps this digest outside the driver's writable mount.
 func (r *replay) selectVerification(args []string, manifest []byte) bool {
-	if len(args) == 0 || !r.selectSustained(args[0]) {
+	if len(args) == 0 {
 		return false
 	}
-	if r.sustainedSeconds != twoHours {
-		return len(args) == 1
+	if len(args) == 1 && args[0] != "7200" {
+		return r.selectSustained(args[0])
 	}
 	pin := sha256.Sum256(manifest)
-	return len(args) == 2 && args[1] == hex.EncodeToString(pin[:])
+	if args[len(args)-1] != hex.EncodeToString(pin[:]) {
+		return false
+	}
+	if args[0] == "7200" {
+		return len(args) == 2 && r.selectSustained(args[0])
+	}
+	return len(args) == 3 && r.selectSustained(args[0], args[1])
 }
 
 func (r *replay) complete() bool {
@@ -55,7 +71,7 @@ func (r *replay) complete() bool {
 	}
 	count := r.grants
 	if r.sustainedSeconds != 0 {
-		count = r.sustainedSeconds * sustainedRate
+		count = r.sustainedSeconds * r.offerRate
 	}
 	return r.claims == 0 && r.transfers == count
 }
@@ -63,9 +79,9 @@ func (r *replay) complete() bool {
 // follow is called after checking the signed successor of the parent and
 // before applying that successor. Lookup supplies the exact signed coin,
 // including the height at which the preceding transfer created it.
-func (w *workload) follow(db *qledger.Store, parent []byte, next int) ([]byte, receipt, error) {
+func (w *workload) follow(db *qledger.Store, parent []byte, next, lanes int) ([]byte, receipt, error) {
 	const witness = mldsa65.PublicKeySize + mldsa65.SignatureSize
-	if len(parent) <= witness || next < sustainedLanes {
+	if len(parent) <= witness || (lanes != sustainedLanes && lanes != highLanes) || next < lanes {
 		return nil, receipt{}, mismatch
 	}
 	body := parent[:len(parent)-witness]
@@ -75,7 +91,7 @@ func (w *workload) follow(db *qledger.Store, parent []byte, next int) ([]byte, r
 		return nil, receipt{}, err
 	}
 	s, _ := db.Tip()
-	from := (next%sustainedLanes%3 + next/sustainedLanes) % 4
+	from := (next%lanes%3 + next/lanes) % 4
 	to := (from + 1) % 4
 	fee := uint64(8) << (next % 3)
 	raw, err := qledger.SignOne(w.keys[from], s.NetworkID(), p, coin, s.Validators()[to].Owner, utxo.AmountFromUint64(fee))

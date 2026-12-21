@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 
 	abci "github.com/cometbft/cometbft/abci/types"
 	cmtjson "github.com/cometbft/cometbft/libs/json"
@@ -27,6 +28,7 @@ type decision struct {
 type replay struct {
 	grants            int
 	sustainedSeconds  int
+	offerRate         int
 	doc               *types.GenesisDoc
 	db                *qledger.Store
 	prev              *types.Block
@@ -84,11 +86,22 @@ func (r *replay) report(successor []byte) ([]byte, error) {
 	if len(balances) != 0 || !r.complete() {
 		return nil, mismatch
 	}
-	return json.Marshal(map[string]any{
+	report := map[string]any{
 		"chain": r.doc.ChainID, "height": s.Height(), "app_hash": hex.EncodeToString(root[:]), "results_hash": hex.EncodeToString(r.results),
 		"successor": hex.EncodeToString(successor), "live": s.Live(), "balances": slots, "gross": t.Gross, "burned": t.Burned, "issued": t.Issued,
 		"subsidies": t.Rewards, "fees": c.Fees, "redeemed": c.Redeemed, "unclaimed": left, "transfers": r.transfers, "claims": r.claims,
-	})
+	}
+	if r.offerRate == highRate {
+		stored, chain, err := r.db.JournalCheckpoint(s.Height())
+		if err != nil {
+			return nil, err
+		}
+		if stored != root {
+			return nil, mismatch
+		}
+		report["journal_chain"] = hex.EncodeToString(chain[:])
+	}
+	return json.Marshal(report)
 }
 
 func save(name string, v any) error {
@@ -108,9 +121,9 @@ func load(name string, v any) error {
 
 // Bound the inputs before reading a manifest or doing any expensive replay.
 // The archive itself stays on disk and the scanner bounds each decision.
-func checkTwoHourFiles(dir string) error {
+func checkPinnedFiles(dir string, lanes int) error {
 	limits := map[string]int64{
-		"manifest.bin": 44 + 4*1992 + 4 + sustainedLanes*57,
+		"manifest.bin": 44 + 4*1992 + 4 + int64(lanes)*57,
 		"blocks.jsonl": 12 << 30,
 		"report.json":  1 << 20,
 	}
@@ -118,12 +131,12 @@ func checkTwoHourFiles(dir string) error {
 		limits[fmt.Sprintf("node%d.json", i)] = 16 << 20
 	}
 	for name, limit := range limits {
-		info, err := os.Stat(filepath.Join(dir, name))
+		info, err := os.Lstat(filepath.Join(dir, name))
 		if err != nil {
 			return err
 		}
 		if !info.Mode().IsRegular() || info.Size() <= 0 || info.Size() > limit {
-			return fmt.Errorf("%w: invalid two-hour evidence size for %s", mismatch, name)
+			return fmt.Errorf("%w: invalid pinned evidence size for %s", mismatch, name)
 		}
 	}
 	return nil
@@ -205,8 +218,12 @@ func run(args []string) error {
 	if mode == "status" {
 		return status(dir)
 	}
-	if mode == "verify-sustain" && len(args) > 2 && args[2] == "7200" {
-		if err := checkTwoHourFiles(dir); err != nil {
+	if mode == "verify-sustain" && len(args) > 2 && (args[2] == "7200" || len(args) > 3) {
+		lanes := sustainedLanes
+		if args[2] != "7200" {
+			lanes = highLanes
+		}
+		if err := checkPinnedFiles(dir, lanes); err != nil {
 			return err
 		}
 	}
@@ -214,30 +231,33 @@ func run(args []string) error {
 	if err != nil {
 		return err
 	}
+	grants, err := qledger.GrantCount(manifest)
+	if err != nil {
+		return err
+	}
+	r := &replay{grants: grants}
+	switch mode {
+	case "verify-sustain":
+		if !r.selectVerification(args[2:], manifest) {
+			return fmt.Errorf("%w: check the duration, target and required manifest pin", mismatch)
+		}
+	case "sustain", "sustain-resident":
+		if len(args) < 5 || !r.selectSustained(args[4], args[5:]...) {
+			return mismatch
+		}
+	}
 	doc, err := qledger.EngineGenesis(manifest)
 	if err != nil {
 		return err
 	}
-	temp, err := os.MkdirTemp("", "qnr2-load-")
-	if err != nil {
-		return err
-	}
-	defer os.RemoveAll(temp)
-	switch mode {
+	switch profile, ordered := strings.CutSuffix(mode, "-ordered"); profile {
 	case "replica", "replica-resident", "replica-packed", "replica-resident-packed":
 		if len(args) != 3 && !(mode == "replica" && len(args) == 4) {
 			return mismatch
 		}
-		var report struct {
-			Height  int64
-			AppHash string `json:"app_hash"`
-		}
-		data, err := os.ReadFile(filepath.Join(dir, "report.json"))
+		report, err := readCheckpoint(dir, ordered)
 		if err != nil {
 			return err
-		}
-		if json.Unmarshal(data, &report) != nil || report.Height <= 0 {
-			return mismatch
 		}
 		var pin utxo.Hash
 		if len(args) == 4 {
@@ -255,41 +275,30 @@ func run(args []string) error {
 			return err
 		}
 		defer db.Close()
-		resident := mode == "replica-resident" || mode == "replica-resident-packed"
-		packed := mode == "replica-packed" || mode == "replica-resident-packed"
+		resident := profile == "replica-resident" || profile == "replica-resident-packed"
+		packed := profile == "replica-packed" || profile == "replica-resident-packed"
 		if db.ResidentIndex() != resident || db.PackedJournal() != packed {
 			return fmt.Errorf("%w: unexpected replica storage profile", mismatch)
 		}
-		root, err := db.HistoricalRoot(report.Height)
-		if err != nil || hex.EncodeToString(root[:]) != report.AppHash {
-			return mismatch
-		}
-		tip, _ := db.Tip()
-		fmt.Printf("durable=%d verified=%d root=%x\n", tip.Height(), report.Height, root[:])
-		return nil
+		return report.check(db, os.Stdout)
 	}
+	temp, err := os.MkdirTemp("", "qnr2-load-")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(temp)
 	db, err := openReplay(mode, filepath.Join(temp, "state.db"), manifest)
 	if err != nil {
 		return err
 	}
 	defer db.Close()
-	grants, err := qledger.GrantCount(manifest)
-	if err != nil {
-		return err
-	}
-	r := &replay{grants: grants, doc: doc, db: db, results: sm.TxResultsHash(nil)}
+	r.doc, r.db, r.results = doc, db, sm.TxResultsHash(nil)
 	var data []byte
 	switch mode {
 	case "verify-sustain":
-		if !r.selectVerification(args[2:], manifest) {
-			return fmt.Errorf("%w: check the duration and required two-hour manifest pin", mismatch)
-		}
 		data, err = r.verify(dir)
 	case "sustain", "sustain-resident":
-		if len(args) != 5 || !r.selectSustained(args[4]) {
-			return mismatch
-		}
-		data, err = r.measure(dir, args[2], args[3], sustainedRate, r.sustainedSeconds)
+		data, err = r.measure(dir, args[2], args[3], r.offerRate, r.sustainedSeconds)
 	case "verify":
 		data, err = r.verify(dir)
 	case "bench":

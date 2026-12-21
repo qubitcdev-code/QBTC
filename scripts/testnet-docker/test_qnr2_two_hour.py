@@ -81,15 +81,15 @@ class Timing(unittest.TestCase):
 NAMES = [f"run-{i}" for i in range(5)]
 
 
-def pinned_manifest():
+def pinned_manifest(lanes=1024):
     # Keep the public test vector's four voting keys and payout owners.
     path = Path(__file__).resolve().parents[2] / "docs/protocol/testdata/native-v1/vectors.json"
     raw = bytes.fromhex(json.loads(path.read_text())["manifest"])
     slots = [raw[44 + i * 1992:44 + (i+1) * 1992] for i in range(4)]
     validators = [slot[:-40].hex() for slot in slots]
-    grant = (bytes(1) + (100 * 10**18 // 1024).to_bytes(16, "little") + slots[0][-32:] +
+    grant = (bytes(1) + (100 * 10**18 // lanes).to_bytes(16, "little") + slots[0][-32:] +
              (1).to_bytes(8, "little"))
-    manifest = b"QNR2" + raw[4:44] + b"".join(slots) + (1024).to_bytes(4, "little") + grant * 1024
+    manifest = b"QNR2" + raw[4:44] + b"".join(slots) + lanes.to_bytes(4, "little") + grant * lanes
     return manifest, validators
 
 
@@ -166,12 +166,12 @@ class Evidence(unittest.TestCase):
                    Height=2, IncludedUS=5, ConfirmedUS=8)
         line = json.dumps(row)
         path.write_text(line.ljust(1023) + "\n")
-        self.assertEqual(list(check.two_hour_receipts(path)), [row])
+        self.assertEqual(list(check.pinned_receipts(path)), [row])
         for bad in (line.ljust(1024) + "\n", line, line[:-1] + ', "Index":0}\n',
                     json.dumps(dict(row, extra=True)) + "\n", json.dumps(dict(row, Status="unknown")) + "\n"):
             path.write_text(bad)
             with self.assertRaises(ValueError):
-                list(check.two_hour_receipts(path))
+                list(check.pinned_receipts(path))
 
     def test_pin_profile_and_signed_successors(self):
         path = self.path
@@ -190,23 +190,23 @@ class Evidence(unittest.TestCase):
                       Commit=dict(height="11", block_id=dict(hash="C"*64)))
         for i in range(5):
             (path / f"node{i}.json").write_text(json.dumps(signed))
-        self.assertEqual(check.two_hour_files(path, pin), set(validators))
+        self.assertEqual(check.pinned_files(path, pin), set(validators))
         for other in (None, "0"*64, pin.upper()):
             with self.assertRaisesRegex(ValueError, "pin"):
-                check.two_hour_files(path, other)
+                check.pinned_files(path, other)
         with self.assertRaisesRegex(ValueError, "wrong sustained profile"):
             check.check(path, 7200, compact=True, cold=True, manifest_pin=pin)
         for key, bad in (("height", "10"), ("chain_id", "other"), ("app_hash", "0"*64),
                          ("last_results_hash", "a"*64)):
             with patch.dict(header, {key: bad}), self.assertRaisesRegex(ValueError, "wrong signed successor"):
                 (path / "node3.json").write_text(json.dumps(signed))
-                check.two_hour_files(path, pin)
+                check.pinned_files(path, pin)
         (path / "node3.json").write_text("")
         with self.assertRaisesRegex(ValueError, "missing signed successor"):
-            check.two_hour_files(path, pin)
+            check.pinned_files(path, pin)
         (path / "blocks.jsonl").write_text("")
         with self.assertRaisesRegex(ValueError, "blocks.jsonl"):
-            check.two_hour_files(path, pin)
+            check.pinned_files(path, pin)
 
     def test_publication_requires_matching_summaries(self):
         samples = [stats(1, "before"), stats(7203, "after")]

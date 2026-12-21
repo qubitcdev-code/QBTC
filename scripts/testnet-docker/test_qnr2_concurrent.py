@@ -43,6 +43,25 @@ class Benchmark(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 bench.check_replica(bad, checkpoint)
 
+    def test_ordered_replica(self):
+        root, chain = "a"*64, "bc"*32
+        report = dict(height=51, app_hash=root, journal_chain=chain)
+        legacy = dict(height=51, app_hash=root)
+        checkpoint = f"durable=58 verified=51 root={root}"
+        receipt = checkpoint + " journal=" + chain
+        self.assertEqual(bench.check_replica(receipt, report, ordered=True),
+                         dict(result=checkpoint, journal_chain=chain))
+        self.assertEqual(bench.check_replica(checkpoint, legacy), dict(result=checkpoint))
+        for suffix in ("", " journal=", " journal=" + chain.upper(), " journal=" + chain[1:],
+                       " journal=" + chain + "0", " journal=" + root, "  journal=" + chain,
+                       " journal=" + chain + " journal=" + chain, " journal=" + chain + "\nextra"):
+            with self.subTest(suffix=suffix), self.assertRaises(RuntimeError):
+                bench.check_replica(checkpoint + suffix, report, ordered=True)
+        for text, data, ordered in ((receipt, legacy, True), (receipt, legacy, False),
+                                    (checkpoint, report, False), (receipt, report, False)):
+            with self.assertRaises(RuntimeError):
+                bench.check_replica(text, data, ordered=ordered)
+
     def simulate(self, policy, fail=False):
         with tempfile.TemporaryDirectory() as temp, patch("sys.stdout", new=io.StringIO()):
             path = Path(temp)
@@ -124,6 +143,16 @@ class Sustained(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             args = ["benchmark", "--node", "node", "--load", "load", "--evidence", str(Path(temp) / "out")]
             for bad in (["--sustain", "--seconds", "300", "--cold-restart"],
+                        ["--rate", "100", "--target-tps", "200"],
+                        ["--sustain", "--target-tps", "220"],
+                        ["--sustain", "--target-tps", "200", "--policy", "fair"],
+                        ["--sustain", "--target-tps", "200", "--seconds", "300"],
+                        ["--sustain", "--target-tps", "200", "--seconds", "300", "--compact-validators"],
+                        ["--sustain", "--target-tps", "200", "--seconds", "30", "--trim-observer-wal"],
+                        ["--sustain", "--target-tps", "200", "--seconds", "300", "--compact-validators",
+                         "--trim-observer-wal"],
+                        ["--sustain", "--target-tps", "200", "--seconds", "7200", "--compact-validators",
+                         "--cold-restart"],
                         ["--rate", "100", "--resident-index"],
                         ["--rate", "100", "--packed-journal"],
                         ["--sustain", "--seconds", "300", "--compact-validators", "--trim-observer-wal"],
@@ -245,34 +274,47 @@ class Sustained(unittest.TestCase):
                         bench.check_space("work", "/docker", minimum)
 
     def simulate(self, seconds=30, fault=None, expected=None, compact=False, collected=False, resident=False,
-                 cold=False, packed=False, trim=False):
+                 cold=False, packed=False, trim=False, high=False):
         with tempfile.TemporaryDirectory() as temp, patch("sys.stdout", io.StringIO()) as output:
             work = Path(temp).resolve()
             evidence = work / "out"
             evidence.mkdir()
             binary = work / "fixture"
             binary.touch()
-            long_run = seconds in (1800, 7200)
+            long_run = seconds in (1800, 7200) or high
             two_hours = seconds == 7200
-            args = Namespace(node=binary, load=binary, evidence=evidence, rate=110, seconds=seconds,
+            args = Namespace(node=binary, load=binary, evidence=evidence, rate=220 if high else 110,
+                             seconds=seconds, target_tps=200 if high else None,
                              policy="fifo", sustain=True, compact_validators=compact, resident_index=resident,
-                             cold_restart=cold or fault == "audit" or long_run, packed_journal=packed,
+                             cold_restart=cold or fault == "audit" or (long_run and seconds != 30), packed_journal=packed,
                              trim_observer_wal=trim)
             profile = {"resident_index": True} if resident else {}
             if trim:
                 profile["trim_observer_wal"] = True
+            markers = dict(target_tps=200, lanes=2048) if high else {}
             mode = "sustain-resident" if resident else "sustain"
             replica = "replica-resident" if resident else "replica"
             if packed:
                 replica += "-packed"
                 profile["packed_journal"] = True
+            if high:
+                replica += "-ordered"
             root, pin = "a" * 64, sha256(b"coordinator").hexdigest()
-            report = json.dumps({"height": 51, "app_hash": root})
+            chain = "bc" * 32
+            ordered = dict(journal_chain=chain) if high else {}
+            record = dict(height=51, app_hash=root, **ordered)
+            if fault == "missing-chain":
+                del record["journal_chain"]
+            if fault == "unexpected-chain":
+                record["journal_chain"] = chain
+            report = json.dumps(record)
             calls, scratch = [], set()
             now = 0
             free = (80 if two_hours else 24 if long_run else 12) << 30
+            if high:
+                free = {30: 6, 300: 16, 1800: 40}[seconds] << 30
             free -= int(fault == "initial")
-            floor = (6 if two_hours else 3) << 30
+            floor = (6 if two_hours else 5 if high and seconds == 1800 else 3) << 30
             running = iter(["true", "collected", "false"] if collected else ["true", "false"])
             wallet = work / "homes" / "coordinator"
 
@@ -294,7 +336,7 @@ class Sustained(unittest.TestCase):
                     self.assertEqual("--resident-index" in parts, resident)
                     self.assertEqual("--packed-journal" in parts, packed)
                     self.assertNotIn("--trim-observer-wal", parts)
-                    self.assertEqual(parts[-2:], ("--bench-grants", 1024))
+                    self.assertEqual(parts[-2:], ("--bench-grants", 2048 if high else 1024))
                     wallet.mkdir(parents=True)
                     (wallet / "manifest.bin").write_bytes(b"coordinator")
                     for i in range(5):
@@ -312,12 +354,15 @@ class Sustained(unittest.TestCase):
                     self.assertEqual(parts[1:3], ("-t", 45))
                     self.assertEqual(options["timeout"], 270)
                 if "sustain" in parts or "sustain-resident" in parts:
-                    self.assertEqual(parts[-5:], (mode, "/out", "/keys", bench.SUBNET, seconds))
+                    live = (mode, "/out", "/keys", bench.SUBNET, seconds) + ((200,) if high else ())
+                    self.assertEqual(parts[-len(live):], live)
                     self.assertIn(f"{wallet}:/keys:ro", parts)
                     self.assertIn(f"Pinned manifest SHA-256 {pin}", output.getvalue())
-                    (evidence / "started").touch()
+                    (evidence / "started").write_text("2026-01-02T03:04:05Z")
+                    (evidence / "blocks.jsonl").write_text("{}\n")
+                    (evidence / "transactions.jsonl").write_text("{}\n")
                     (evidence / "report.json").write_text(report)
-                    meta = {"rate": 110, "seconds": seconds}
+                    meta = {"rate": args.rate, "seconds": seconds, **markers}
                     if resident:
                         meta["resident_index"] = True
                     if fault == "journal":
@@ -327,6 +372,10 @@ class Sustained(unittest.TestCase):
                     if fault == "index":
                         meta["resident_index"] = not resident
                     (evidence / "benchmark.json").write_text(json.dumps(meta))
+                    if fault == "oversized":
+                        (evidence / "benchmark.json").write_bytes(b"[" * 1025)
+                    if fault == "empty":
+                        (evidence / "transactions.jsonl").write_bytes(b"")
                     if fault == "manifest":
                         (evidence / "manifest.bin").write_bytes(b"changed")
                     if fault == "event":
@@ -354,7 +403,7 @@ class Sustained(unittest.TestCase):
                     self.assertIn(f"{evidence}:/out:ro", parts)
                     self.assertIn("--network=none", parts)
                     if "verify-sustain" in parts:
-                        expected_args = (seconds, pin) if two_hours else (seconds,)
+                        expected_args = (seconds, 200, pin) if high else (seconds, pin) if two_hours else (seconds,)
                         self.assertEqual(parts[-len(expected_args):], expected_args)
                     return "replay" if "verify-sustain" in parts else "replica-check"
                 if parts[0] == "inspect":
@@ -387,14 +436,20 @@ class Sustained(unittest.TestCase):
                     if fault == "extra":
                         digest += "0"
                     body = "{}" if fault == "report" else report
+                    if fault == "replay-order":
+                        body = report.replace(chain, "d"*64)
                     return f"manifest_sha256={digest}\n{body}"
                 if parts == ("logs", "replica-check"):
-                    return f"durable=52 verified=51 root={root}"
+                    receipt = f"durable=52 verified=51 root={root}"
+                    if high and fault != "missing-suffix":
+                        different = fault == "cold-order" and any(c[0] == "start" for c in calls)
+                        receipt += " journal=" + (root if different else chain)
+                    return receipt
                 if parts[0] == "ps":
                     return "owned"
                 return ""
 
-            with patch("check_qnr2_sustained.check", return_value=profile) as check, \
+            with patch("check_qnr2_sustained.check", return_value=dict(**profile, **ordered)) as check, \
                     patch.object(bench, "docker", side_effect=docker), patch.object(bench, "wait_ready", return_value=[53]*5), \
                     patch.object(bench, "measure", side_effect=lambda *_: sample(4096)), patch.object(bench.time, "sleep"), \
                     patch.object(bench, "heights", return_value=[56]*5), patch.object(bench, "check_storage"), \
@@ -422,6 +477,8 @@ class Sustained(unittest.TestCase):
                 self.assertFalse((evidence / "cold.json").exists())
                 self.assertFalse((evidence / "resources.json").exists())
             if fault:
+                if fault in ("oversized", "empty"):
+                    self.assertFalse(any("verify-sustain" in call for call in calls))
                 check.assert_not_called()
                 return
             if collected:
@@ -429,7 +486,7 @@ class Sustained(unittest.TestCase):
                 joined = next(i for i, call in enumerate(calls) if call[0] == "wait" and call[1].endswith("-load"))
                 self.assertEqual(len(stops), 2 if args.cold_restart else 1)
                 self.assertLess(stops[0], joined)
-                if long_run:
+                if long_run and args.cold_restart:
                     names = calls[stops[0]][3:]
                     self.assertEqual(len(names), 5)
                     self.assertEqual(calls[stops[1]][3:], names)
@@ -440,12 +497,14 @@ class Sustained(unittest.TestCase):
                     self.assertEqual([e["kind"] for e in events if e["kind"] != "stats"],
                                      ["ready", "load", "finished", "shutdown"] + ["replica"]*5 +
                                      ["cold_start", "cold_stopped"] + ["cold_replica"]*5 + ["limits"])
+            extra = {"manifest_pin": pin} if two_hours or high else {}
+            if high:
+                extra["target_tps"] = 200
             if compact:
-                extra = {"manifest_pin": pin} if two_hours else {}
                 check.assert_called_once_with(evidence, seconds, compact=True, cold=args.cold_restart, **extra, **profile)
                 self.assertEqual(len(json.loads((evidence / "compact.json").read_text())), 5)
             else:
-                check.assert_called_once_with(evidence, seconds, **profile)
+                check.assert_called_once_with(evidence, seconds, **extra, **profile)
             self.assertEqual(sum(replica in c for c in calls), 10 if args.cold_restart else 5)
             self.assertEqual(sum("observer-history" in c for c in calls), 2 if trim else 0)
             if args.cold_restart:
@@ -459,20 +518,37 @@ class Sustained(unittest.TestCase):
             self.assertEqual(sum("verify-sustain" in c for c in calls), 1)
             events = [json.loads(line) for line in (evidence / "events.jsonl").read_text().splitlines()]
             for event in events:
+                reopened = event["kind"] in ("replica", "cold_replica")
+                if reopened:
+                    self.assertEqual(event["result"], f"durable=52 verified=51 root={root}")
+                if high and reopened:
+                    self.assertEqual(event["journal_chain"], chain)
+                else:
+                    self.assertNotIn("journal_chain", event)
                 if event["kind"] in ("ready", "load", "replica", "cold_replica"):
                     self.assertIs(event.get("resident_index", False), resident)
                     self.assertIs(event.get("packed_journal", False), packed)
                     self.assertIs(event.get("trim_observer_wal", False), trim)
+                    for key, value in markers.items():
+                        self.assertEqual(event[key], value)
+                if event["kind"] == "stats" and high:
+                    self.assertEqual(event["io"]["device"], "vda")
             resources = json.loads((evidence / "resources.json").read_text())
+            self.assertNotIn("journal_chain", resources)
+            self.assertEqual(json.loads((evidence / "summary.json").read_text()), dict(**profile, **ordered))
+            for key, value in markers.items():
+                self.assertEqual(resources[key], value)
             self.assertIs(resources.get("resident_index", False), resident)
             self.assertIs(resources.get("packed_journal", False), packed)
             self.assertIs(resources.get("trim_observer_wal", False), trim)
             self.assertEqual(resources["manifest_sha256"], pin)
             self.assertEqual(resources["min_free_bytes"], floor)
             if long_run:
+                self.assertEqual(events[-1]["kind"], "limits")
+                large = two_hours or (high and seconds == 1800)
                 self.assertEqual(resources["min_available_bytes"], 4 << 30)
-                self.assertEqual(memory.call_args_list[0].args, ((4 if two_hours else 2) << 30,))
-                self.assertTrue(all(call.args == ((1 << 30 if two_hours else 512 << 20),)
+                self.assertEqual(memory.call_args_list[0].args, ((4 if large else 2) << 30,))
+                self.assertTrue(all(call.args == ((1 << 30 if large else 512 << 20),)
                                     for call in memory.call_args_list[1:]))
 
     def test_observer_wal(self):
@@ -490,6 +566,37 @@ class Sustained(unittest.TestCase):
 
     def test_combined_cold_storage(self):
         self.simulate(300, compact=True, cold=True, collected=True, resident=True, packed=True, trim=True)
+
+    def test_high_rate_storage(self):
+        self.simulate(30, high=True, collected=True, resident=True, packed=True)
+        self.simulate(300, high=True, compact=True, cold=True, collected=True, packed=True)
+        for seconds in (300, 1800):
+            with self.subTest(seconds=seconds):
+                self.simulate(seconds, high=True, compact=True, cold=True, collected=True,
+                              resident=True, packed=True, trim=True)
+
+    def test_ordered_replica_failures(self):
+        self.simulate(fault="unexpected-chain", expected="wrong replay journal chain")
+        for fault, reason in (("missing-chain", "wrong replay journal chain"),
+                              ("replay-order", "wrong replay report"),
+                              ("missing-suffix", "wrong durable checkpoint"),
+                              ("cold-order", "wrong replica journal chain")):
+            with self.subTest(fault=fault):
+                self.simulate(300, high=True, compact=True, cold=True, collected=True, packed=True,
+                              fault=fault, expected=reason)
+
+    def test_high_rate_profiles(self):
+        for seconds in (30, 300, 1800):
+            for resident in (False, True):
+                with self.subTest(seconds=seconds, resident=resident):
+                    self.simulate(seconds, compact=seconds != 30, collected=True, resident=resident, high=True)
+        for fault, reason in (("initial", "40 GiB free"), ("residual", "5 GiB free"),
+                              ("oversized", "invalid size for benchmark"), ("empty", "invalid size for transactions"),
+                              ("missing", "missing signed successors"), ("overrun", "benchmark timeout"),
+                              ("dirty", "unclean node shutdown"), ("pin", "replay manifest"),
+                              ("index", "wrong workload profile"), ("timeout", "offline replay timeout")):
+            with self.subTest(fault=fault):
+                self.simulate(1800, fault=fault, expected=reason, compact=True, high=True, collected=fault != "missing")
 
     def test_two_hours(self):
         self.simulate(7200, compact=True, collected=True)

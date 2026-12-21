@@ -115,6 +115,14 @@ func TestLiveEvidence(t *testing.T) {
 	}
 	report, err := r.report(last.BlockID.Hash)
 	must(t, err)
+	// Exercise the high-rate report format on this short signed history.
+	ordered := r
+	ordered.offerRate = highRate
+	bound, err := ordered.report(last.BlockID.Hash)
+	must(t, err)
+	if bytes.Contains(report, []byte("journal_chain")) || !bytes.Contains(bound, []byte("journal_chain")) {
+		t.Fatal("wrong ordered replay report format")
+	}
 	write := func(file string, data []byte) { must(t, os.WriteFile(filepath.Join(dir, file), data, 0600)) }
 	write("report.json", report)
 	write("blocks.jsonl", archive.Bytes())
@@ -147,8 +155,8 @@ func TestLiveEvidence(t *testing.T) {
 				t.Fatal("accepted a pure replay store without ABCI decisions")
 			}
 			if tc.mode != "verify-sustain" {
-				checkABCIReplica(t, dir, m, doc, blocks, tc.replica, tc.wrong, tc.replica+"-packed")
-				checkABCIReplica(t, dir, m, doc, blocks, tc.replica+"-packed", tc.replica, tc.wrong+"-packed")
+				checkABCIReplica(t, dir, m, doc, blocks, bound, tc.replica, tc.wrong, tc.replica+"-packed")
+				checkABCIReplica(t, dir, m, doc, blocks, bound, tc.replica+"-packed", tc.replica, tc.wrong+"-packed")
 			}
 		})
 	}
@@ -175,7 +183,7 @@ func TestLiveEvidence(t *testing.T) {
 	}
 }
 
-func checkABCIReplica(t *testing.T, dir string, manifest []byte, doc *types.GenesisDoc, blocks []*types.Block, mode string, wrong ...string) {
+func checkABCIReplica(t *testing.T, dir string, manifest []byte, doc *types.GenesisDoc, blocks []*types.Block, bound []byte, mode string, wrong ...string) {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "replica.db")
 	if run([]string{mode, dir, path}) == nil {
@@ -233,4 +241,5 @@ func checkABCIReplica(t *testing.T, dir string, manifest []byte, doc *types.Gene
 	if mode == "replica" && run([]string{mode, dir, path, strings.Repeat("0", 64)}) == nil {
 		t.Fatal("accepted an explicit zero snapshot pin")
 	}
+	checkOrderedReceipt(t, dir, path, mode, bound)
 }
