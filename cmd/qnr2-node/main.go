@@ -188,6 +188,9 @@ func (network labNetwork) openHome(home string) (*nodeHome, error) {
 	if !id.valid() {
 		return nil, errors.New("invalid experimental node identity")
 	}
+	if network.trimObserverWAL && id.Index != validators {
+		return nil, errors.New("--trim-observer-wal requires the non-signing observer")
+	}
 	config := network.configuration(home, id)
 	if err := config.ValidateBasic(); err != nil {
 		return nil, err
@@ -246,12 +249,19 @@ func (network labNetwork) start(ctx context.Context, home string) error {
 	}
 	logger := log.NewFilter(log.NewTMLogger(log.NewSyncWriter(os.Stderr)), log.AllowError())
 
+	if id.Retention == compactProfile || network.trimObserverWAL {
+		tip, _ := app.Store().Tip()
+		n, err := trimWAL(config.Consensus.WalFile(), tip.Height())
+		if err != nil {
+			logger.Error("incomplete consensus WAL cleanup", "synced", n, "err", err)
+		} else if network.trimObserverWAL && n > 0 {
+			// Attribute the removed prefix before the engine can rotate files.
+			fmt.Printf("qnr2-observer-wal height=%d segments=%d\n", tip.Height(), n)
+		}
+	}
+	// WAL maintenance is independent of the validator-only block policy.
 	client := proxy.NewLocalClientCreator(app)
 	if id.Retention == compactProfile {
-		tip, _ := app.Store().Tip()
-		if err := trimWAL(config.Consensus.WalFile(), tip.Height()); err != nil {
-			logger.Error("skipped consensus WAL cleanup", "err", err)
-		}
 		client = proxy.NewLocalClientCreator(compactApp{app})
 	}
 	instance, err := node.NewNodeWithContext(ctx, config, signer, &peer, client,

@@ -19,32 +19,32 @@ var errWAL = errors.New("uncertain QNR2 consensus WAL history")
 
 // The live engine owns rotation. On restart, and only while holding the
 // ledger lock, remove complete sealed files older than the recovery suffix.
-func trimWAL(head string, height int64) error {
+func trimWAL(head string, height int64) (int, error) {
 	if height < 1 {
-		return nil
+		return 0, nil
 	}
 	dir := filepath.Dir(head)
 	if err := privateDir(dir); err != nil {
-		return err
+		return 0, err
 	}
 	files, err := walFiles(dir, filepath.Base(head))
 	if err != nil || len(files) < 3 {
-		return err
+		return 0, err
 	}
 	prefix, err := walPrefix(files, height)
 	if err != nil {
-		return err
+		return 0, err
 	}
-	for _, name := range prefix {
+	for i, name := range prefix {
 		if err := os.Remove(name); err != nil {
-			return err
+			return i, err
 		}
 		// Even a crash between removals must leave contiguous indices.
 		if err := cometnode.SyncDirectory(dir); err != nil {
-			return err
+			return i, err
 		}
 	}
-	return nil
+	return len(prefix), nil
 }
 
 // CometBFT uses numeric indices padded to at least three digits. The

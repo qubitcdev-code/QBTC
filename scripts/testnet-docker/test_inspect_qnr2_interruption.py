@@ -256,6 +256,21 @@ class Interrupted(unittest.TestCase):
             result = report.inspect(directory, pin, resident_index=True, packed_journal=True)
             self.assertTrue(result["packed_journal"])
             self.assertFalse(result["accepted"])
+            profile = dict(resident_index=True, packed_journal=True)
+            self.assertNotIn("trim_observer_wal_requested", result)
+            for marker in (False, None, 1, "true", True):
+                event = dict(ready, **profile, trim_observer_wal=marker)
+                (directory / "events.jsonl").write_text(json.dumps(event))
+                if marker is not True:
+                    with self.assertRaisesRegex(ValueError, "observer WAL profile"):
+                        report.inspect(directory, pin, **profile, trim_observer_wal=True)
+                    continue
+                with self.assertRaisesRegex(ValueError, "observer WAL profile"):
+                    report.inspect(directory, pin, **profile)
+                result = report.inspect(directory, pin, **profile, trim_observer_wal=True)
+                self.assertTrue(result["trim_observer_wal_requested"])
+                self.assertNotIn("trim_observer_wal", result)
+                self.assertFalse(result["accepted"])
             (directory / "events.jsonl").write_text(json.dumps(dict(ready, resident_index=True)))
             with self.assertRaisesRegex(ValueError, "index profile"):
                 report.inspect(directory, pin)

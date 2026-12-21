@@ -230,6 +230,12 @@ class Evidence(unittest.TestCase):
             check.check_publication(path, pin, dict(result, resident_index=True))
         (path / "resources.json").write_text(json.dumps(dict(resources, resident_index=True)))
         check.check_publication(path, pin, dict(result, resident_index=True))
+        profile = dict(resident_index=True, packed_journal=True, trim_observer_wal=True)
+        (path / "summary.json").write_text(json.dumps(dict(result, **profile)))
+        with self.assertRaisesRegex(ValueError, "resource report"):
+            check.check_publication(path, pin, dict(result, **profile))
+        (path / "resources.json").write_text(json.dumps(dict(resources, **profile)))
+        check.check_publication(path, pin, dict(result, **profile))
         (path / "run-status.json").write_text('{"outcome":"incomplete"}')
         with patch("sys.argv", ["check", "--seconds", "7200", "--manifest-pin", pin, str(path)]), \
                 self.assertRaisesRegex(ValueError, "incomplete benchmark"):

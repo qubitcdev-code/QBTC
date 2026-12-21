@@ -126,6 +126,7 @@ class Sustained(unittest.TestCase):
             for bad in (["--sustain", "--seconds", "300", "--cold-restart"],
                         ["--rate", "100", "--resident-index"],
                         ["--rate", "100", "--packed-journal"],
+                        ["--sustain", "--seconds", "300", "--compact-validators", "--trim-observer-wal"],
                         ["--sustain", "--seconds", "1800"], ["--sustain", "--seconds", "1800", "--compact-validators"],
                         ["--rate", "100", "--seconds", "1800", "--compact-validators", "--cold-restart"],
                         ["--sustain", "--seconds", "1800", "--compact-validators", "--cold-restart", "--policy", "fair"],
@@ -244,7 +245,7 @@ class Sustained(unittest.TestCase):
                         bench.check_space("work", "/docker", minimum)
 
     def simulate(self, seconds=30, fault=None, expected=None, compact=False, collected=False, resident=False,
-                 cold=False, packed=False):
+                 cold=False, packed=False, trim=False):
         with tempfile.TemporaryDirectory() as temp, patch("sys.stdout", io.StringIO()) as output:
             work = Path(temp).resolve()
             evidence = work / "out"
@@ -255,8 +256,11 @@ class Sustained(unittest.TestCase):
             two_hours = seconds == 7200
             args = Namespace(node=binary, load=binary, evidence=evidence, rate=110, seconds=seconds,
                              policy="fifo", sustain=True, compact_validators=compact, resident_index=resident,
-                             cold_restart=cold or fault == "audit" or long_run, packed_journal=packed)
+                             cold_restart=cold or fault == "audit" or long_run, packed_journal=packed,
+                             trim_observer_wal=trim)
             profile = {"resident_index": True} if resident else {}
+            if trim:
+                profile["trim_observer_wal"] = True
             mode = "sustain-resident" if resident else "sustain"
             replica = "replica-resident" if resident else "replica"
             if packed:
@@ -289,6 +293,7 @@ class Sustained(unittest.TestCase):
                     self.assertEqual("--compact-validators" in parts, compact)
                     self.assertEqual("--resident-index" in parts, resident)
                     self.assertEqual("--packed-journal" in parts, packed)
+                    self.assertNotIn("--trim-observer-wal", parts)
                     self.assertEqual(parts[-2:], ("--bench-grants", 1024))
                     wallet.mkdir(parents=True)
                     (wallet / "manifest.bin").write_bytes(b"coordinator")
@@ -301,6 +306,8 @@ class Sustained(unittest.TestCase):
                     self.assertIn("--throughput", parts)
                     self.assertNotIn("--resident-index", parts)
                     self.assertNotIn("--packed-journal", parts)
+                    self.assertEqual(parts.count("--trim-observer-wal"),
+                                     int(trim and f"{wallet.parent}/node4:/home" in parts))
                 if long_run and parts[0] == "stop":
                     self.assertEqual(parts[1:3], ("-t", 45))
                     self.assertEqual(options["timeout"], 270)
@@ -315,6 +322,8 @@ class Sustained(unittest.TestCase):
                         meta["resident_index"] = True
                     if fault == "journal":
                         meta["packed_journal"] = True
+                    if fault == "observer":
+                        meta["trim_observer_wal"] = True
                     if fault == "index":
                         meta["resident_index"] = not resident
                     (evidence / "benchmark.json").write_text(json.dumps(meta))
@@ -325,12 +334,22 @@ class Sustained(unittest.TestCase):
                         path.write_text(path.read_text().replace(pin, "b" * 64))
                     if fault == "reserve":
                         free = floor - 1
-                if "history" in parts:
+                if "history" in parts or "observer-history" in parts:
                     self.assertIn("--network=none", parts)
                     self.assertTrue(any(str(v).endswith(":/data:ro") for v in parts))
-                    return "history-check"
-                if parts == ("logs", "history-check"):
+                    self.assertEqual("observer-history" in parts, trim and f"{wallet.parent}/node4/data:/data:ro" in parts)
+                    return "observer-check" if "observer-history" in parts else "history-check"
+                if parts == ("logs", "observer-check") and fault == "duplicate":
+                    return '{"hashes":[], "tip":52, "tx_search":{"count":1, "count":2}}'
+                if parts in (("logs", "history-check"), ("logs", "observer-check")):
                     return '{"hashes":[], "tip":52}'
+                if parts[:3] == ("inspect", "--format", "{{.State.StartedAt}}") and parts[-1].endswith("-4"):
+                    return "2026-01-02T03:04:05.123456789Z"
+                if parts[:3] == ("logs", "--since", "2026-01-02T03:04:05.123456789Z") and parts[3].endswith("-4"):
+                    self.assertTrue(trim)
+                    receipt = "qnr2-observer-wal height=52 segments=2"
+                    return {"absent": "", "repeated": receipt + "\n" + receipt,
+                            "stale": receipt.replace("52", "51")}.get(fault, receipt)
                 if "verify-sustain" in parts or replica in parts:
                     self.assertIn(f"{evidence}:/out:ro", parts)
                     self.assertIn("--network=none", parts)
@@ -386,7 +405,7 @@ class Sustained(unittest.TestCase):
                     patch.object(bench.shutil, "disk_usage", side_effect=lambda _: Namespace(free=free)), \
                     patch.object(bench.subprocess, "check_output", return_value=str(free)):
                 if expected:
-                    with self.assertRaisesRegex(RuntimeError, expected):
+                    with self.assertRaisesRegex(ValueError if fault == "duplicate" else RuntimeError, expected):
                         bench.run(args, work)
                 else:
                     bench.run(args, work)
@@ -428,15 +447,26 @@ class Sustained(unittest.TestCase):
             else:
                 check.assert_called_once_with(evidence, seconds, **profile)
             self.assertEqual(sum(replica in c for c in calls), 10 if args.cold_restart else 5)
+            self.assertEqual(sum("observer-history" in c for c in calls), 2 if trim else 0)
+            if args.cold_restart:
+                record = json.loads((evidence / "cold.json").read_text())
+                self.assertEqual(len(record["tails"]), 5 if trim else 4)
+                if trim:
+                    self.assertEqual([t["node"] for t in record["tails"]], list(range(5)))
+                    self.assertEqual(record["tails"][4]["startup"], dict(height=52, segments=2))
+                else:
+                    self.assertTrue(all("node" not in t for t in record["tails"]))
             self.assertEqual(sum("verify-sustain" in c for c in calls), 1)
             events = [json.loads(line) for line in (evidence / "events.jsonl").read_text().splitlines()]
             for event in events:
                 if event["kind"] in ("ready", "load", "replica", "cold_replica"):
                     self.assertIs(event.get("resident_index", False), resident)
                     self.assertIs(event.get("packed_journal", False), packed)
+                    self.assertIs(event.get("trim_observer_wal", False), trim)
             resources = json.loads((evidence / "resources.json").read_text())
             self.assertIs(resources.get("resident_index", False), resident)
             self.assertIs(resources.get("packed_journal", False), packed)
+            self.assertIs(resources.get("trim_observer_wal", False), trim)
             self.assertEqual(resources["manifest_sha256"], pin)
             self.assertEqual(resources["min_free_bytes"], floor)
             if long_run:
@@ -444,6 +474,22 @@ class Sustained(unittest.TestCase):
                 self.assertEqual(memory.call_args_list[0].args, ((4 if two_hours else 2) << 30,))
                 self.assertTrue(all(call.args == ((1 << 30 if two_hours else 512 << 20),)
                                     for call in memory.call_args_list[1:]))
+
+    def test_observer_wal(self):
+        self.simulate(300, compact=True, cold=True, collected=True, trim=True)
+        self.simulate(300, compact=True, cold=True, collected=True, packed=True, trim=True)
+        self.simulate(1800, compact=True, collected=True, resident=True, trim=True)
+        self.simulate(7200, compact=True, collected=True, resident=True, packed=True, trim=True)
+        self.simulate(300, compact=True, cold=True, trim=True, fault="observer", expected="wrong workload profile")
+        self.simulate(300, compact=True, cold=True, trim=True, fault="duplicate", expected="duplicate JSON")
+        for fault in ("absent", "repeated", "stale"):
+            self.simulate(300, compact=True, cold=True, trim=True, fault=fault, expected="startup receipt")
+        with patch.object(bench, "docker") as docker, self.assertRaisesRegex(RuntimeError, "cold recovery"):
+            bench.run(Namespace(seconds=300, sustain=True, compact_validators=True, trim_observer_wal=True), None)
+        docker.assert_not_called()
+
+    def test_combined_cold_storage(self):
+        self.simulate(300, compact=True, cold=True, collected=True, resident=True, packed=True, trim=True)
 
     def test_two_hours(self):
         self.simulate(7200, compact=True, collected=True)

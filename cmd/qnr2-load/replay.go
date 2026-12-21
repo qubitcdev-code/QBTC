@@ -196,8 +196,11 @@ func run(args []string) error {
 		return errors.New("expected mode and evidence directory")
 	}
 	mode, dir := args[0], args[1]
-	if mode == "history" && len(args) == 2 {
-		return history(dir)
+	if mode == "history" || mode == "observer-history" {
+		if len(args) != 2 {
+			return mismatch
+		}
+		return history(dir, mode == "observer-history", os.Stdout)
 	}
 	if mode == "status" {
 		return status(dir)

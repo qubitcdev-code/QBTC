@@ -9,11 +9,12 @@ import (
 // A zero-value labNetwork uses loopback. Docker addressing is an explicit
 // runtime choice and does not change the genesis or the provisioned homes.
 type labNetwork struct {
-	subnet      netip.Prefix
-	snapshotPin string
-	soak        bool
-	fair        bool
-	throughput  bool
+	subnet          netip.Prefix
+	snapshotPin     string
+	soak            bool
+	fair            bool
+	throughput      bool
+	trimObserverWAL bool
 }
 
 func (n *labNetwork) register(flags *flag.FlagSet) {
@@ -21,6 +22,13 @@ func (n *labNetwork) register(flags *flag.FlagSet) {
 	flags.BoolVar(&n.throughput, "throughput", false, "use a 250 ms commit timeout for local throughput tests")
 	flags.BoolVar(&n.fair, "fair", false, "enable experimental fee ordering for independent transfers")
 	flags.BoolVar(&n.soak, "soak", false, "use a five-second commit timeout for endurance tests")
+	flags.BoolFunc("trim-observer-wal", "remove obsolete sealed observer WAL segments before startup", func(v string) error {
+		if n.trimObserverWAL || v != "true" {
+			return errors.New("specify --trim-observer-wal once to request observer WAL cleanup")
+		}
+		n.trimObserverWAL = true
+		return nil
+	})
 	flags.Func("docker-subnet", "private IPv4 /24 for the isolated Docker lab", func(value string) error {
 		if n.subnet.IsValid() {
 			return errors.New("specify --docker-subnet only once")
