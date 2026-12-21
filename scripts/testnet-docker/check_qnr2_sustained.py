@@ -68,6 +68,8 @@ class Workload(NamedTuple):
         return dict(target_tps=self.target, lanes=self.lanes) if self == HIGH_RATE else {}
 
     def check_markers(self, record):
+        require("sustained_100_tps" not in record and "sustained_200_tps" not in record,
+                "unexpected throughput result in workload metadata")
         for key, value in self.markers().items():
             require(type(record.get(key)) is int and record[key] == value, "wrong workload profile")
         if self != HIGH_RATE:
@@ -312,11 +314,11 @@ def performance(receipts, seconds, elapsed, workload=STANDARD):
     profile = "sustained" if full else "smoke"
     if workload == HIGH_RATE and seconds == SECONDS:
         profile = "pilot"
-    result.update(windows=intervals, profile=profile, lanes=workload.lanes)
+    result.update(windows=intervals, profile=profile)
     if workload == HIGH_RATE:
-        result.update(target_tps=workload.target, sustained_200_tps=seconds == LONG_SECONDS)
+        result.update(lanes=workload.lanes, target_tps=workload.target, sustained_200_tps=seconds == LONG_SECONDS)
     else:
-        result["sustained_100_tps"] = full
+        result.update(sustained_100_tps=full, lanes=workload.lanes)
     if full:
         result["slowest_minute"] = slowest_minute(receipts, seconds)
     if seconds in LONG_RUNS or (full and workload == HIGH_RATE):
@@ -612,6 +614,24 @@ def check_index_profile(events, bench, resident_index, cold, report=None, worklo
                     "final height outside signed and durable bounds")
 
 
+def check_standard_labels(name, publication, result):
+    """Preserve optional historical fields and reject conflicting workload claims."""
+    expected = {"rate": STANDARD.rate}
+    if name == "summary.json":
+        expected = {"offered_tps": STANDARD.rate, "lanes": STANDARD.lanes}
+        if result is not None:
+            for key in ("profile", "sustained_100_tps"):
+                if key in result:
+                    expected[key] = result[key]
+
+    # Only these fields identify the workload. Historical reports can omit
+    # some of them and include unrelated metrics from earlier controllers.
+    for key in ("target_tps", "sustained_200_tps", "offered_tps", "lanes", "rate", "profile", "sustained_100_tps"):
+        if key in publication:
+            require(key in expected and type(publication[key]) is type(expected[key]) and
+                    publication[key] == expected[key], f"unexpected {key} in {name}")
+
+
 def check_index_publication(directory, resident_index, *, packed_journal=False, trim_observer_wal=False,
                             result=None, manifest_pin=None, workload=STANDARD):
     if trim_observer_wal:
@@ -628,6 +648,8 @@ def check_index_publication(directory, resident_index, *, packed_journal=False, 
             require(valid_journal_chain(publication, ordered) and
                     (not ordered or result is not None and publication["journal_chain"] == result.get("journal_chain")),
                     f"wrong journal chain in {name}")
+            if workload == STANDARD:
+                check_standard_labels(name, publication, result)
             require(publication.get("resident_index", False) is resident_index, f"wrong index profile in {name}")
             require(publication.get("packed_journal", False) is packed_journal, f"wrong journal profile in {name}")
             require(publication.get("trim_observer_wal", False) is trim_observer_wal,
