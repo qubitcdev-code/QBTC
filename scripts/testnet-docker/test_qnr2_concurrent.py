@@ -125,6 +125,7 @@ class Sustained(unittest.TestCase):
             args = ["benchmark", "--node", "node", "--load", "load", "--evidence", str(Path(temp) / "out")]
             for bad in (["--sustain", "--seconds", "300", "--cold-restart"],
                         ["--rate", "100", "--resident-index"],
+                        ["--rate", "100", "--packed-journal"],
                         ["--sustain", "--seconds", "1800"], ["--sustain", "--seconds", "1800", "--compact-validators"],
                         ["--rate", "100", "--seconds", "1800", "--compact-validators", "--cold-restart"],
                         ["--sustain", "--seconds", "1800", "--compact-validators", "--cold-restart", "--policy", "fair"],
@@ -242,7 +243,8 @@ class Sustained(unittest.TestCase):
                     with self.assertRaisesRegex(RuntimeError, "GiB free"):
                         bench.check_space("work", "/docker", minimum)
 
-    def simulate(self, seconds=30, fault=None, expected=None, compact=False, collected=False, resident=False, cold=False):
+    def simulate(self, seconds=30, fault=None, expected=None, compact=False, collected=False, resident=False,
+                 cold=False, packed=False):
         with tempfile.TemporaryDirectory() as temp, patch("sys.stdout", io.StringIO()) as output:
             work = Path(temp).resolve()
             evidence = work / "out"
@@ -253,10 +255,13 @@ class Sustained(unittest.TestCase):
             two_hours = seconds == 7200
             args = Namespace(node=binary, load=binary, evidence=evidence, rate=110, seconds=seconds,
                              policy="fifo", sustain=True, compact_validators=compact, resident_index=resident,
-                             cold_restart=cold or fault == "audit" or long_run)
+                             cold_restart=cold or fault == "audit" or long_run, packed_journal=packed)
             profile = {"resident_index": True} if resident else {}
             mode = "sustain-resident" if resident else "sustain"
             replica = "replica-resident" if resident else "replica"
+            if packed:
+                replica += "-packed"
+                profile["packed_journal"] = True
             root, pin = "a" * 64, sha256(b"coordinator").hexdigest()
             report = json.dumps({"height": 51, "app_hash": root})
             calls, scratch = [], set()
@@ -283,6 +288,7 @@ class Sustained(unittest.TestCase):
                 if "init" in parts:
                     self.assertEqual("--compact-validators" in parts, compact)
                     self.assertEqual("--resident-index" in parts, resident)
+                    self.assertEqual("--packed-journal" in parts, packed)
                     self.assertEqual(parts[-2:], ("--bench-grants", 1024))
                     wallet.mkdir(parents=True)
                     (wallet / "manifest.bin").write_bytes(b"coordinator")
@@ -294,6 +300,7 @@ class Sustained(unittest.TestCase):
                 if "start" in parts and parts[0] == "run":
                     self.assertIn("--throughput", parts)
                     self.assertNotIn("--resident-index", parts)
+                    self.assertNotIn("--packed-journal", parts)
                 if long_run and parts[0] == "stop":
                     self.assertEqual(parts[1:3], ("-t", 45))
                     self.assertEqual(options["timeout"], 270)
@@ -303,7 +310,11 @@ class Sustained(unittest.TestCase):
                     self.assertIn(f"Pinned manifest SHA-256 {pin}", output.getvalue())
                     (evidence / "started").touch()
                     (evidence / "report.json").write_text(report)
-                    meta = {"rate": 110, "seconds": seconds, **profile}
+                    meta = {"rate": 110, "seconds": seconds}
+                    if resident:
+                        meta["resident_index"] = True
+                    if fault == "journal":
+                        meta["packed_journal"] = True
                     if fault == "index":
                         meta["resident_index"] = not resident
                     (evidence / "benchmark.json").write_text(json.dumps(meta))
@@ -422,8 +433,10 @@ class Sustained(unittest.TestCase):
             for event in events:
                 if event["kind"] in ("ready", "load", "replica", "cold_replica"):
                     self.assertIs(event.get("resident_index", False), resident)
+                    self.assertIs(event.get("packed_journal", False), packed)
             resources = json.loads((evidence / "resources.json").read_text())
             self.assertIs(resources.get("resident_index", False), resident)
+            self.assertIs(resources.get("packed_journal", False), packed)
             self.assertEqual(resources["manifest_sha256"], pin)
             self.assertEqual(resources["min_free_bytes"], floor)
             if long_run:
@@ -451,6 +464,13 @@ class Sustained(unittest.TestCase):
         for seconds in (30, 300):
             with self.subTest(seconds=seconds):
                 self.simulate(seconds=seconds)
+
+    def test_packed_profiles(self):
+        self.simulate(30, packed=True)
+        self.simulate(300, packed=True, compact=True, cold=True)
+        self.simulate(1800, packed=True, resident=True, compact=True, collected=True)
+        self.simulate(7200, packed=True, resident=True, compact=True, collected=True)
+        self.simulate(30, packed=True, fault="journal", expected="wrong workload profile")
 
     def test_resident_profiles(self):
         self.simulate(30, resident=True)

@@ -341,7 +341,7 @@ func (p snapshotParts) decode(manifest []byte, pin utxo.Hash, g State, collectCo
 	if err != nil {
 		return nil, err
 	}
-	s.base = checkpoint{st, root, chain, owned}
+	s.base = checkpoint{state: st, root: root, chain: chain, row: owned}
 	return s, nil
 }
 

@@ -133,8 +133,8 @@ func TestLiveEvidence(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "state.db")
 			store, err := openReplay(tc.mode, path, m)
 			must(t, err)
-			if store.ResidentIndex() != (tc.mode == "sustain-resident") {
-				t.Fatal("wrong replay index")
+			if store.ResidentIndex() != (tc.mode == "sustain-resident") || store.PackedJournal() {
+				t.Fatal("wrong replay storage profile")
 			}
 			live := replay{doc: doc, db: store, results: sm.TxResultsHash(nil)}
 			got, err := live.verify(dir)
@@ -147,7 +147,8 @@ func TestLiveEvidence(t *testing.T) {
 				t.Fatal("accepted a pure replay store without ABCI decisions")
 			}
 			if tc.mode != "verify-sustain" {
-				checkABCIReplica(t, dir, m, doc, blocks, tc.replica, tc.wrong)
+				checkABCIReplica(t, dir, m, doc, blocks, tc.replica, tc.wrong, tc.replica+"-packed")
+				checkABCIReplica(t, dir, m, doc, blocks, tc.replica+"-packed", tc.replica, tc.wrong+"-packed")
 			}
 		})
 	}
@@ -174,7 +175,7 @@ func TestLiveEvidence(t *testing.T) {
 	}
 }
 
-func checkABCIReplica(t *testing.T, dir string, manifest []byte, doc *types.GenesisDoc, blocks []*types.Block, mode, wrong string) {
+func checkABCIReplica(t *testing.T, dir string, manifest []byte, doc *types.GenesisDoc, blocks []*types.Block, mode string, wrong ...string) {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "replica.db")
 	if run([]string{mode, dir, path}) == nil {
@@ -183,7 +184,11 @@ func checkABCIReplica(t *testing.T, dir string, manifest []byte, doc *types.Gene
 	if _, err := os.Stat(path); !os.IsNotExist(err) {
 		t.Fatal("replica audit created a ledger", err)
 	}
-	if mode == "replica-resident" {
+	if strings.HasSuffix(mode, "-packed") {
+		db, err := qledger.CreatePacked(path, manifest, mode == "replica-resident-packed")
+		must(t, err)
+		must(t, db.Close())
+	} else if mode == "replica-resident" {
 		db, err := qledger.CreateResident(path, manifest)
 		must(t, err)
 		must(t, db.Close())
@@ -220,8 +225,10 @@ func checkABCIReplica(t *testing.T, dir string, manifest []byte, doc *types.Gene
 	}
 	must(t, app.Close())
 	must(t, run([]string{mode, dir, path}))
-	if run([]string{wrong, dir, path}) == nil {
-		t.Fatal("accepted the wrong durable profile")
+	for _, other := range wrong {
+		if run([]string{other, dir, path}) == nil {
+			t.Fatal("accepted the wrong durable profile", other)
+		}
 	}
 	if mode == "replica" && run([]string{mode, dir, path, strings.Repeat("0", 64)}) == nil {
 		t.Fatal("accepted an explicit zero snapshot pin")

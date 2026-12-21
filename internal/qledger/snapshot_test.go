@@ -494,7 +494,7 @@ func TestSnapshotFailedRebuildCleanup(t *testing.T) {
 func TestSnapshotStoreCorruption(t *testing.T) {
 	f, file, pin := snapshotFixture(t)
 	raw, _ := appProfile(t)
-	for _, mode := range []string{"payload", "base", "identity", "missing", "gap", "decision"} {
+	for _, mode := range []string{"payload", "base", "identity", "missing", "gap", "decision", "before base"} {
 		t.Run(mode, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "ledger")
 			appMust(t, RestoreSnapshot(path, raw, file, pin))
@@ -519,6 +519,8 @@ func TestSnapshotStoreCorruption(t *testing.T) {
 					return j.Delete(heightKey(3))
 				case "gap":
 					return j.Put(heightKey(1), j.Get(heightKey(2)))
+				case "before base":
+					return d.Put(heightKey(1), bytes.Clone(d.Get(heightKey(2))))
 				default:
 					return d.Delete(heightKey(3))
 				}

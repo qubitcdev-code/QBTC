@@ -18,6 +18,9 @@ By default the application indexes tree nodes on disk. On a disposable
 network, `init --resident-index` selects a [memory-resident index](qnr2-resident.md)
 for all five homes. Budget memory for every permanent ID and for a second
 index during recovery. The setting persists in the new application database.
+Separately, `init --packed-journal` selects [lossless per-block storage](qnr2-packed-journal.md)
+for the execution journal. Upgrade readers before using it. Existing
+databases keep their original layout.
 
 Start node1 through node4 in separate processes. For Docker mount only each
 node's home, and pass `--docker-subnet 172.30.0.0/24` on every start for

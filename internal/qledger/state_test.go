@@ -282,8 +282,10 @@ func TestSharedVerificationLimit(t *testing.T) {
 	defer db.Close()
 	s, _ := db.Tip()
 	start := s.at
-	s = applyLedger(t, db, ledgerBlock(s, start))
-	s = applyLedger(t, db, ledgerBlock(s, start.Add(time.Second)))
+	first := ledgerBlock(s, start)
+	s = applyLedger(t, db, first)
+	second := ledgerBlock(s, start.Add(time.Second))
+	s = applyLedger(t, db, second)
 	pk, sk := mldsa65.NewKeyFromSeed(&[mldsa65.SeedSize]byte{1})
 	a := utxo.AmountFromUint64
 	owner := s.validators[0].Owner
@@ -322,7 +324,28 @@ func TestSharedVerificationLimit(t *testing.T) {
 	at := start.Add(2 * time.Second)
 	rejectLedger(t, db, ledgerBlock(s, at, append(txs, claim)...))
 	rejectLedger(t, db, ledgerBlock(s, at, append([][]byte{claim}, txs...)...))
-	applyLedger(t, db, ledgerBlock(s, at, txs...))
+	last := ledgerBlock(s, at, txs...)
+	applyLedger(t, db, last)
+	_, expected := db.Tip()
+
+	// Replay a full block of position-bound, multi-input witnesses in
+	// both packed profiles. Keep the original signed bytes in the journal.
+	for _, resident := range []bool{false, true} {
+		path := filepath.Join(t.TempDir(), "packed.db")
+		candidate, err := CreatePacked(path, m, resident)
+		appMust(t, err)
+		for _, block := range []Block{first, second, last} {
+			applyLedger(t, candidate, block)
+		}
+		appMust(t, candidate.Close())
+		reopened, err := Open(path, m)
+		appMust(t, err)
+		_, got := reopened.Tip()
+		if got != expected || !bytes.Equal(reopened.tip.row, db.tip.row) || reopened.tip.encoded[0] != rowS2 {
+			t.Fatal("multi-input journal or root changed after replay")
+		}
+		appMust(t, reopened.Close())
+	}
 }
 
 func TestLedgerGenesisPolicy(t *testing.T) {

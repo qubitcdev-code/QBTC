@@ -185,7 +185,7 @@ func openReplay(mode, path string, manifest []byte) (*qledger.Store, error) {
 	if err != nil {
 		return nil, err
 	}
-	if db.ResidentIndex() != resident {
+	if db.ResidentIndex() != resident || db.PackedJournal() {
 		return nil, errors.Join(mismatch, db.Close())
 	}
 	return db, nil
@@ -220,7 +220,8 @@ func run(args []string) error {
 		return err
 	}
 	defer os.RemoveAll(temp)
-	if mode == "replica" || mode == "replica-resident" {
+	switch mode {
+	case "replica", "replica-resident", "replica-packed", "replica-resident-packed":
 		if len(args) != 3 && !(mode == "replica" && len(args) == 4) {
 			return mismatch
 		}
@@ -251,8 +252,10 @@ func run(args []string) error {
 			return err
 		}
 		defer db.Close()
-		if db.ResidentIndex() != (mode == "replica-resident") {
-			return fmt.Errorf("%w: unexpected replica index profile", mismatch)
+		resident := mode == "replica-resident" || mode == "replica-resident-packed"
+		packed := mode == "replica-packed" || mode == "replica-resident-packed"
+		if db.ResidentIndex() != resident || db.PackedJournal() != packed {
+			return fmt.Errorf("%w: unexpected replica storage profile", mismatch)
 		}
 		root, err := db.HistoricalRoot(report.Height)
 		if err != nil || hex.EncodeToString(root[:]) != report.AppHash {

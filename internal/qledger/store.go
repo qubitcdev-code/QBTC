@@ -24,6 +24,8 @@ type checkpoint struct {
 	// record allocates this slice independently of the database and
 	// caller. Keep exactly the most recent row for byte-for-byte pinning.
 	row []byte
+	// A packed store also pins the exact encoded tip. Genesis is plain.
+	encoded []byte
 }
 
 // Store publishes a new checkpoint only after the durable write succeeds.
@@ -38,6 +40,7 @@ type Store struct {
 	tip          checkpoint
 	failure      error
 	hasDecisions bool
+	packed       bool
 	hook         func(string) error // private commit-cut tests
 }
 
@@ -46,8 +49,14 @@ type openMode uint8
 const (
 	openOrCreate openMode = iota
 	createResident
+	createPacked
+	createPackedResident
 	requireReplica
 )
+
+func (m openMode) resident() bool  { return m == createResident || m == createPackedResident }
+func (m openMode) packed() bool    { return m == createPacked || m == createPackedResident }
+func (m openMode) exclusive() bool { return m.resident() || m.packed() }
 
 // Height keys sort in replay order. Record values are local storage, not
 // consensus serialization: root || chain digest || exact execution inputs.
@@ -118,7 +127,7 @@ func decodeBlock(h int64, data []byte) (Block, error) {
 	return b, nil
 }
 
-func seed(tx *bolt.Tx, g State, resident bool) (checkpoint, error) {
+func seed(tx *bolt.Tx, g State, resident, packed bool) (checkpoint, error) {
 	if resident {
 		index, err := qtree.InitResident(tx)
 		if err != nil {
@@ -134,15 +143,19 @@ func seed(tx *bolt.Tx, g State, resident bool) (checkpoint, error) {
 	}
 	g.changes = nil
 	data, chain := record(utxo.Hash{}, root, 0, g.network[:])
-	bucket, err := tx.CreateBucket(journal)
+	name := journal
+	if packed {
+		name = packedJournal
+	}
+	bucket, err := tx.CreateBucket(name)
 	if err != nil {
 		return checkpoint{}, err
 	}
-	return checkpoint{g, root, chain, data}, bucket.Put(heightKey(0), data)
+	return checkpoint{state: g, root: root, chain: chain, row: data}, bucket.Put(heightKey(0), data)
 }
 
 // Publish a fully initialized database without replacing another file.
-func create(path string, g State, resident bool) error {
+func create(path string, g State, mode openMode) error {
 	f, err := os.CreateTemp(filepath.Dir(path), ".qnr2-init-*")
 	if err != nil {
 		return err
@@ -155,7 +168,7 @@ func create(path string, g State, resident bool) error {
 	if err != nil {
 		return err
 	}
-	err = db.Update(func(tx *bolt.Tx) error { _, err := seed(tx, g, resident); return err })
+	err = db.Update(func(tx *bolt.Tx) error { _, err := seed(tx, g, mode.resident(), mode.packed()); return err })
 	closeErr := db.Close()
 	if err != nil {
 		return err
@@ -167,8 +180,16 @@ func create(path string, g State, resident bool) error {
 }
 
 func checkNetwork(tx *bolt.Tx, network utxo.Hash) error {
-	b := tx.Bucket(journal)
-	if b == nil {
+	b, err := journalFor(tx)
+	if err != nil {
+		return err
+	}
+	if err := tx.ForEach(func(name []byte, _ *bolt.Bucket) error {
+		if bytes.HasPrefix(name, []byte("QNR2/journal/")) && !bytes.Equal(name, journal) && !bytes.Equal(name, packedJournal) {
+			return errStore
+		}
+		return nil
+	}); err != nil {
 		return errStore
 	}
 	initial := b.Get(heightKey(0))
@@ -197,6 +218,19 @@ func OpenReplica(path string, manifest []byte, pin utxo.Hash) (*Store, error) {
 func CreateResident(path string, manifest []byte) (*Store, error) {
 	return openStore(path, manifest, utxo.Hash{}, createResident)
 }
+
+// CreatePacked selects a lossless per-block journal for a new database.
+// The tree index can independently be resident or disk-backed.
+func CreatePacked(path string, manifest []byte, resident bool) (*Store, error) {
+	mode := createPacked
+	if resident {
+		mode = createPackedResident
+	}
+	return openStore(path, manifest, utxo.Hash{}, mode)
+}
+
+// PackedJournal reports the immutable journal layout selected on open.
+func (s *Store) PackedJournal() bool { return s.packed }
 
 // ResidentIndex reports the selected storage mode of the open store.
 func (s *Store) ResidentIndex() bool {
@@ -234,7 +268,7 @@ func openStore(path string, manifest []byte, pin utxo.Hash, mode openMode) (*Sto
 		if pin != (utxo.Hash{}) || mode == requireReplica {
 			return nil, err
 		}
-		if err := create(path, *g, mode == createResident); err != nil {
+		if err := create(path, *g, mode); err != nil {
 			return nil, err
 		}
 		st, err = os.Lstat(path)
@@ -243,7 +277,7 @@ func openStore(path string, manifest []byte, pin utxo.Hash, mode openMode) (*Sto
 		}
 	case err != nil:
 		return nil, err
-	case mode == createResident:
+	case mode.exclusive():
 		return nil, os.ErrExist
 	case !st.Mode().IsRegular() || st.Size() == 0:
 		return nil, errStore
@@ -273,18 +307,23 @@ func openStore(path string, manifest []byte, pin utxo.Hash, mode openMode) (*Sto
 	s := &Store{db: db, manifest: bytes.Clone(manifest), pin: pin}
 	var index *qtree.Resident
 	err = db.View(func(tx *bolt.Tx) error {
+		j, err := journalFor(tx)
+		if err != nil {
+			return err
+		}
+		s.packed = j.packed
 		s.hasDecisions = tx.Bucket(decisions) != nil
 		if mode == requireReplica && !s.hasDecisions {
 			return errStore
 		}
-		var err error
 		index, err = qtree.LoadResident(tx)
 		if err != nil {
 			return err
 		}
 		// Portable imports always use the disk-backed tree. Never
 		// silently substitute another profile for a requested creation.
-		if (index != nil && pin != (utxo.Hash{})) || (mode == createResident && index == nil) {
+		if (index != nil && pin != (utxo.Hash{})) ||
+			(mode.exclusive() && ((index != nil) != mode.resident() || s.packed != mode.packed())) {
 			return errStore
 		}
 		return nil
@@ -327,11 +366,18 @@ func (s *Store) recover(g State, index *qtree.Resident, export *snapshotExport) 
 		if err := checkNetwork(tx, g.network); err != nil {
 			return err
 		}
-		b := tx.Bucket(journal)
+		b, err := journalFor(tx)
+		if err != nil || b.packed != s.packed {
+			return errStore
+		}
 		cursor := b.Cursor()
 		key, initial := cursor.First()
 		if !bytes.Equal(key, heightKey(0)) {
 			return errStore
+		}
+		decided, err := decisionCursor(tx, initial, s.hasDecisions || s.pin != (utxo.Hash{}) || export != nil)
+		if err != nil {
+			return err
 		}
 		if s.pin == (utxo.Hash{}) {
 			if err := verifyProfile(tx, s.pin); err != nil {
@@ -339,7 +385,7 @@ func (s *Store) recover(g State, index *qtree.Resident, export *snapshotExport) 
 			}
 			if err := scratch.Update(func(tmp *bolt.Tx) error {
 				var err error
-				c, err = seed(tmp, g, index != nil)
+				c, err = seed(tmp, g, index != nil, false)
 				return err
 			}); err != nil {
 				return err
@@ -363,6 +409,9 @@ func (s *Store) recover(g State, index *qtree.Resident, export *snapshotExport) 
 				!bytes.Equal(v, c.row) || idx == nil || !bytes.Equal(idx.Get(k), snap.decision) {
 				return errStore
 			}
+			if err := nextDecision(decided, k, v); err != nil {
+				return err
+			}
 			s.base, s.certificate = c.state.height, bytes.Clone(snap.certificate)
 			if export != nil && export.height == s.base {
 				if err := scratch.View(func(tmp *bolt.Tx) error {
@@ -372,10 +421,19 @@ func (s *Store) recover(g State, index *qtree.Resident, export *snapshotExport) 
 				}
 			}
 		}
-		for k, v := cursor.Next(); k != nil; k, v = cursor.Next() {
+		for k, disk := cursor.Next(); k != nil; k, disk = cursor.Next() {
 			h := c.state.height + 1
-			if h < 1 || !bytes.Equal(k, heightKey(h)) || len(v) < 64 {
+			if h < 1 || !bytes.Equal(k, heightKey(h)) {
 				return errStore
+			}
+			v, err := b.decode(disk)
+			if err != nil {
+				return err
+			}
+			if decided != nil {
+				if err := nextDecision(decided, k, v); err != nil {
+					return err
+				}
 			}
 			block, err := decodeBlock(h, v[64:])
 			if err != nil {
@@ -402,7 +460,7 @@ func (s *Store) recover(g State, index *qtree.Resident, export *snapshotExport) 
 					return errStore
 				}
 				st.changes = nil
-				c = checkpoint{st, root, chain, data}
+				c = checkpoint{state: st, root: root, chain: chain, row: data}
 				return nil
 			})
 			if err != nil {
@@ -418,9 +476,13 @@ func (s *Store) recover(g State, index *qtree.Resident, export *snapshotExport) 
 				}
 			}
 		}
-		if s.hasDecisions || s.base > 0 || export != nil || tx.Bucket(decisions) != nil {
-			if err := validateIndex(tx, s.base, c.state.height); err != nil {
-				return err
+		if b.packed && c.state.height > 0 {
+			_, last := cursor.Last()
+			c.encoded = bytes.Clone(last)
+		}
+		if decided != nil {
+			if extra, _ := decided.Next(); extra != nil {
+				return errStore
 			}
 		}
 		// The replay used a separate tree. Audit the durable records
@@ -453,7 +515,7 @@ func (s *Store) audit(g State, export *snapshotExport) error {
 	if err != nil {
 		return err
 	}
-	if c.root != s.tip.root || c.chain != s.tip.chain || !bytes.Equal(c.row, s.tip.row) {
+	if c.root != s.tip.root || c.chain != s.tip.chain || !bytes.Equal(c.row, s.tip.row) || !bytes.Equal(c.encoded, s.tip.encoded) {
 		return errStore
 	}
 	return nil
@@ -477,12 +539,12 @@ func (s *Store) pinned(tx *bolt.Tx) error {
 	if err != nil || root != s.tip.root {
 		return errStore
 	}
-	b := tx.Bucket(journal)
-	if b == nil {
+	b, err := journalFor(tx)
+	if err != nil || b.packed != s.packed {
 		return errStore
 	}
 	key, raw := b.Cursor().Last()
-	if !bytes.Equal(key, heightKey(s.tip.state.height)) || len(raw) < 64 || !bytes.Equal(raw, s.tip.row) {
+	if !bytes.Equal(key, heightKey(s.tip.state.height)) || !bytes.Equal(raw, s.tip.diskRow()) {
 		return errStore
 	}
 	return nil
@@ -547,7 +609,7 @@ func (s *Store) Apply(b Block) (utxo.Hash, error) {
 			if err := s.pinned(tx); err != nil {
 				return err
 			}
-			if !bytes.Equal(tx.Bucket(journal).Get(heightKey(h))[64:], inputs) {
+			if !bytes.Equal(s.tip.row[64:], inputs) {
 				return utxo.ErrConflictingBlock
 			}
 			return nil
@@ -575,14 +637,14 @@ func (s *Store) Apply(b Block) (utxo.Hash, error) {
 			return err
 		}
 		data, chain := record(s.tip.chain, root, b.Height, inputs)
-		if err := tx.Bucket(journal).Put(heightKey(b.Height), data); err != nil {
+		st.changes = nil
+		next = checkpoint{state: st, root: root, chain: chain, row: data}
+		if err := next.writeJournal(tx); err != nil {
 			return err
 		}
 		if err := s.cut("staged"); err != nil {
 			return err
 		}
-		st.changes = nil
-		next = checkpoint{st, root, chain, data}
 		committing = true
 		return nil
 	})

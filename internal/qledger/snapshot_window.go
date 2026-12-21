@@ -176,14 +176,15 @@ func (a *Application) snapshotWindow(ctx context.Context, successors []*types.Si
 		}); err != nil {
 			return err
 		}
-		log, idx := tx.Bucket(journal), tx.Bucket(decisions)
-		if !header || log == nil || idx == nil {
+		log, err := journalFor(tx)
+		idx := tx.Bucket(decisions)
+		if !header || err != nil || idx == nil {
 			return errSnapshot
 		}
 		read := func(h int64) (Block, []byte, error) {
-			key := heightKey(h)
-			raw, d := log.Get(key), idx.Get(key)
-			if len(raw) < 64 || len(d) != 64 || !bytes.Equal(d, fingerprint(utxo.Hash(d[:32]), raw)) {
+			raw, err := log.read(h)
+			d := idx.Get(heightKey(h))
+			if err != nil || len(d) != 64 || !bytes.Equal(d, fingerprint(utxo.Hash(d[:32]), raw)) {
 				return Block{}, nil, errSnapshot
 			}
 			b, err := decodeBlock(h, raw[64:])

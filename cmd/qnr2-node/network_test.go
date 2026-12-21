@@ -50,18 +50,22 @@ func reservePorts(t *testing.T) (int, func()) {
 }
 
 func TestLiveQNR2Restart(t *testing.T) {
-	testLiveQNR2Restart(t, false, false)
+	testLiveQNR2Restart(t, false, false, false)
 }
 
 func TestCompactQNR2Restart(t *testing.T) {
-	testLiveQNR2Restart(t, true, false)
+	testLiveQNR2Restart(t, true, false, false)
 }
 
 func TestResidentQNR2Restart(t *testing.T) {
-	testLiveQNR2Restart(t, true, true)
+	testLiveQNR2Restart(t, true, true, false)
 }
 
-func testLiveQNR2Restart(t *testing.T, compact, resident bool) {
+func TestPackedQNR2Restart(t *testing.T) {
+	testLiveQNR2Restart(t, true, true, true)
+}
+
+func testLiveQNR2Restart(t *testing.T, compact, resident, packed bool) {
 	if testing.Short() {
 		t.Skip("starts five local nodes")
 	}
@@ -77,7 +81,7 @@ func testLiveQNR2Restart(t *testing.T, compact, resident bool) {
 		}
 	}
 	base, release := reservePorts(t)
-	if _, err := initializeProfile(root, base, 1, compact, resident); err != nil {
+	if _, err := initializeStorage(root, base, 1, compact, resident, packed); err != nil {
 		t.Fatal(err)
 	}
 	raw, err := os.ReadFile(filepath.Join(root, "coordinator", "genesis.json"))
@@ -223,7 +227,7 @@ func testLiveQNR2Restart(t *testing.T, compact, resident bool) {
 		}
 		stop(3)
 		stop(4)
-		recovered = recoverCompact(t, binary, wallet, root, manifest, &signed.SignedHeader, resident)
+		recovered = recoverCompact(t, binary, wallet, root, manifest, &signed.SignedHeader, resident, packed)
 		start(4)
 		start(3)
 		h = wait(h + 4)
