@@ -89,14 +89,23 @@ def summarize(samples):
     return output
 
 
-def check_replica(result, report):
-    match = re.fullmatch(r"durable=(\d+) verified=(\d+) root=([0-9a-f]{64})", result)
+def check_replica(result, report, *, ordered=False):
+    receipt = r"durable=([0-9]+) verified=([0-9]+) root=([0-9a-f]{64})"
+    if ordered:
+        receipt += r" journal=([0-9a-f]{64})"
+    match = re.fullmatch(receipt, result)
     require(match and int(match[1]) >= int(match[2]) == report["height"] and match[3] == report["app_hash"],
             "wrong durable checkpoint")
+    if ordered:
+        require(match[4] == report.get("journal_chain"), "wrong replica journal chain")
+        # Preserve the checkpoint text used by the compact and cold inventory checks.
+        return dict(result=result[:match.end(3)], journal_chain=match[4])
+    require("journal_chain" not in report, "unexpected journal chain")
+    return dict(result=result)
 
 
-def check_replay(evidence, pin, output):
-    from check_qnr2_sustained import unique
+def check_replay(evidence, pin, output, *, ordered=False):
+    from check_qnr2_sustained import unique, valid_journal_chain
 
     # The live driver had a writable evidence mount. Only the original
     # coordinator digest, held by this process, is an independent anchor.
@@ -107,6 +116,9 @@ def check_replay(evidence, pin, output):
     lines = output.splitlines()
     require(len(lines) == 2 and lines[0] == f"manifest_sha256={pin}", "wrong replay manifest pin")
     require(lines[1] == (evidence / "report.json").read_text(), "wrong replay report")
+    report = json.loads(lines[1], object_pairs_hook=unique)
+    require(valid_journal_chain(report, ordered), "wrong replay journal chain")
+    return report
 
 
 def check_space(work, docker_root, minimum=3):
@@ -173,11 +185,9 @@ def stop_group(nodes, long_run):
         docker("stop", "-t", 20, *nodes)
 
 
-def restart_compact(nodes, homes, inventory, evidence, reserve, audit, event=None, seconds=LONG_SECONDS,
+def restart_compact(nodes, homes, inventory, evidence, reserve, audit, event=None, timeout=600,
                     *, trim_observer_wal=False):
     from qnr2_retention import sealed
-    from check_qnr2_sustained import BUDGETS
-    timeout = BUDGETS[seconds].cold_seconds if event else 600
     tails = []
     for i in range(5 if trim_observer_wal else 4):
         reserve()
@@ -220,34 +230,61 @@ def restart_compact(nodes, homes, inventory, evidence, reserve, audit, event=Non
     (evidence / "cold.json").write_text(json.dumps(record, indent=2) + "\n")
 
 
-def run(args, work):
+def workload_for(args):
+    """Reject unsupported combinations before creating evidence or touching Docker."""
     sustained = getattr(args, "sustain", False)
+    target = getattr(args, "target_tps", None)
+    compact = getattr(args, "compact_validators", False)
+    cold = getattr(args, "cold_restart", False)
+    require(not getattr(args, "trim_observer_wal", False) or cold, "observer WAL trimming requires cold recovery")
+    require(not getattr(args, "packed_journal", False) or sustained, "packed journals require a sustained workload")
+    if not sustained:
+        require(target is None and args.seconds in (5, 30) and not compact and not cold and
+                not getattr(args, "resident_index", False), "this profile requires --sustain")
+        require(type(args.rate) is int and args.rate in (10, 50, 100), "wrong concurrent rate")
+        return None
+    from check_qnr2_sustained import TARGET, select_workload
+    workload = select_workload(TARGET if target is None else target, args.seconds)
+    require(args.policy == "fifo", "--sustain requires FIFO")
+    require(not cold or compact, "--cold-restart requires --compact-validators")
+    require(not compact or args.seconds != 30, "smoke runs do not support --compact-validators")
+    if workload.budget(args.seconds) and args.seconds != 30:
+        require(compact and cold, "this profile requires --compact-validators --cold-restart")
+    return workload
+
+
+def run(args, work):
+    workload = workload_for(args)
+    sustained = workload is not None
     resident = getattr(args, "resident_index", False)
     packed = getattr(args, "packed_journal", False)
-    require(not resident or sustained, "resident index requires a sustained workload")
-    require(not packed or sustained, "packed journals require a sustained workload")
-    profile = {"resident_index": True} if resident else {}
-    if packed:
-        profile["packed_journal"] = True
     compact = getattr(args, "compact_validators", False)
     cold = getattr(args, "cold_restart", False)
     trim = getattr(args, "trim_observer_wal", False)
-    require(not trim or cold, "observer WAL trimming requires cold recovery")
+    budget = workload.budget(args.seconds) if sustained else None
+    pinned = sustained and workload.pinned(args.seconds)
+    profile = {"resident_index": True} if resident else {}
+    if packed:
+        profile["packed_journal"] = True
     if trim:
         profile["trim_observer_wal"] = True
-    long_run = args.seconds in LONG_RUNS
-    two_hours = args.seconds == TWO_HOURS
-    require(not cold or compact, "cold recovery requires compact validators")
-    if long_run:
-        require(sustained and compact and cold and args.policy == "fifo" and args.rate == 110,
-                "long run requires FIFO, compact validators and cold recovery")
+    verify_options = profile.copy()
+    selector = []
+    ordered = False
+    if sustained:
+        from check_qnr2_sustained import HIGH_RATE, check as sustained_check, unique
+        require(type(args.rate) is int and args.rate == workload.rate, "wrong sustained rate")
+        ordered = workload == HIGH_RATE
+        if ordered:
+            selector.append(workload.target)
+            profile.update(workload.markers())
+            verify_options["target_tps"] = workload.target
     if compact:
-        require(sustained and args.seconds in (300, *LONG_RUNS), "compact storage needs a full sustained run")
         from qnr2_retention import allocation
     free_bytes, available = [], []
 
     def reserve(minimum=3):
-        if long_run:
+        if budget:
             available.append(check_memory(budget.reserve_memory if available else budget.start_memory))
             minimum = max(minimum, budget.reserve_free >> 30)
         free_bytes.append(check_space(work, docker_root, minimum))
@@ -255,15 +292,13 @@ def run(args, work):
 
     decode = json.loads
     if sustained:
-        from check_qnr2_sustained import check as sustained_check, LANES, BUDGETS, unique
         # Reject ambiguous objects before normalizing the offline history.
         decode = partial(json.loads, object_pairs_hook=unique)
         docker_root = docker("info", "--format", "{{.DockerRootDir}}")
-        if long_run:
-            budget = BUDGETS[args.seconds]
+        if budget:
             check_storage(work, docker_root)
             reserve(budget.start_free >> 30)
-            if two_hours:
+            if pinned:
                 device = work_disk(work)
                 sample_io(device)
         else:
@@ -302,9 +337,9 @@ def run(args, work):
         values = measure(nodes, homes)
         if sustained:
             values["free_bytes"] = reserve()
-        if long_run:
+        if budget:
             values["available_bytes"] = available[-1]
-        if two_hours:
+        if pinned:
             values["io"] = sample_io(device)
         samples.append(values)
         event("stats", phase=phase, **values)
@@ -314,7 +349,7 @@ def run(args, work):
         if not sustained:
             return docker("run", "--rm", *opts, *command, timeout=600)
         reserve()
-        deadline = time.monotonic() + (budget.offline_seconds if long_run else 1800)
+        deadline = time.monotonic() + (budget.offline_seconds if budget else 1800)
         handle = docker("run", "-d", *opts, *command)
         while docker("inspect", "-f", "{{.State.Running}}", handle, timeout=15) == "true":
             require(time.monotonic() < deadline, "offline replay timeout")
@@ -334,7 +369,7 @@ def run(args, work):
                *(["--compact-validators"] if compact else []),
                *(["--resident-index"] if resident else []),
                *(["--packed-journal"] if packed else []),
-               "--bench-grants", LANES if sustained else args.rate * args.seconds)
+               "--bench-grants", workload.lanes if sustained else args.rate * args.seconds)
         pin = digest(wallet / "manifest.bin")
         shutil.copyfile(wallet / "manifest.bin", evidence / "manifest.bin")
         require(digest(evidence / "manifest.bin") == pin, "wrong manifest copy")
@@ -352,8 +387,8 @@ def run(args, work):
             nodes.append(name)
         current = wait_ready(nodes)
         validators = [decode((home / "qnr2.json").read_text())["Validator"] for home in homes[:4]]
-        preflight = dict(nodes=nodes, free_bytes=free_bytes[0]) if long_run or trim else {}
-        if long_run:
+        preflight = dict(nodes=nodes, free_bytes=free_bytes[0]) if budget or trim else {}
+        if budget:
             preflight["available_bytes"] = available[0]
         event("ready", heights=current, duration=args.seconds, rate=args.rate, policy=args.policy, **preflight,
               validators=validators, node_sha256=digest(image / "node"), load_sha256=digest(image / "load"),
@@ -366,7 +401,7 @@ def run(args, work):
         docker("run", "-d", *common, *scratch(), "--network", tag, "--name", driver, "-v", f"{evidence}:/out",
                "-v", f"{wallet}:/keys:ro", tag, "/load",
                mode, "/out", "/keys", SUBNET,
-               *([] if sustained else [args.rate]), args.seconds)
+               *([] if sustained else [args.rate]), args.seconds, *selector)
         started = None
 
         def stop_nodes():
@@ -374,7 +409,7 @@ def run(args, work):
             current = wait_ready(nodes)
             sample("after")
             event("finished", heights=current, observed_seconds=time.monotonic() - started)
-            stop_group(nodes, long_run)
+            stop_group(nodes, bool(budget))
 
         stopped = False
         next_sample = 0
@@ -388,7 +423,7 @@ def run(args, work):
             if sustained and not stopped and (evidence / "collected").exists():
                 # Collection ends the RPC phase. The private ledger audit
                 # replays the entire journal and has a separate deadline.
-                if long_run:
+                if budget:
                     deadline = now + budget.audit_seconds
                 stop_nodes()
                 stopped = True
@@ -401,25 +436,35 @@ def run(args, work):
             time.sleep(0.2)
         require(docker("wait", driver, timeout=15) == "0", "driver failed")
         require(time.monotonic() < deadline, "benchmark timeout")
-        if long_run:
+        if budget:
             require((evidence / "collected").is_file(), "missing signed successors")
         if not stopped:
             stop_nodes()
+        if pinned:
+            from check_qnr2_sustained import driver_bounds
+            for name, maximum in driver_bounds(args.seconds, workload):
+                path = evidence / name
+                require(path.is_file() and not path.is_symlink() and 0 < path.stat().st_size <= maximum,
+                        f"invalid size for {name}")
+        benchmark = decode((evidence / "benchmark.json").read_text())
+        require(type(benchmark["rate"]) is int and benchmark["rate"] == args.rate and
+                type(benchmark["seconds"]) is int and benchmark["seconds"] == args.seconds and
+                benchmark.get("resident_index", False) is resident and "packed_journal" not in benchmark and
+                "trim_observer_wal" not in benchmark and "journal_chain" not in benchmark, "wrong workload profile")
         if sustained:
+            workload.check_markers(benchmark)
             require(docker("wait", *nodes, timeout=30).splitlines() == ["0"] * 5, "unclean node shutdown")
-            if long_run:
+            if budget:
                 event("shutdown", nodes=nodes)
             require(digest(evidence / "manifest.bin") == pin, "changed evidence manifest")
-            output = offline(tag, "/load", "verify-sustain", "/out", args.seconds, *([pin] if two_hours else []))
-            check_replay(evidence, pin, output)
+            if pinned:
+                verify_options["manifest_pin"] = pin
+            output = offline(tag, "/load", "verify-sustain", "/out", args.seconds, *selector,
+                             *([pin] if pinned else []))
+            report = check_replay(evidence, pin, output, ordered=ordered)
         else:
             offline(tag, "/load", "verify", "/out")
-        report = decode((evidence / "report.json").read_text())
-        benchmark = decode((evidence / "benchmark.json").read_text())
-        require(benchmark["rate"] == args.rate and benchmark["seconds"] == args.seconds and
-                benchmark.get("resident_index", False) is resident and "packed_journal" not in benchmark and
-                "trim_observer_wal" not in benchmark,
-                "wrong workload profile")
+            report = decode((evidence / "report.json").read_text())
 
         def audit(i, kind):
             home = homes[i]
@@ -432,9 +477,11 @@ def run(args, work):
             replica = "replica-resident" if resident else "replica"
             if packed:
                 replica += "-packed"
+            if ordered:
+                replica += "-ordered"
             result = offline("-v", f"{home}/data:/data", tag, "/load", replica, "/out", "/data/qnr2.db")
-            check_replica(result, report)
-            event(kind, node=i, result=result, **profile)
+            fields = check_replica(result, report, ordered=ordered)
+            event(kind, node=i, **fields, **profile)
             return item
 
         inventory = [audit(i, "replica") for i in range(5)]
@@ -442,30 +489,31 @@ def run(args, work):
             (evidence / "compact.json").write_text(json.dumps(inventory, indent=2) + "\n")
             if cold:
                 restart_compact(nodes, homes, inventory, evidence, reserve, audit,
-                                event if long_run else None, args.seconds, trim_observer_wal=trim)
-            if long_run or trim:
-                reserve()
-                limits = dict(min_free_bytes=min(free_bytes))
-                if long_run:
-                    limits["min_available_bytes"] = min(available)
-                event("limits", **limits)
-            verify_options = {"manifest_pin": pin} if two_hours else {}
-            metrics = sustained_check(evidence, args.seconds, compact=True, cold=cold, **verify_options, **profile)
-        else:
-            metrics = sustained_check(evidence, args.seconds, **profile) if sustained else check(evidence)
+                                event if budget else None, budget.cold_seconds if budget else 600,
+                                trim_observer_wal=trim)
+            verify_options.update(compact=True, cold=cold)
+        if budget or trim:
+            reserve()
+            limits = dict(min_free_bytes=min(free_bytes))
+            if budget:
+                limits["min_available_bytes"] = min(available)
+            event("limits", **limits)
+        metrics = sustained_check(evidence, args.seconds, **verify_options) if sustained else check(evidence)
+        if ordered:
+            require(metrics.get("journal_chain") == report["journal_chain"], "wrong summary journal chain")
         summary = {"rate": args.rate, "seconds": args.seconds, "policy": args.policy,
                    "height": report["height"], "app_hash": report["app_hash"],
                    "resources": summarize(samples), **profile}
         if sustained:
             reserve()
             summary["manifest_sha256"] = pin
-            if two_hours or trim:
+            if pinned or trim:
                 # Freeze both reports at the final cold audit. The publication
                 # guard can still fail the run without changing that interval.
                 summary.update(limits)
             else:
                 summary["min_free_bytes"] = min(free_bytes)
-                if long_run:
+                if budget:
                     summary["min_available_bytes"] = min(available)
         (evidence / "summary.json").write_text(json.dumps(metrics, indent=2, allow_nan=False) + "\n")
         (evidence / "resources.json").write_text(json.dumps(summary, indent=2, allow_nan=False) + "\n")
@@ -487,7 +535,9 @@ def main():
         parser.add_argument("--" + option, type=Path, required=True)
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--rate", type=int, choices=(10, 50, 100))
-    mode.add_argument("--sustain", action="store_true", help="measure signed execution at 110 offered TPS")
+    mode.add_argument("--sustain", action="store_true", help="measure signed execution at 110 or 220 offered TPS")
+    parser.add_argument("--target-tps", type=int, choices=(100, 200),
+                        help="confirmation target with --sustain (default 100)")
     parser.add_argument("--resident-index", action="store_true",
                         help="use a resident node index on all five homes and the sustained live driver")
     parser.add_argument("--packed-journal", action="store_true",
@@ -501,34 +551,22 @@ def main():
                         help="require natural observer WAL reclamation and an intact searchable archive")
     parser.add_argument("--policy", choices=("fifo", "fair"), default="fifo")
     args = parser.parse_args()
-    if args.resident_index and not args.sustain:
-        parser.error("--resident-index requires --sustain")
-    if args.packed_journal and not args.sustain:
-        parser.error("--packed-journal requires --sustain")
-    if args.cold_restart and not args.compact_validators:
-        parser.error("--cold-restart requires --compact-validators")
-    if args.trim_observer_wal and not args.cold_restart:
-        parser.error("--trim-observer-wal requires --cold-restart")
-    if args.seconds in LONG_RUNS and not (args.sustain and args.compact_validators and args.cold_restart):
-        parser.error("long runs require --sustain --compact-validators --cold-restart")
-    if args.compact_validators and (not args.sustain or args.seconds not in (300, *LONG_RUNS)):
-        parser.error("--compact-validators requires --sustain with 300, 1800 or 7200 seconds")
-    if args.sustain:
-        from check_qnr2_sustained import RATE
-        if args.seconds == 5 or args.policy != "fifo":
-            parser.error("--sustain requires 30, 300, 1800 or 7200 seconds and FIFO")
-        args.rate = RATE
-    elif args.seconds == 300:
-        parser.error("300 seconds requires --sustain")
+    try:
+        workload = workload_for(args)
+    except (ValueError, RuntimeError) as error:
+        parser.error(str(error))
+    if workload:
+        args.rate = workload.rate
+    monitored = workload and workload.budget(args.seconds)
     os.umask(0o077)
     require(shutil.disk_usage(args.evidence.resolve().parent).free >= 4 << 30, "need 4 GiB free")
     args.evidence.mkdir(mode=0o700)
     status = args.evidence / "run-status.json"
-    if args.seconds in LONG_RUNS:
+    if monitored:
         status.write_text('{"outcome":"incomplete"}\n')
     with tempfile.TemporaryDirectory(dir=args.evidence.resolve().parent, prefix=".rate-") as temp:
         run(args, Path(temp))
-    if args.seconds in LONG_RUNS:
+    if monitored:
         status.write_text('{"outcome":"passed"}\n')
 
 

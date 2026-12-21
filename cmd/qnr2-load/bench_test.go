@@ -90,7 +90,7 @@ type benchTransport func(*http.Request) (*http.Response, error)
 func (f benchTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
 func TestBenchmarkOffer(t *testing.T) {
-	for _, rate := range []int{10, 50, 100, sustainedRate} {
+	for _, rate := range []int{10, 50, 100, sustainedRate, highRate} {
 		t.Run(fmt.Sprint(rate), func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				const delay = 400 * time.Millisecond
@@ -130,7 +130,7 @@ func TestBenchmarkOffer(t *testing.T) {
 				must(t, offer(t.Context(), client, time.Now(), rate, txs, rows))
 				for i, row := range rows {
 					want := time.Second * time.Duration(i) / time.Duration(rate)
-					// The 33rd call waits for a free slot at 100 or 110 TPS.
+					// The 33rd call may need to wait for a free slot.
 					if i == 32 {
 						want = max(want, delay)
 					}
@@ -144,6 +144,30 @@ func TestBenchmarkOffer(t *testing.T) {
 				}
 			})
 		})
+	}
+}
+
+func TestHighRateDrainBoundaries(t *testing.T) {
+	for _, seconds := range []int{30, 300, 1800} {
+		window := time.Duration(seconds) * time.Second
+		joined := window + 180*time.Second
+		confirmed := (window + 150*time.Second).Microseconds()
+		rows := []receipt{
+			{ConfirmedUS: confirmed, AckUS: joined.Microseconds()},
+			{ConfirmedUS: window.Microseconds(), AckUS: window.Microseconds()},
+		}
+		must(t, checkHighRateDrain(rows, window, joined))
+		rows[0].ConfirmedUS++
+		if checkHighRateDrain(rows, window, joined) == nil {
+			t.Fatal("accepted the last confirmation after the cutoff")
+		}
+		rows[0].ConfirmedUS--
+		if checkHighRateDrain(rows, window, joined+time.Microsecond) == nil {
+			t.Fatal("accepted a late worker join")
+		}
+		if checkHighRateDrain(rows, window, joined-time.Microsecond) == nil {
+			t.Fatal("accepted an acknowledgement after the worker join")
+		}
 	}
 }
 
@@ -185,5 +209,14 @@ func TestBenchmarkTelemetry(t *testing.T) {
 	must(t, json.Unmarshal(data, &profile))
 	if len(profile) != 4 || profile["resident_index"] != true || profile["elapsed_us"] != float64(31_000_000) {
 		t.Fatalf("wrong live replay profile: %v", profile)
+	}
+	dir = t.TempDir()
+	must(t, writeReceipts(dir, rows, 220, 30, 31*time.Second, false))
+	data, err = os.ReadFile(filepath.Join(dir, "benchmark.json"))
+	must(t, err)
+	var fast map[string]int64
+	must(t, json.Unmarshal(data, &fast))
+	if len(fast) != 5 || fast["rate"] != 220 || fast["target_tps"] != 200 || fast["lanes"] != 2048 {
+		t.Fatal("wrong high-rate metadata", fast)
 	}
 }

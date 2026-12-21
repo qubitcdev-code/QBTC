@@ -76,28 +76,92 @@ func TestSustainedVerificationPin(t *testing.T) {
 	}
 }
 
-func TestTwoHourEvidenceLimits(t *testing.T) {
+func TestHighRateProfile(t *testing.T) {
+	manifest := []byte("high-rate fixture")
+	h := sha256.Sum256(manifest)
+	pin := hex.EncodeToString(h[:])
+	for seconds, count := range map[string]int{"30": 6600, "300": 66000, "1800": 396000} {
+		live, offline := replay{grants: 2048}, replay{grants: 2048}
+		if !live.selectSustained(seconds, "200") || !offline.selectVerification([]string{seconds, "200", pin}, manifest) {
+			t.Fatal("failed to select high-rate profile", seconds)
+		}
+		for _, r := range []*replay{&live, &offline} {
+			if r.offerRate != 220 || r.sustainedSeconds*220 != count {
+				t.Fatal("wrong high-rate command", seconds)
+			}
+			for _, n := range []int{count / 2, count - 1, count, count + 1} {
+				r.transfers = n
+				if r.complete() != (n == count) {
+					t.Fatal("wrong completion threshold", n)
+				}
+			}
+			r.transfers, r.claims = count, 1
+			if r.complete() {
+				t.Fatal("accepted a claim")
+			}
+		}
+	}
+	for _, tc := range []struct {
+		grants int
+		args   []string
+	}{
+		{1024, []string{"30", "200"}}, {2049, []string{"300", "200"}},
+		{2048, []string{"7200", "200"}}, {2048, []string{"1800", "220"}},
+		{2048, []string{"01800", "200"}}, {2048, []string{"1800", "0200"}},
+		{2048, []string{"1800", "200", "200"}}, {2048, []string{"1800"}},
+	} {
+		r := replay{grants: tc.grants}
+		if r.selectSustained(tc.args[0], tc.args[1:]...) || r.selectVerification(append(tc.args, pin), manifest) {
+			t.Fatalf("accepted incompatible profile %+v", tc)
+		}
+	}
+	r := replay{grants: 2048}
+	for _, args := range [][]string{{"1800", "200"}, {"1800", "200", strings.ToUpper(pin)},
+		{"300", "200", pin + "0"}, {"30", "200", pin, pin}, {"1800", "200", ""}} {
+		if r.selectVerification(args, manifest) {
+			t.Fatal("accepted malformed pin", args)
+		}
+	}
+	if r.selectVerification([]string{"1800", "200", pin}, append(manifest, 1)) {
+		t.Fatal("accepted changed high-rate manifest")
+	}
+}
+
+func TestPinnedEvidenceLimits(t *testing.T) {
 	dir := t.TempDir()
 	files := []string{"manifest.bin", "blocks.jsonl", "report.json",
 		"node0.json", "node1.json", "node2.json", "node3.json", "node4.json"}
 	for _, name := range files {
-		if checkTwoHourFiles(dir) == nil {
+		if checkPinnedFiles(dir, sustainedLanes) == nil {
 			t.Fatal("accepted incomplete evidence")
 		}
 		must(t, os.WriteFile(filepath.Join(dir, name), []byte("x"), 0600))
 	}
-	must(t, checkTwoHourFiles(dir))
+	must(t, checkPinnedFiles(dir, sustainedLanes))
 	report := filepath.Join(dir, "report.json")
 	must(t, os.Truncate(report, 1<<20))
-	must(t, checkTwoHourFiles(dir))
+	must(t, checkPinnedFiles(dir, sustainedLanes))
+	manifest := filepath.Join(dir, "manifest.bin")
+	must(t, os.Truncate(manifest, 44+4*1992+4+2048*57))
+	must(t, checkPinnedFiles(dir, highLanes))
+	if checkPinnedFiles(dir, sustainedLanes) == nil {
+		t.Fatal("relaxed legacy manifest limit")
+	}
+	must(t, os.Truncate(manifest, 1))
 	must(t, os.Truncate(report, 1<<20+1))
-	if checkTwoHourFiles(dir) == nil {
+	if checkPinnedFiles(dir, sustainedLanes) == nil {
 		t.Fatal("accepted oversized report")
 	}
 	must(t, os.Truncate(report, 1))
 	must(t, os.Truncate(filepath.Join(dir, "blocks.jsonl"), 0))
-	if checkTwoHourFiles(dir) == nil {
+	if checkPinnedFiles(dir, sustainedLanes) == nil {
 		t.Fatal("accepted empty archive")
+	}
+	linked := filepath.Join(dir, "blocks.jsonl")
+	must(t, os.Remove(linked))
+	must(t, os.Symlink(report, linked))
+	if checkPinnedFiles(dir, highLanes) == nil {
+		t.Fatal("accepted linked evidence")
 	}
 }
 
@@ -110,8 +174,13 @@ func TestLaneMissStopsOffer(t *testing.T) {
 }
 
 func TestSustainedRotation(t *testing.T) {
+	t.Run("two hours", func(t *testing.T) { checkRotation(t, 1024, 792000) })
+	t.Run("high rate", func(t *testing.T) { checkRotation(t, 2048, 396000) })
+}
+
+func checkRotation(t *testing.T, lanes, total int) {
 	// Three representative lanes span all initial recipients. Exercise
-	// every generation reached in the two-hour profile, including
+	// every generation reached in each profile, including
 	// the last partial round, with exact previous-output heights.
 	raw, err := os.ReadFile("../../docs/protocol/testdata/native-v1/vectors.json")
 	must(t, err)
@@ -154,17 +223,17 @@ func TestSustainedRotation(t *testing.T) {
 	}
 	txs, rows, err := w.presign(db, 3)
 	must(t, err)
-	if _, _, err = w.follow(db, txs[0], sustainedLanes); err == nil {
+	if _, _, err = w.follow(db, txs[0], lanes, lanes); err == nil {
 		t.Fatal("signed uncommitted predecessor")
 	}
 	remaining := [3]uint64{share, share, share}
-	const generations = (792000 + sustainedLanes - 1) / sustainedLanes
+	generations := (total + lanes - 1) / lanes
 	for generation := range generations {
 		h := int64(generation*2 + 1)
 		apply(h, txs)
 		apply(h+1, nil)
 		for i, parent := range txs {
-			index := generation*sustainedLanes + i
+			index := generation*lanes + i
 			fee := uint64(8) << (index % 3)
 			remaining[i] -= fee
 			tx, err := utxo.DecodeTransaction(parent[4:])
@@ -174,7 +243,7 @@ func TestSustainedRotation(t *testing.T) {
 				t.Fatalf("bad transfer %d", index)
 			}
 			if generation+1 < generations {
-				txs[i], rows[i], err = w.follow(db, parent, index+sustainedLanes)
+				txs[i], rows[i], err = w.follow(db, parent, index+lanes, lanes)
 				must(t, err)
 			}
 		}

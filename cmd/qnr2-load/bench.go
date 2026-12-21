@@ -30,6 +30,27 @@ type receipt struct {
 	Height, IncludedUS, ConfirmedUS int64
 }
 
+const confirmationDrain = 150 * time.Second
+
+// A fetch can finish the last batch after the drain deadline. Check the
+// recorded confirmation times independently of the later worker join.
+func checkHighRateDrain(rows []receipt, window, elapsed time.Duration) error {
+	end := elapsed.Microseconds()
+	if end < window.Microseconds() || end > (window+180*time.Second).Microseconds() {
+		return errors.New("worker join outside the receipt deadline")
+	}
+	limit := (window + confirmationDrain).Microseconds()
+	for i := range rows {
+		if rows[i].ConfirmedUS > limit || rows[i].ConfirmedUS > end {
+			return fmt.Errorf("transaction %d missed the confirmation deadline", i)
+		}
+		if rows[i].AckUS > end {
+			return fmt.Errorf("transaction %d acknowledged after the worker join", i)
+		}
+	}
+	return nil
+}
+
 func (w *workload) presign(db *qledger.Store, n int) ([][]byte, []receipt, error) {
 	s, _ := db.Tip()
 	net := s.NetworkID()
@@ -194,7 +215,7 @@ func (r *replay) measure(dir, keys, subnet string, rate, seconds int) (report []
 				confirmed++
 				next := i + r.grants
 				if next < len(rows) {
-					raw, row, err := w.follow(r.db, r.prev.Txs[pos], next)
+					raw, row, err := w.follow(r.db, r.prev.Txs[pos], next, r.grants)
 					if err != nil {
 						return nil, err
 					}
@@ -208,14 +229,20 @@ func (r *replay) measure(dir, keys, subnet string, rate, seconds int) (report []
 				}
 			}
 			pending = nil
-			if now >= window && (confirmed == len(rows) || now > window+150*time.Second) {
+			if now >= window && (confirmed == len(rows) || now > window+confirmationDrain) {
 				if confirmed != len(rows) {
 					return nil, fmt.Errorf("drain incomplete: %d/%d", confirmed, len(rows))
 				}
 				<-done
+				elapsed := time.Since(start)
 				saved = true
-				if err = writeReceipts(dir, rows, rate, seconds, time.Since(start), r.db.ResidentIndex()); err != nil {
+				if err = writeReceipts(dir, rows, rate, seconds, elapsed, r.db.ResidentIndex()); err != nil {
 					return nil, err
+				}
+				if rate == highRate {
+					if err := checkHighRateDrain(rows, window, elapsed); err != nil {
+						return nil, err
+					}
 				}
 				for _, row := range rows {
 					if row.Status != "admitted" && (r.sustainedSeconds != 0 || row.Status != "unknown") {
@@ -286,6 +313,10 @@ func writeReceipts(dir string, rows []receipt, rate, seconds int, elapsed time.D
 		return err
 	}
 	metadata := map[string]any{"rate": rate, "seconds": seconds, "elapsed_us": elapsed.Microseconds()}
+	if rate == highRate {
+		metadata["target_tps"] = 200
+		metadata["lanes"] = highLanes
+	}
 	if resident {
 		metadata["resident_index"] = true
 	}

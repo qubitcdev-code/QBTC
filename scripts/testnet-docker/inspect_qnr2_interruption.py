@@ -11,7 +11,8 @@ from pathlib import Path
 import re
 
 from check_qnr2_live import require
-from check_qnr2_sustained import LANES, LONG_SECONDS, MICROS, RATE, TARGET, TWO_HOURS, unique
+from check_qnr2_sustained import (HIGH_RATE, LANES, LONG_SECONDS, MICROS, RATE, TARGET, TWO_HOURS,
+                                  Workload, select_workload, unique)
 
 
 SHA256 = re.compile("[0-9a-f]{64}")
@@ -34,37 +35,49 @@ def metadata(path):
     return decode(data)
 
 
+def workload_for(seconds, target_tps):
+    if type(target_tps) is int and target_tps == TARGET:
+        require(type(seconds) is int and seconds in (LONG_SECONDS, TWO_HOURS), "invalid duration")
+        return Workload(TARGET, RATE, LANES)
+    return select_workload(target_tps, seconds)
+
+
 def read_metadata(directory, pin, seconds=None, *, resident_index=False, packed_journal=False,
-                  trim_observer_wal=False):
+                  trim_observer_wal=False, target_tps=TARGET):
     seconds = LONG_SECONDS if seconds is None else seconds
-    require(seconds in (LONG_SECONDS, TWO_HOURS), "invalid duration")
+    workload = workload_for(seconds, target_tps)
     require(SHA256.fullmatch(pin), "invalid external manifest pin")
     require(metadata(directory / "run-status.json") == {"outcome": "incomplete"},
             "expected an incomplete run")
     offset = 44 + 4 * (1952 + 8 + 32)
-    size = offset + 4 + LANES * 57
+    size = offset + 4 + workload.lanes * 57
     with (directory / "manifest.bin").open("rb") as stream:
         manifest = stream.read(size + 1)
     require(len(manifest) == size and manifest[:4] == b"QNR2" and
-            int.from_bytes(manifest[offset:offset + 4], "little") == LANES and
+            int.from_bytes(manifest[offset:offset + 4], "little") == workload.lanes and
             sha256(manifest).hexdigest() == pin, "wrong manifest")
     with (directory / "events.jsonl").open("rb") as stream:
         line = stream.readline(65537)
         require(len(line) <= 65536, "oversized ready event")
         ready = decode(line)
+    compact = seconds != 30
     require(ready["kind"] == "ready" and ready["manifest_sha256"] == pin and
-            ready["policy"] == "fifo" and ready["compact_validators"] is True and
-            ready["cold_restart"] is True, "wrong ready event")
+            ready["policy"] == "fifo" and ready["compact_validators"] is compact and
+            ready["cold_restart"] is compact, "wrong ready event")
+    require((directory / "benchmark.json").is_file() and (directory / "transactions.jsonl").is_file(),
+            "missing driver evidence, send and confirmation counts are unknown")
     bench = metadata(directory / "benchmark.json")
     require(ready.get("packed_journal", False) is packed_journal, "unexpected replica journal profile")
-    require(ready.get("trim_observer_wal", False) is trim_observer_wal, "unexpected observer WAL profile")
-    fields = {"seconds", "rate", "elapsed_us"}
+    require(ready.get("trim_observer_wal", False) is trim_observer_wal and (not trim_observer_wal or compact),
+            "unexpected observer WAL profile")
+    fields = {"seconds", "rate", "elapsed_us", *workload.markers()}
     if resident_index:
         fields.add("resident_index")
     require(set(bench) == fields and bench.get("resident_index", False) is resident_index and
             ready.get("resident_index", False) is resident_index, "unexpected benchmark or index profile")
     for obj, key in ((bench, "seconds"), (ready, "duration")):
-        require(type(obj["rate"]) is int and obj["rate"] == RATE and
+        workload.check_markers(obj)
+        require(type(obj["rate"]) is int and obj["rate"] == workload.rate and
                 type(obj[key]) is int and obj[key] == seconds, "wrong long profile")
     elapsed = bench["elapsed_us"]
     require(type(elapsed) is int and 0 < elapsed < 2**63, "invalid observation duration")
@@ -78,7 +91,7 @@ def receipts(path):
             yield decode(line)
 
 
-def slowest(times, elapsed, seconds=None):
+def slowest(times, elapsed, seconds=None, target_tps=TARGET):
     """Sweep complete minutes through the final fractional second."""
     width = 60 * MICROS
     seconds = LONG_SECONDS if seconds is None else seconds
@@ -95,28 +108,29 @@ def slowest(times, elapsed, seconds=None):
         best = min(best, (bisect_left(times, start + width) - bisect_left(times, start), start))
     count, start = best
     return dict(start_us=start, end_us=start + width, confirmed=count,
-                confirmed_tps=round(count / 60, 3), below_target=count < TARGET * 60)
+                confirmed_tps=round(count / 60, 3), below_target=count < target_tps * 60)
 
 
-def due(index):
-    return index * MICROS // RATE
+def due(index, workload):
+    return index * MICROS // workload.rate
 
 
-def boundary(index, parent, elapsed):
+def boundary(index, parent, elapsed, workload):
     # offer waits for the slot before checking the lane or cancellation.
     # The driver joins it before writing the elapsed duration.
-    require(due(index) <= elapsed, "first unsent slot is in the future")
-    result = dict(index=index, due_us=due(index), lane=index % LANES, parent=None)
+    slot = due(index, workload)
+    require(slot <= elapsed, "first unsent slot is in the future")
+    result = dict(index=index, due_us=slot, lane=index % workload.lanes, parent=None)
     if parent is not None:
         sent = parent["SentUS"]
         confirmed = parent["ConfirmedUS"]
         result["parent"] = dict(index=parent["Index"], status=parent["Status"],
-                                sent_us=sent, send_delay_us=sent - due(parent["Index"]),
-                                time_to_reuse_at_send_us=due(index) - sent,
+                                sent_us=sent, send_delay_us=sent - due(parent["Index"], workload),
+                                time_to_reuse_at_send_us=slot - sent,
                                 height=parent["Height"] or None,
                                 included_us=parent["IncludedUS"] or None,
                                 confirmed_us=confirmed or None,
-                                confirmed_by_due=bool(confirmed and confirmed <= due(index)))
+                                confirmed_by_due=bool(confirmed and confirmed <= slot))
     return result
 
 
@@ -154,13 +168,14 @@ def check_blocks(blocks):
     return None
 
 
-def summarize(rows, elapsed, seconds=None):
+def summarize(rows, elapsed, seconds=None, *, target_tps=TARGET):
     lanes, hashes, blocks = {}, set(), {}
     acks, included, confirmed = Counter(), Counter(), Counter()
     changes = Counter()
     times = []
     seconds = LONG_SECONDS if seconds is None else seconds
-    total = RATE * seconds
+    workload = workload_for(seconds, target_tps)
+    total = workload.rate * seconds
     first_unsent = None
     failed_parent = None
     signing = {}
@@ -171,7 +186,7 @@ def summarize(rows, elapsed, seconds=None):
         status, tx = r["Status"], r["Hash"]
         sent, ack, seen, final = (r[k] for k in CLOCKS)
         height = r["Height"]
-        parent = lanes.get(i % LANES)
+        parent = lanes.get(i % workload.lanes)
         require(type(tx) is str and status in (*ACKS, "unsent"), f"invalid status or hash at {i}")
         if tx:
             require(SHA256.fullmatch(tx) and tx not in hashes and r["Fee"] == 8 << (i % 3),
@@ -179,20 +194,20 @@ def summarize(rows, elapsed, seconds=None):
             hashes.add(tx)
             require(parent is None or parent["ConfirmedUS"], f"unconfirmed input at {i}")
         else:
-            require(status == "unsent" and i >= LANES and not r["Fee"], f"missing spend at {i}")
+            require(status == "unsent" and i >= workload.lanes and not r["Fee"], f"missing spend at {i}")
             if parent["ConfirmedUS"]:
                 # follow can exit after recording the parent's timestamp,
                 # before storing the new spend. That stops the replay.
                 require(failed_parent is None, "multiple missing follow-up spends")
                 failed_parent = parent
         count += 1
-        lanes[i % LANES] = r
+        lanes[i % workload.lanes] = r
         if status == "unsent":
             require(not (sent or ack or seen or final or height), f"activity on unsent slot {i}")
             if first_unsent is None:
-                first_unsent = boundary(i, parent, elapsed)
+                first_unsent = boundary(i, parent, elapsed, workload)
             continue
-        require(first_unsent is None and due(i) <= sent <= ack <= elapsed and ack > 0,
+        require(first_unsent is None and due(i, workload) <= sent <= ack <= elapsed and ack > 0,
                 f"invalid offer at {i}")
         if parent is not None:
             require(sent >= parent["ConfirmedUS"] and (not height or height >= parent["Height"] + 2),
@@ -210,7 +225,7 @@ def summarize(rows, elapsed, seconds=None):
         if final:
             confirmed[status] += 1
             times.append(final)
-            if i + LANES < total:
+            if i + workload.lanes < total:
                 signing[height] = max(signing.get(height, 0), seen)
 
     require(count == total, "truncated receipts")
@@ -230,16 +245,20 @@ def summarize(rows, elapsed, seconds=None):
                 no_observed_inclusion=sent - seen, included_without_confirmation=seen - final,
                 partial_confirmation_height=partial, peak_rpc_overlap=peak_rpc(changes),
                 by_ack={k: dict(sent=acks[k], included=included[k], confirmed=confirmed[k]) for k in ACKS},
-                first_unsent=first_unsent, slowest_complete_minute=slowest(times, elapsed, seconds))
+                first_unsent=first_unsent, slowest_complete_minute=slowest(times, elapsed, seconds, target_tps))
 
 
-def inspect(directory, pin, seconds=None, *, resident_index=False, packed_journal=False, trim_observer_wal=False):
+def inspect(directory, pin, seconds=None, *, resident_index=False, packed_journal=False,
+            trim_observer_wal=False, target_tps=TARGET):
     seconds = LONG_SECONDS if seconds is None else seconds
     elapsed = read_metadata(directory, pin, seconds, resident_index=resident_index, packed_journal=packed_journal,
-                            trim_observer_wal=trim_observer_wal)
-    result = summarize(receipts(directory / "transactions.jsonl"), elapsed, seconds)
-    if seconds == TWO_HOURS:
+                            trim_observer_wal=trim_observer_wal, target_tps=target_tps)
+    result = summarize(receipts(directory / "transactions.jsonl"), elapsed, seconds, target_tps=target_tps)
+    if seconds == TWO_HOURS or target_tps == HIGH_RATE.target:
         result["window_seconds"] = seconds
+    if target_tps == HIGH_RATE.target:
+        result.update(**HIGH_RATE.markers(), offered_tps=HIGH_RATE.rate,
+                      unconfirmed_sends=result["sent"] - result["confirmed"])
     if resident_index:
         result["resident_index"] = True
     if packed_journal:
@@ -256,12 +275,17 @@ def main():
     parser.add_argument("--manifest-pin", required=True)
     parser.add_argument("--resident-index", action="store_true", help="require a resident live index")
     parser.add_argument("--packed-journal", action="store_true", help="require a packed replica profile at startup")
-    parser.add_argument("--trim-observer-wal", action="store_true", help="require an observer WAL cleanup request")
-    parser.add_argument("--seconds", type=int, choices=(LONG_SECONDS, TWO_HOURS), default=LONG_SECONDS)
+    parser.add_argument("--trim-observer-wal", action="store_true",
+                        help="require the observer cleanup request at startup")
+    parser.add_argument("--seconds", type=int, choices=(30, 300, LONG_SECONDS, TWO_HOURS))
+    parser.add_argument("--target-tps", type=int, choices=(TARGET, HIGH_RATE.target), default=TARGET)
     args = parser.parse_args()
+    if args.target_tps == HIGH_RATE.target and args.seconds is None:
+        parser.error("--target-tps 200 requires an explicit --seconds")
     try:
         report = inspect(args.directory, args.manifest_pin, args.seconds, resident_index=args.resident_index,
-                         packed_journal=args.packed_journal, trim_observer_wal=args.trim_observer_wal)
+                         packed_journal=args.packed_journal, trim_observer_wal=args.trim_observer_wal,
+                         target_tps=args.target_tps)
     except (ValueError, KeyError, OSError, RecursionError) as error:
         parser.error(str(error))
     print(json.dumps(report, sort_keys=True))

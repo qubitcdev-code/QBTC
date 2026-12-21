@@ -30,6 +30,9 @@ RESERVE_FREE = 3 << 30
 RESERVE_MEMORY = 512 << 20
 TARGET = 100
 MICROS = 1_000_000
+MAX_RPC_WORKERS = 32
+MAX_BLOCK_INPUTS = 128
+HIGH_CONFIRMATION_DRAIN = 150
 
 
 class Budget(NamedTuple):
@@ -48,26 +51,85 @@ BUDGETS = {
     TWO_HOURS: Budget(80 << 30, 6 << 30, 4 << 30, 1 << 30, 3600, 7200, 7200),
 }
 
+HIGH_RATE_BUDGETS = {
+    30: Budget(6 << 30, RESERVE_FREE, START_MEMORY, RESERVE_MEMORY, 900, 1800, LONG_COLD_LIMIT),
+    SECONDS: Budget(16 << 30, RESERVE_FREE, START_MEMORY, RESERVE_MEMORY, 900, 1800, LONG_COLD_LIMIT),
+    LONG_SECONDS: Budget(40 << 30, 5 << 30, 4 << 30, 1 << 30, 900, 1800, LONG_COLD_LIMIT),
+}
 
-def two_hour_files(directory, pin):
+
+class Workload(NamedTuple):
+    target: int
+    rate: int
+    lanes: int
+
+    def markers(self):
+        # Preserve the original evidence format, including old offline archives.
+        return dict(target_tps=self.target, lanes=self.lanes) if self == HIGH_RATE else {}
+
+    def check_markers(self, record):
+        for key, value in self.markers().items():
+            require(type(record.get(key)) is int and record[key] == value, "wrong workload profile")
+        if self != HIGH_RATE:
+            require("target_tps" not in record and "lanes" not in record, "unexpected workload profile")
+
+    def budget(self, seconds):
+        budgets = HIGH_RATE_BUDGETS if self == HIGH_RATE else BUDGETS
+        return budgets.get(seconds)
+
+    def pinned(self, seconds):
+        return self == HIGH_RATE or seconds == TWO_HOURS
+
+
+STANDARD = Workload(TARGET, RATE, LANES)
+HIGH_RATE = Workload(200, 220, 2048)
+
+
+def select_workload(target, seconds):
+    """Select the workload from the trusted caller, never from its receipts."""
+    require(type(target) is int and target in (TARGET, HIGH_RATE.target), "unexpected sustained target")
+    require(type(seconds) is int and seconds in (30, *FULL_RUNS), "unexpected sustained duration")
+    if target == HIGH_RATE.target:
+        require(seconds in HIGH_RATE_BUDGETS, "unsupported high-rate duration")
+        return HIGH_RATE
+    return STANDARD
+
+
+def driver_bounds(seconds, workload):
+    """Size limits for the initial evidence, before either offline audit."""
+    return (("manifest.bin", 44 + 4 * 1992 + 4 + workload.lanes * 57),
+            ("started", 128), ("benchmark.json", 1024), ("report.json", 1 << 20),
+            ("events.jsonl", 64 << 20), ("blocks.jsonl", 12 << 30),
+            ("transactions.jsonl", 1024 * workload.rate * seconds))
+
+
+def valid_journal_chain(record, ordered):
+    """The selected workload determines whether a journal commitment is mandatory or forbidden."""
+    if type(record) is not dict:
+        return False
+    if not ordered:
+        return "journal_chain" not in record
+    value = record.get("journal_chain")
+    return type(value) is str and re.fullmatch("[0-9a-f]{64}", value) is not None
+
+
+def pinned_files(directory, pin, seconds=TWO_HOURS, workload=STANDARD):
     """Check the external anchor and bound file sizes before parsing."""
     require(isinstance(pin, str) and re.fullmatch("[0-9a-f]{64}", pin), "invalid external manifest pin")
     limit = 16 << 20
-    for name, maximum in (
-            ("manifest.bin", 44 + 4 * 1992 + 4 + LANES * 57),
-            ("started", 128), ("benchmark.json", 1024), ("report.json", 1 << 20),
-            ("compact.json", limit), ("cold.json", limit), ("events.jsonl", 64 << 20),
-            ("blocks.jsonl", 12 << 30), ("transactions.jsonl", 1024 * RATE * TWO_HOURS)):
+    inventory = () if seconds == 30 else ("compact.json", "cold.json")
+    for name, maximum in (*driver_bounds(seconds, workload), *((key, limit) for key in inventory)):
         path = directory / name
         require(path.is_file() and 0 < path.stat().st_size <= maximum, f"invalid size for {name}")
     manifest = (directory / "manifest.bin").read_bytes()
     offset = 44 + 4 * 1992
-    require(len(manifest) == offset + 4 + LANES * 57 and manifest[:4] == b"QNR2" and
-            int.from_bytes(manifest[offset:offset + 4], "little") == LANES and
+    require(len(manifest) == offset + 4 + workload.lanes * 57 and manifest[:4] == b"QNR2" and
+            int.from_bytes(manifest[offset:offset + 4], "little") == workload.lanes and
             sha256(manifest).hexdigest() == pin, "wrong manifest pin or grant count")
-    for name in ("benchmark.json", "compact.json", "cold.json"):
+    for name in ("benchmark.json", *inventory):
         json.loads((directory / name).read_text(), object_pairs_hook=unique)
     report = json.loads((directory / "report.json").read_text(), object_pairs_hook=unique)
+    require(valid_journal_chain(report, workload == HIGH_RATE), "wrong report journal chain")
     require(all(re.fullmatch("[0-9a-f]{64}", report[key]) for key in ("app_hash", "results_hash", "successor")),
             "missing execution commitment")
     for i in range(5):
@@ -97,17 +159,17 @@ def bounded_rows(path, limit=16 << 20):
             yield json.loads(line, object_pairs_hook=unique)
 
 
-def two_hour_receipts(path):
-    # Reuse a fixed set of field names across 792,000 independent JSON objects.
+def pinned_receipts(path):
+    # Reuse a fixed set of field names across up to 792,000 independent JSON objects.
     fields = ("Index", "Hash", "Fee", "SentUS", "AckUS", "Status", "Height", "IncludedUS", "ConfirmedUS")
     for row in bounded_rows(path, 1024):
         require(type(row) is dict and len(row) == len(fields) and all(k in row for k in fields) and
                 row["Status"] == "admitted" and re.fullmatch("[0-9a-f]{64}", row["Hash"]),
-                "invalid two-hour receipt")
+                "invalid pinned receipt")
         yield {k: row[k] for k in fields}
 
 
-def guest_io(samples, active, start):
+def guest_io(samples, active, start, seconds=TWO_HOURS):
     """The guest's work disk and PSI also include unrelated guest activity."""
     device = samples[0]["io"]["device"]
     require(isinstance(device, str) and device, "missing work disk")
@@ -132,29 +194,31 @@ def guest_io(samples, active, start):
                     full_us=delta["full_us"], full_pct=round(delta["full_us"] / (span * MICROS) * 100, 3))
 
     windows = []
-    for offset in range(0, TWO_HOURS, 300):
-        group = [e for e in active if start + offset <= e["elapsed"] < start + offset + 300]
-        windows.append(dict(start=offset, end=offset + 300, **interval(group)))
+    for offset in range(0, seconds, 300):
+        end = min(offset + 300, seconds)
+        group = [e for e in active if start + offset <= e["elapsed"] < start + end]
+        windows.append(dict(start=offset, end=end, **interval(group)))
     return dict(device=device, total=interval(active), windows=windows)
 
 
 class Lanes:
     """Derive successive outpoints from the expected bodies in execution order."""
 
-    def __init__(self):
+    def __init__(self, lanes=LANES):
+        self.lanes = lanes
         self.tips = {}
 
     def spend(self, row, net, owners):
         i = row["Index"]
-        lane = i % LANES
-        if i < LANES:
+        lane = i % self.lanes
+        if i < self.lanes:
             require(lane not in self.tips, "repeated genesis spend")
-            _, body, slot, amount, fee = transaction(i, LANES, net, owners)
+            _, body, slot, amount, fee = transaction(i, self.lanes, net, owners)
             source = 0
         else:
             require(lane in self.tips, "missing predecessor")
             parent, point, source, amount = self.tips[lane]
-            require(i == parent["Index"] + LANES and row["Height"] >= parent["Height"] + 2 and
+            require(i == parent["Index"] + self.lanes and row["Height"] >= parent["Height"] + 2 and
                     row["SentUS"] >= parent["ConfirmedUS"], "lane reused before confirmation")
             slot = (source + 1) % 4
             fee = (8, 16, 32)[i % 3]
@@ -164,15 +228,20 @@ class Lanes:
         return body, source, slot, amount, fee
 
 
-def windows(receipts, seconds, elapsed):
+def windows(receipts, seconds, elapsed, workload=STANDARD):
     """Use integer comparisons on all intervals, including the drain."""
-    require(seconds in (30, *FULL_RUNS), "unexpected sustained duration")
-    require(len(receipts) == RATE * seconds, "incomplete workload")
+    require(workload == select_workload(workload.target, seconds), "unexpected workload")
+    require(len(receipts) == workload.rate * seconds, "incomplete workload")
     require(all(r["Status"] == "admitted" and r["SentUS"] < seconds * MICROS for r in receipts),
             "unacknowledged or late offer")
     width = min(60, seconds)
     intervals = []
     clocks = [sorted(row[field] for row in receipts) for field in ("SentUS", "IncludedUS", "ConfirmedUS")]
+    if workload == HIGH_RATE:
+        # timings separately bounds every ACK by the worker join and
+        # that join by the offer deadline plus 180 seconds.
+        require(clocks[2][-1] <= (seconds + HIGH_CONFIRMATION_DRAIN) * MICROS,
+                "confirmation deadline exceeded")
     for start in range(0, seconds, width):
         end = start + width
         sent, included, confirmed = (bisect_left(times, end * MICROS) - bisect_left(times, start * MICROS)
@@ -181,9 +250,9 @@ def windows(receipts, seconds, elapsed):
         intervals.append(dict(start=start, end=end, sent=sent, included=included, confirmed=confirmed,
                               confirmed_tps=round(confirmed / width, 3), outstanding=outstanding))
         if seconds in FULL_RUNS:
-            require(confirmed >= TARGET * width, f"only {confirmed} confirmations in [{start}, {end})")
+            require(confirmed >= workload.target * width, f"only {confirmed} confirmations in [{start}, {end})")
     if seconds in FULL_RUNS:
-        require(len(receipts) * MICROS >= TARGET * elapsed, "throughput below target with drain")
+        require(len(receipts) * MICROS >= workload.target * elapsed, "throughput below target with drain")
     return intervals
 
 
@@ -205,7 +274,7 @@ def slowest_window(times, seconds, span):
                 confirmed_tps=round(count / span, 3))
 
 
-def diagnostics(receipts, seconds=LONG_SECONDS):
+def diagnostics(receipts, seconds=LONG_SECONDS, workload=STANDARD):
     """Describe batching and latency drift after all acceptance checks."""
     times = sorted(row["ConfirmedUS"] for row in receipts)
     intervals = []
@@ -214,7 +283,7 @@ def diagnostics(receipts, seconds=LONG_SECONDS):
         counts = [end - start for start, end in zip(edges, edges[1:])]
         intervals.append(dict(seconds=span, rolling_minimum=slowest_window(times, seconds, span),
                               aligned=len(counts), empty=counts.count(0),
-                              below_target=sum(n < span * TARGET for n in counts)))
+                              below_target=sum(n < span * workload.target for n in counts)))
     latency = []
     for start in range(0, seconds, 300):
         end = start + 300
@@ -229,24 +298,38 @@ def diagnostics(receipts, seconds=LONG_SECONDS):
                 confirmed_in_drain=len(times) - bisect_left(times, seconds * MICROS))
 
 
-def performance(receipts, seconds, elapsed):
-    result = timings(receipts, RATE, seconds, elapsed)
-    intervals = windows(receipts, seconds, elapsed)
+def peak_in_flight(sent, completed):
+    """Peak overlap of half-open intervals from two sorted clock lists."""
+    # At each send, remove every completion at or before that instant.
+    # The last send in a tied group includes all sends at that instant.
+    return max(n - bisect_right(completed, t) for n, t in enumerate(sent, 1))
+
+
+def performance(receipts, seconds, elapsed, workload=STANDARD):
+    result = timings(receipts, workload.rate, seconds, elapsed)
+    intervals = windows(receipts, seconds, elapsed, workload)
     full = seconds in FULL_RUNS
-    result.update(windows=intervals, profile="sustained" if full else "smoke",
-                  sustained_100_tps=full, lanes=LANES)
+    profile = "sustained" if full else "smoke"
+    if workload == HIGH_RATE and seconds == SECONDS:
+        profile = "pilot"
+    result.update(windows=intervals, profile=profile, lanes=workload.lanes)
+    if workload == HIGH_RATE:
+        result.update(target_tps=workload.target, sustained_200_tps=seconds == LONG_SECONDS)
+    else:
+        result["sustained_100_tps"] = full
     if full:
         result["slowest_minute"] = slowest_minute(receipts, seconds)
-    if seconds in LONG_RUNS:
-        require(result["slowest_minute"]["confirmed"] >= TARGET * 60, "rolling minute below target")
-        confirmed = sorted(row["ConfirmedUS"] for row in receipts)
-        sent = sorted(row["SentUS"] for row in receipts)
-        # Group completions and sends observed on the same microsecond.
-        result["peak_unconfirmed"] = max(n - bisect_right(confirmed, t) for n, t in enumerate(sent, 1))
-        if seconds == TWO_HOURS:
-            acks = sorted(row["AckUS"] for row in receipts)
-            result["peak_rpc_overlap"] = max(n - bisect_right(acks, t) for n, t in enumerate(sent, 1))
-            require(result["peak_rpc_overlap"] <= 32, "RPC overlap exceeds the worker limit")
+    if seconds in LONG_RUNS or (full and workload == HIGH_RATE):
+        require(result["slowest_minute"]["confirmed"] >= workload.target * 60, "rolling minute below target")
+    sent = sorted(row["SentUS"] for row in receipts)
+    if workload.budget(seconds):
+        result["peak_unconfirmed"] = peak_in_flight(sent, sorted(row["ConfirmedUS"] for row in receipts))
+    # An RPC worker stays busy until the response, even when a signed
+    # successor has already confirmed its transfer. Keep legacy output.
+    rpc_peak = peak_in_flight(sent, sorted(row["AckUS"] for row in receipts))
+    require(rpc_peak <= MAX_RPC_WORKERS, "RPC overlap exceeds the worker limit")
+    if workload.pinned(seconds):
+        result["peak_rpc_overlap"] = rpc_peak
     return result
 
 
@@ -312,25 +395,28 @@ def short_observations(events, pin, elapsed, started):
     return dict(samples=len(active), min_free_bytes=low, observed_seconds=host)
 
 
-def check_observations(events, elapsed, pin, started, seconds=LONG_SECONDS, *, validators=None):
+def check_observations(events, elapsed, pin, started, seconds=LONG_SECONDS, *, validators=None,
+                       workload=STANDARD):
     """Cross-check one continuous host timeline independently of the driver."""
-    budget = BUDGETS[seconds]
+    budget = workload.budget(seconds)
+    cold = seconds != 30
     steps = [e for e in events if e["kind"] != "stats"]
+    restart = ["cold_start", "cold_stopped"] + ["cold_replica"] * 5 if cold else []
     require([e["kind"] for e in steps] ==
-            ["ready", "load", "finished", "shutdown"] + ["replica"] * 5 +
-            ["cold_start", "cold_stopped"] + ["cold_replica"] * 5 + ["limits"], "incomplete long run")
+            ["ready", "load", "finished", "shutdown"] + ["replica"] * 5 + restart + ["limits"],
+            "incomplete long run observations" if cold else "incomplete smoke observations")
     ready, load, finished, stopped = steps[:4]
     limits = steps[-1]
-    if seconds == TWO_HOURS or ready.get("trim_observer_wal") is True:
+    if workload.pinned(seconds) or ready.get("trim_observer_wal") is True:
         require(all(type(x) is int for x in (ready["duration"], ready["rate"], load["seconds"], load["rate"])),
                 "invalid long run profile")
-    if seconds == TWO_HOURS:
+    if workload.pinned(seconds):
         # Node directory order is independent of canonical voting order.
         reported = ready.get("validators")
         require(type(reported) is list and len(reported) == 4 and all(type(key) is str for key in reported)
                 and len(set(reported)) == 4 and set(reported) == validators, "wrong ready validator set")
     require(ready["duration"] == load["seconds"] == seconds and ready["manifest_sha256"] == pin and
-            ready["policy"] == load["policy"] == "fifo" and ready["rate"] == load["rate"] == RATE and
+            ready["policy"] == load["policy"] == "fifo" and ready["rate"] == load["rate"] == workload.rate and
             all(re.fullmatch("[0-9a-f]{64}", ready[key]) for key in ("node_sha256", "load_sha256")),
             "wrong long run profile")
     for event in (ready, finished):
@@ -339,8 +425,9 @@ def check_observations(events, elapsed, pin, started, seconds=LONG_SECONDS, *, v
                 and max(heights) - min(heights) <= 2, "inconsistent node heights")
     require(min(finished["heights"]) > max(ready["heights"]), "missing node progress")
     names = ready["nodes"]
-    require(len(names) == len(set(names)) == 5 and names == stopped["nodes"] ==
-            steps[9]["nodes"] == steps[10]["nodes"], "changed cold restart group")
+    require(len(names) == len(set(names)) == 5 and names == stopped["nodes"] and
+            (not cold or names == steps[9]["nodes"] == steps[10]["nodes"]),
+            "changed cold restart group" if cold else "changed shutdown group")
     for key, initial, reserve in (("free_bytes", budget.start_free, budget.reserve_free),
                                   ("available_bytes", budget.start_memory, budget.reserve_memory)):
         low = limits["min_" + key]
@@ -349,8 +436,8 @@ def check_observations(events, elapsed, pin, started, seconds=LONG_SECONDS, *, v
     samples, active, start, host = sample_interval(events, steps, elapsed, started, seconds)
     result = dict(samples=len(active), min_free_bytes=limits["min_free_bytes"],
                   min_available_bytes=limits["min_available_bytes"], observed_seconds=host)
-    if seconds == TWO_HOURS:
-        result["guest_io"] = guest_io(samples, active, start)
+    if workload.pinned(seconds):
+        result["guest_io"] = guest_io(samples, active, start, seconds)
     return result
 
 
@@ -480,145 +567,189 @@ def check_cold(directory, result, timeout=600, *, two_hours=False, trim_observer
     return dict(elapsed_ns=elapsed, heights=heights, stores=summary)
 
 
-def check_index_profile(events, bench, resident_index, cold, report=None, *, packed_journal=False,
+def check_index_profile(events, bench, resident_index, cold, report=None, workload=STANDARD, *, packed_journal=False,
                         trim_observer_wal=False):
     """The live driver records its actual index. The controller checks each reopened store."""
     require(bench.get("resident_index", False) is resident_index, "wrong live replay index")
     require("packed_journal" not in bench, "the live replay requires a plain journal")
     require("trim_observer_wal" not in bench, "unexpected observer WAL option on the live driver")
+    ordered = workload == HIGH_RATE
+    require(valid_journal_chain(report if report is not None else {}, ordered), "wrong report journal chain")
+    require("journal_chain" not in bench, "unexpected benchmark journal chain")
+    for event in events:
+        replica = event["kind"] in ("replica", "cold_replica")
+        if ordered and replica:
+            require(event.get("journal_chain") == report["journal_chain"], "wrong replica journal chain")
+        else:
+            require("journal_chain" not in event, "unexpected event journal chain")
+        if replica:
+            text = event.get("result", "")
+            require(type(text) is str and "journal=" not in text.lower(), "unexpected journal suffix in checkpoint")
     selected = [e for e in events if e["kind"] in ("ready", "load", "replica", "cold_replica")]
     require(all(e.get("resident_index", False) is resident_index for e in selected), "wrong replica index profile")
     require(all(e.get("packed_journal", False) is packed_journal for e in selected), "wrong replica journal profile")
     require(all(e.get("trim_observer_wal", False) is trim_observer_wal for e in selected),
             "wrong observer WAL profile")
-    if resident_index or packed_journal or trim_observer_wal:
+    for record in (bench, *selected):
+        workload.check_markers(record)
+    if resident_index or packed_journal or trim_observer_wal or ordered:
         replicas = ["replica"] * 5 + (["cold_replica"] * 5 if cold else [])
         require([e["kind"] for e in selected] == ["ready", "load", *replicas] and
                 all(type(e["node"]) is int and e["node"] == i % 5 for i, e in enumerate(selected[2:])),
                 "incomplete replica storage observations")
+        tips = []
         for event in selected[2:]:
             match = re.fullmatch(r"durable=(\d+) verified=(\d+) root=([0-9a-f]{64})", event.get("result", ""))
             require(match and int(match[1]) >= int(match[2]) == report["height"] and match[3] == report["app_hash"],
                     "wrong replica checkpoint")
+            tips.append(int(match[1]))
+        if ordered and not cold:
+            # Smoke has no compact inventory. Still bracket the final status
+            # between the collected successor and each stopped ledger.
+            finished = [e["heights"] for e in events if e["kind"] == "finished"]
+            require(len(finished) == 1 and len(finished[0]) == 5 and
+                    all(type(h) is int and report["height"] < h <= tip for h, tip in zip(finished[0], tips)),
+                    "final height outside signed and durable bounds")
 
 
 def check_index_publication(directory, resident_index, *, packed_journal=False, trim_observer_wal=False,
-                            result=None, manifest_pin=None):
+                            result=None, manifest_pin=None, workload=STANDARD):
     if trim_observer_wal:
         require(result is not None and result.get("trim_observer_wal") is True and
                 result.get("resident_index", False) is resident_index and
                 result.get("packed_journal", False) is packed_journal, "wrong publication profile")
-        return check_publication(directory, manifest_pin, result, seconds=result.get("window_seconds"))
+        return check_publication(directory, manifest_pin, result, seconds=result.get("window_seconds"), workload=workload)
     for name in ("summary.json", "resources.json"):
         path = directory / name
-        if resident_index or packed_journal or path.exists():
+        if resident_index or packed_journal or workload == HIGH_RATE or path.exists():
             require(path.is_file() and 0 < path.stat().st_size <= 16 << 20, f"missing or oversized {name}")
             publication = json.loads(path.read_text(), object_pairs_hook=unique)
+            ordered = workload == HIGH_RATE and name == "summary.json"
+            require(valid_journal_chain(publication, ordered) and
+                    (not ordered or result is not None and publication["journal_chain"] == result.get("journal_chain")),
+                    f"wrong journal chain in {name}")
             require(publication.get("resident_index", False) is resident_index, f"wrong index profile in {name}")
             require(publication.get("packed_journal", False) is packed_journal, f"wrong journal profile in {name}")
             require(publication.get("trim_observer_wal", False) is trim_observer_wal,
                     f"wrong observer WAL profile in {name}")
 
 
-def check_charges(seconds, result):
-    expected = RATE * seconds // 3 * (8 + 16 + 32)
+def check_charges(seconds, result, workload=STANDARD):
+    expected = workload.rate * seconds // 3 * (8 + 16 + 32)
     require(result["fees"] == expected == result["credits"] + result["burned"], "wrong total charges")
 
 
+def check_capacity(result):
+    # Each scheduled transfer spends one input. The first block precedes
+    # all offers and cannot contribute capacity to the run.
+    peak = result["peak_block"]
+    require(0 < peak <= MAX_BLOCK_INPUTS and result["confirmed"] <= (result["height"] - 1) * peak,
+            "impossible block capacity for the confirmed transfers")
+
+
 def check(directory, seconds, compact=False, cold=False, *, include_diagnostics=False, manifest_pin=None,
-          resident_index=False, packed_journal=False, trim_observer_wal=False):
+          resident_index=False, packed_journal=False, trim_observer_wal=False, target_tps=TARGET):
+    workload = select_workload(target_tps, seconds)
+    pinned = workload.pinned(seconds)
+    budget = workload.budget(seconds)
     require(not cold or compact, "cold recovery requires compact validators")
     require(not trim_observer_wal or cold, "observer WAL trimming requires cold recovery")
     require(not include_diagnostics or seconds in LONG_RUNS, "diagnostics require the long run")
     events = directory / "events.jsonl"
-    require(seconds in (30, *FULL_RUNS), "unexpected sustained duration")
-    if seconds in LONG_RUNS:
-        require(compact and cold and events.is_file() and (directory / "collected").is_file()
-                and (directory / "started").is_file(),
-                "long run requires compact validators and cold recovery evidence")
+    if budget:
+        expected = seconds != 30
+        require(compact is expected and cold is expected,
+                "long run requires compact validators and cold recovery" if seconds != 30 else "wrong smoke storage")
+        require(events.is_file() and (directory / "collected").is_file() and (directory / "started").is_file(),
+                "missing long run evidence" if seconds != 30 else "missing smoke evidence")
     validators = None
-    if seconds == TWO_HOURS:
-        validators = two_hour_files(directory, manifest_pin)
+    if pinned:
+        validators = pinned_files(directory, manifest_pin, seconds, workload)
     else:
         require(manifest_pin is None, "unexpected manifest pin for this profile")
     timeline = list(bounded_rows(events)) if events.exists() else []
     if events.exists():
         ready = timeline[0] if timeline else {}
-        require(ready.get("kind") == "ready" and ready.get("compact_validators", False) is compact and
-                ready.get("cold_restart", False) is cold, "storage profile mismatch")
+        default = None if workload == HIGH_RATE else False
+        require(ready.get("kind") == "ready" and ready.get("compact_validators", default) is compact and
+                ready.get("cold_restart", default) is cold, "storage profile mismatch")
     bench = json.loads((directory / "benchmark.json").read_text(), object_pairs_hook=unique)
     report = json.loads((directory / "report.json").read_text(), object_pairs_hook=unique)
-    check_index_profile(timeline, bench, resident_index, cold, report, packed_journal=packed_journal,
+    check_index_profile(timeline, bench, resident_index, cold, report, workload, packed_journal=packed_journal,
                         trim_observer_wal=trim_observer_wal)
-    require(type(bench["rate"]) is int and bench["rate"] == RATE and
+    require(type(bench["rate"]) is int and bench["rate"] == workload.rate and
             type(bench["seconds"]) is int and bench["seconds"] == seconds, "wrong sustained profile")
     # Reject extra records without reading an unbounded receipt stream.
     # The much larger signed block archive is streamed by reconcile and check_inventory.
-    read_receipts = two_hour_receipts if seconds == TWO_HOURS else bounded_rows
-    receipts = list(islice(read_receipts(directory / "transactions.jsonl"), RATE * seconds + 1))
+    read_receipts = pinned_receipts if pinned else bounded_rows
+    receipts = list(islice(read_receipts(directory / "transactions.jsonl"), workload.rate * seconds + 1))
     elapsed = bench["elapsed_us"]
-    result = performance(receipts, seconds, elapsed)
+    result = performance(receipts, seconds, elapsed, workload)
+    if workload == HIGH_RATE:
+        result["journal_chain"] = report["journal_chain"]
     if resident_index:
         result["resident_index"] = True
     if packed_journal:
         result["packed_journal"] = True
     if trim_observer_wal:
         result["trim_observer_wal"] = True
-    if seconds in LONG_RUNS:
-        pin = manifest_pin if seconds == TWO_HOURS else sha256((directory / "manifest.bin").read_bytes()).hexdigest()
+    if budget:
+        pin = manifest_pin if pinned else sha256((directory / "manifest.bin").read_bytes()).hexdigest()
         started = timestamp((directory / "started").read_text().strip())
         result["observations"] = check_observations(timeline, elapsed, pin, started, seconds,
-                                                    validators=validators)
+                                                    validators=validators, workload=workload)
     elif trim_observer_wal:
         pin = sha256((directory / "manifest.bin").read_bytes()).hexdigest()
         started = timestamp((directory / "started").read_text().strip())
         result["observations"] = short_observations(timeline, pin, elapsed, started)
-    result = reconcile(directory, receipts, LANES, Lanes().spend, result, block_rows=bounded_rows)
-    if seconds in LONG_RUNS:
-        check_charges(seconds, result)
+    result = reconcile(directory, receipts, workload.lanes, Lanes(workload.lanes).spend, result, block_rows=bounded_rows)
+    check_capacity(result)
+    if budget:
+        check_charges(seconds, result, workload)
         result.update(balances=report["balances"], live_atoms=report["live"], subsidies=report["subsidies"],
                       credited_atoms_by_slot=report["fees"])
     if compact:
         require(seconds in FULL_RUNS, "compact storage needs a full sustained run")
-        result["stores"] = check_inventory(directory, result, long_run=seconds in LONG_RUNS,
+        result["stores"] = check_inventory(directory, result, long_run=bool(budget),
                                            trim_observer_wal=trim_observer_wal)
         if cold:
-            timeout = BUDGETS[seconds].cold_seconds if seconds in LONG_RUNS else 600
-            result["cold"] = check_cold(directory, result, timeout, two_hours=seconds == TWO_HOURS,
+            timeout = budget.cold_seconds if budget else 600
+            result["cold"] = check_cold(directory, result, timeout, two_hours=pinned,
                                         trim_observer_wal=trim_observer_wal)
     if include_diagnostics:
-        result["diagnostics"] = diagnostics(receipts, seconds)
+        result["diagnostics"] = diagnostics(receipts, seconds, workload)
     return result
 
 
-def check_publication(directory, pin, result, *, seconds=TWO_HOURS):
-    """Reproduce both publications from replay, samples and the final reserve observations."""
+def check_publication(directory, pin, result, seconds=TWO_HOURS, workload=STANDARD):
+    """Reproduce both publications from replay, samples and final resource limits."""
     from qnr2_concurrent import summarize
 
     def matches(name, expected):
         path = directory / name
         require(path.is_file() and 0 < path.stat().st_size <= 16 << 20, f"missing or oversized {name}")
-        recorded = json.loads(path.read_text(), object_pairs_hook=unique)
-        if result.get("trim_observer_wal") is True:
-            # Numeric equality alone accepts booleans and floating-point byte counts.
-            return json.dumps(recorded, sort_keys=True, allow_nan=False) == json.dumps(
-                expected, sort_keys=True, allow_nan=False)
-        return recorded == expected
+        observed = json.loads(path.read_text(), object_pairs_hook=unique)
+        # Numeric equality alone would accept a float target or a numeric
+        # pass flag. Compare the JSON types as well as the values.
+        return (json.dumps(observed, sort_keys=True, allow_nan=False) ==
+                json.dumps(expected, sort_keys=True, allow_nan=False))
 
+    require(valid_journal_chain(result, workload == HIGH_RATE), "wrong summary journal chain")
     require(matches("summary.json", {k: v for k, v in result.items() if k != "diagnostics"}),
             "changed run summary")
-    require(type(seconds) is int and seconds in FULL_RUNS, "wrong publication duration")
-    if seconds == TWO_HOURS:
+    require(type(seconds) is int and (seconds in FULL_RUNS or (seconds == 30 and workload == HIGH_RATE)),
+            "wrong publication duration")
+    if workload.pinned(seconds):
         require(isinstance(pin, str) and re.fullmatch("[0-9a-f]{64}", pin), "invalid external manifest pin")
     else:
         require(pin is None, "unexpected external manifest pin")
         pin = sha256((directory / "manifest.bin").read_bytes()).hexdigest()
     samples = [e for e in bounded_rows(directory / "events.jsonl") if e["kind"] == "stats"]
     profile = {key: True for key in ("resident_index", "packed_journal", "trim_observer_wal") if result.get(key) is True}
-    expected = dict(rate=RATE, seconds=seconds, policy="fifo", manifest_sha256=pin,
+    expected = dict(rate=workload.rate, seconds=seconds, **workload.markers(), policy="fifo", manifest_sha256=pin,
                     height=result["height"], app_hash=result["app_hash"], resources=summarize(samples),
                     min_free_bytes=result["observations"]["min_free_bytes"], **profile)
-    if seconds in LONG_RUNS:
+    if workload.budget(seconds):
         expected["min_available_bytes"] = result["observations"]["min_available_bytes"]
     require(matches("resources.json", expected), "changed resource report")
 
@@ -626,7 +757,8 @@ def check_publication(directory, pin, result, *, seconds=TWO_HOURS):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--seconds", type=int, choices=(30, *FULL_RUNS), required=True)
-    parser.add_argument("--manifest-pin", help="external manifest SHA-256, required for 7200 seconds")
+    parser.add_argument("--target-tps", type=int, choices=(TARGET, HIGH_RATE.target), default=TARGET)
+    parser.add_argument("--manifest-pin", help="external manifest SHA-256 for 7200 seconds or 200 TPS")
     parser.add_argument("--compact-validators", action="store_true")
     parser.add_argument("--resident-index", action="store_true", help="require a resident live index")
     parser.add_argument("--packed-journal", action="store_true", help="require packed journals on all five replicas")
@@ -640,11 +772,12 @@ def main():
         parser.error("--trim-observer-wal requires --cold-restart")
     if args.diagnostics and args.seconds not in LONG_RUNS:
         parser.error("--diagnostics requires --seconds 1800 or 7200")
-    if args.seconds == TWO_HOURS and args.manifest_pin is None:
-        parser.error("--seconds 7200 requires --manifest-pin")
-    if args.seconds != TWO_HOURS and args.manifest_pin is not None:
-        parser.error("--manifest-pin requires --seconds 7200")
-    if args.seconds in LONG_RUNS:
+    if args.target_tps == HIGH_RATE.target and args.seconds not in HIGH_RATE_BUDGETS:
+        parser.error("--target-tps 200 requires 30, 300 or 1800 seconds")
+    workload = select_workload(args.target_tps, args.seconds)
+    if workload.pinned(args.seconds) != (args.manifest_pin is not None):
+        parser.error("--manifest-pin is required exactly for --seconds 7200 or --target-tps 200")
+    if workload.budget(args.seconds):
         marker = args.directory / "run-status.json"
         require(marker.stat().st_size <= 1024, "oversized status")
         status = json.loads(marker.read_text(), object_pairs_hook=unique)
@@ -652,11 +785,12 @@ def main():
     result = check(args.directory, args.seconds, args.compact_validators, args.cold_restart,
                    include_diagnostics=args.diagnostics, manifest_pin=args.manifest_pin,
                    resident_index=args.resident_index, packed_journal=args.packed_journal,
-                   trim_observer_wal=args.trim_observer_wal)
+                   trim_observer_wal=args.trim_observer_wal, target_tps=args.target_tps)
     check_index_publication(args.directory, args.resident_index, packed_journal=args.packed_journal,
-                            trim_observer_wal=args.trim_observer_wal, result=result, manifest_pin=args.manifest_pin)
-    if args.seconds == TWO_HOURS and not args.trim_observer_wal:
-        check_publication(args.directory, args.manifest_pin, result)
+                            trim_observer_wal=args.trim_observer_wal, result=result, manifest_pin=args.manifest_pin,
+                            workload=workload)
+    if workload.pinned(args.seconds) and not args.trim_observer_wal:
+        check_publication(args.directory, args.manifest_pin, result, args.seconds, workload)
     print(json.dumps(result, indent=2))
 
 

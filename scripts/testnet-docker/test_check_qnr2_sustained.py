@@ -111,6 +111,7 @@ class LongRun(unittest.TestCase):
         self.assertEqual(result["confirmed_tps_with_drain"], 100)
         self.assertEqual(len(result["windows"]), 30)
         self.assertEqual(result["peak_unconfirmed"], 220)
+        self.assertNotIn("peak_rpc_overlap", result)
         self.assertEqual(result["slowest_minute"]["confirmed"], 6380)
         self.assertNotIn("diagnostics", result)
         details = diagnostics(receipts)
@@ -127,6 +128,8 @@ class LongRun(unittest.TestCase):
         for r in receipts[113*110:119*110]:
             r["ConfirmedUS"] = 121_000_000
         shorter = performance(receipts[:33_000], 300, 302_000_000)
+        self.assertTrue(shorter["sustained_100_tps"])
+        self.assertEqual(shorter["profile"], "sustained")
         self.assertEqual(shorter["slowest_minute"]["confirmed"], 5940)
         with self.assertRaisesRegex(ValueError, "rolling minute"):
             performance(receipts, 1800, 1_802_000_000)
