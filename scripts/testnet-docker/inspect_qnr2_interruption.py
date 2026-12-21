@@ -34,7 +34,8 @@ def metadata(path):
     return decode(data)
 
 
-def read_metadata(directory, pin, seconds=None, *, resident_index=False, packed_journal=False):
+def read_metadata(directory, pin, seconds=None, *, resident_index=False, packed_journal=False,
+                  trim_observer_wal=False):
     seconds = LONG_SECONDS if seconds is None else seconds
     require(seconds in (LONG_SECONDS, TWO_HOURS), "invalid duration")
     require(SHA256.fullmatch(pin), "invalid external manifest pin")
@@ -56,6 +57,7 @@ def read_metadata(directory, pin, seconds=None, *, resident_index=False, packed_
             ready["cold_restart"] is True, "wrong ready event")
     bench = metadata(directory / "benchmark.json")
     require(ready.get("packed_journal", False) is packed_journal, "unexpected replica journal profile")
+    require(ready.get("trim_observer_wal", False) is trim_observer_wal, "unexpected observer WAL profile")
     fields = {"seconds", "rate", "elapsed_us"}
     if resident_index:
         fields.add("resident_index")
@@ -231,9 +233,10 @@ def summarize(rows, elapsed, seconds=None):
                 first_unsent=first_unsent, slowest_complete_minute=slowest(times, elapsed, seconds))
 
 
-def inspect(directory, pin, seconds=None, *, resident_index=False, packed_journal=False):
+def inspect(directory, pin, seconds=None, *, resident_index=False, packed_journal=False, trim_observer_wal=False):
     seconds = LONG_SECONDS if seconds is None else seconds
-    elapsed = read_metadata(directory, pin, seconds, resident_index=resident_index, packed_journal=packed_journal)
+    elapsed = read_metadata(directory, pin, seconds, resident_index=resident_index, packed_journal=packed_journal,
+                            trim_observer_wal=trim_observer_wal)
     result = summarize(receipts(directory / "transactions.jsonl"), elapsed, seconds)
     if seconds == TWO_HOURS:
         result["window_seconds"] = seconds
@@ -241,6 +244,9 @@ def inspect(directory, pin, seconds=None, *, resident_index=False, packed_journa
         result["resident_index"] = True
     if packed_journal:
         result["packed_journal"] = True
+    if trim_observer_wal:
+        # Startup intent alone cannot establish reclamation after recovery.
+        result["trim_observer_wal_requested"] = True
     return dict(result, manifest_sha256=pin)
 
 
@@ -250,11 +256,12 @@ def main():
     parser.add_argument("--manifest-pin", required=True)
     parser.add_argument("--resident-index", action="store_true", help="require a resident live index")
     parser.add_argument("--packed-journal", action="store_true", help="require a packed replica profile at startup")
+    parser.add_argument("--trim-observer-wal", action="store_true", help="require an observer WAL cleanup request")
     parser.add_argument("--seconds", type=int, choices=(LONG_SECONDS, TWO_HOURS), default=LONG_SECONDS)
     args = parser.parse_args()
     try:
         report = inspect(args.directory, args.manifest_pin, args.seconds, resident_index=args.resident_index,
-                         packed_journal=args.packed_journal)
+                         packed_journal=args.packed_journal, trim_observer_wal=args.trim_observer_wal)
     except (ValueError, KeyError, OSError, RecursionError) as error:
         parser.error(str(error))
     print(json.dumps(report, sort_keys=True))

@@ -102,9 +102,10 @@ func testLiveQNR2Restart(t *testing.T, compact, resident, packed bool) {
 	var clients [5]*rpc.HTTP
 	var processes [5]*exec.Cmd
 	var recovered string
-	start := func(i int) {
+	start := func(i int, extra ...string) {
 		home := filepath.Join(root, fmt.Sprintf("node%d", i))
 		cmd := exec.CommandContext(ctx, binary, "start", "--experimental", "--home", home)
+		cmd.Args = append(cmd.Args, extra...)
 		if i == 3 && recovered != "" {
 			cmd.Args = append(cmd.Args, "--snapshot-pin", recovered)
 		}
@@ -192,6 +193,10 @@ func testLiveQNR2Restart(t *testing.T, compact, resident, packed bool) {
 		h = wait(max(98, h+1))
 	}
 	wait(h + 1)
+	if !compact {
+		h = exerciseObserverWAL(t, ctx, root, manifest, clients[validators], start, stop, wait)
+		wait(h + 1)
+	}
 	if compact {
 		for i, c := range clients {
 			status, err := c.Status(ctx)

@@ -469,6 +469,130 @@ class CompactInventory(unittest.TestCase):
             with self.assertRaisesRegex((RuntimeError, ValueError), "wrong retained heights"):
                 verify(7200, True)
 
+    def test_observer_archive_and_natural_rotation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)
+            report = dict(height=99, app_hash="a"*64, confirmed=3)
+            # The same bytes and positions as TestObserverSearchDigestAcrossEmptyBlocks.
+            proof = dict(count=3, sha256="a47622c7d1208570c20f6dc245abad829200f3a9a8cce0adabce302581fca16a")
+            transfers = {1: ["YWxwaGE=", "YmV0YQ=="], 3: ["Z2FtbWE="]}
+            blocks = [dict(Commit=dict(height=str(h), block_id=dict(hash=f"{h:064x}")),
+                           Block=dict(data=dict(txs=transfers.get(h))))
+                      for h in range(1, 101)]
+            (path / "node4.json").write_text(json.dumps(blocks[-1]))
+            rotation = 10 << 20
+            events = [dict(kind="ready", cold_restart=True, compact_validators=True), dict(kind="load")]
+
+            def inventory(tip, kind):
+                stores = []
+                for i in range(5):
+                    events.append(dict(kind=kind, node=i, result=f"durable={tip} verified=99 root={report['app_hash']}"))
+                    base = 1 if i == 4 else 33
+                    sizes = dict.fromkeys(("state.db", "qnr2.db", "blockstore.db"), 4096)
+                    sizes["cs.wal"] = rotation * (2 if kind == "replica" else 1) + 4096
+                    item = dict(bytes=sizes, base=base, tip=tip, hashes=[f"{h:064x}" for h in range(base, tip + 1)])
+                    if i == 4:
+                        sizes["tx_index.db"] = 4096
+                        item["tx_search"] = proof.copy()
+                    stores.append(item)
+                return stores
+
+            previous = inventory(102, "replica")
+            current = inventory(105, "cold_replica")
+            for event in events:
+                event["trim_observer_wal"] = True
+            tails = [dict(node=i, before={"wal.012": rotation, "wal.013": rotation}, after={"wal.013": rotation},
+                          before_sha256={"wal.012": "a"*64, "wal.013": "b"*64}, after_sha256={"wal.013": "b"*64})
+                     for i in range(5)]
+            tails[4]["startup"] = dict(height=102, segments=1)
+            cold = dict(stores=current, elapsed_ns=10**9, heights=[105]*5, tails=tails)
+
+            def verify():
+                (path / "compact.json").write_text(json.dumps(previous))
+                (path / "cold.json").write_text(json.dumps(cold))
+                (path / "events.jsonl").write_text("".join(json.dumps(e)+"\n" for e in events))
+                (path / "blocks.jsonl").write_text("".join(json.dumps(b)+"\n" for b in blocks[:-1]))
+                check_index_profile(events, {}, False, True, report, trim_observer_wal=True)
+                report["stores"] = check_inventory(path, report, trim_observer_wal=True)
+                return check_cold(path, report, trim_observer_wal=True)
+
+            measured = verify()
+            summary = measured["stores"][4]
+            self.assertEqual(summary["first_block_hash"], f"{1:064x}")
+            self.assertEqual(summary["tx_search"], proof)
+            self.assertEqual(summary["sealed_bytes_removed"], rotation)
+            self.assertEqual(summary["wal_bytes_saved"], rotation)
+            self.assertEqual(summary["startup_segments_removed"], 1)
+            # A group near the engine cap can lose a segment independently.
+            # Its smaller size alone cannot establish startup maintenance.
+            with patch.dict(previous[4]["bytes"], {"cs.wal": (1 << 30) + rotation}), \
+                    patch.dict(current[4]["bytes"], {"cs.wal": 1 << 30}), \
+                    patch.dict(tails[4], {"startup": None}), self.assertRaisesRegex(ValueError, "startup receipt"):
+                verify()
+            verify()
+            for i, item in enumerate(measured["stores"]):
+                expected = json.dumps(tails[i], sort_keys=True, separators=(",", ":")).encode("ascii")
+                self.assertEqual(item["wal_inventory_sha256"], sha256(expected).hexdigest())
+            for name, key in (("events.jsonl", "trim_observer_wal"), ("blocks.jsonl", "txs"),
+                              ("node4.json", "height"), ("compact.json", "tx_search"),
+                              ("cold.json", "wal.012")):
+                target = path / name
+                original = target.read_text()
+                field = json.dumps(key) + ":"
+                target.write_text(original.replace(field, field + " null, " + field, 1))
+                with self.subTest(name=name), self.assertRaisesRegex(ValueError, "duplicate JSON"):
+                    if name == "cold.json":
+                        check_cold(path, report, trim_observer_wal=True)
+                    else:
+                        check_inventory(path, report, trim_observer_wal=True)
+                target.write_text(original)
+            profile = dict(resident_index=True, packed_journal=True, trim_observer_wal=True)
+            for event in events:
+                event.update(profile)
+            check_index_profile(events, {"resident_index": True}, cold=True, report=report, **profile)
+            with self.assertRaisesRegex(ValueError, "observer WAL option"):
+                check_index_profile(events, {"resident_index": True, "trim_observer_wal": False},
+                                    cold=True, report=report, **profile)
+            for event in events:
+                del event["packed_journal"], event["resident_index"]
+            (path / "summary.json").write_text(json.dumps(dict(cold=measured, **profile)))
+            (path / "resources.json").write_text(json.dumps(profile))
+            with self.assertRaisesRegex(ValueError, "wrong publication duration"):
+                check_index_publication(path, **profile, result=dict(cold=measured, diagnostics={}, **profile))
+            for i in (0, 4):
+                with patch.dict(tails[i]["before_sha256"], {"wal.012": "c"*64}), \
+                        self.assertRaisesRegex(ValueError, "changed run summary"):
+                    check_index_publication(path, **profile, result=dict(cold=verify(), **profile))
+            with self.assertRaisesRegex(ValueError, "observer WAL profile"):
+                check_index_profile(events, {}, False, True)
+            with self.assertRaisesRegex(ValueError, "cold recovery"):
+                check(path, 300, compact=True, trim_observer_wal=True)
+            for obj, key, value, error in (
+                    (events[0], "trim_observer_wal", 1, "WAL profile"),
+                    (events[-1], "trim_observer_wal", False, "WAL profile"),
+                    (cold, "tails", tails[:4], "incomplete cold"),
+                    (cold, "tails", list(reversed(tails)), "wrong WAL inventory node"),
+                    (tails[0], "node", False, "wrong WAL inventory node"),
+                    (tails[0]["before"], "wal.012", rotation-1, "natural WAL"),
+                    (tails[4]["before"], "wal.012", rotation-1, "natural WAL"),
+                    (tails[4], "startup", None, "startup receipt"),
+                    (tails[4]["startup"], "height", 101, "startup receipt"),
+                    (tails[4]["startup"], "segments", 2, "startup receipt"),
+                    (tails[4]["startup"], "segments", True, "startup receipt"),
+                    (tails[1], "startup", tails[4]["startup"], "unexpected observer"),
+                    (tails[4]["after_sha256"], "wal.013", "c"*64, "modified WAL"),
+                    (current[4]["bytes"], "cs.wal", 3 * rotation, "WAL reduction"),
+                    (current[4]["bytes"], "tx_index.db", 0, "incomplete observer"),
+                    (current[4], "hashes", ["0"*64] + current[4]["hashes"][1:], "block hash mismatch"),
+                    (previous[4]["tx_search"], "count", 3.0, "observer search"),
+                    (current[4]["tx_search"], "sha256", "d"*64, "observer search"),
+                    (current[4], "tx_search", None, "observer search"),
+                    (previous[2], "tx_search", proof, "unexpected observer search"),
+                    (blocks[0]["Block"]["data"], "txs", ["YmV0YQ==", "YWxwaGE="], "observer search")):
+                with self.subTest(key=key), patch.dict(obj, {key: value}), \
+                        self.assertRaisesRegex((ValueError, RuntimeError), error):
+                    verify()
+
     def test_linked_inventory(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp)

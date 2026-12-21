@@ -29,6 +29,12 @@ Node i listens on .10+i for P2P at base+2i and HTTP RPC at base+2i+1.
 Without the subnet flag all listeners bind IPv4 loopback. No public service,
 peer exchange, state sync or external trust bootstrap is intended.
 
+On a stopped observer only, `start --trim-observer-wal` requests
+[sealed WAL cleanup](../protocol/qnr2-retention.md#optional-observer-maintenance)
+on this one startup. The choice is independent of application storage.
+Leave it off to keep standard observer startup behavior. Reusing a Docker
+container also reuses its start command on every restart.
+
 Initialization prints the chain ID. It chooses a random nonce and UTC
 whole-second genesis time. Four independent ML-DSA-65 consensus signers
 have unit power. Node4 only observes. Transport identities use Ed25519.

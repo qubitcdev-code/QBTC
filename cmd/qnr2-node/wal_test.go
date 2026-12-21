@@ -2,9 +2,13 @@ package main
 
 import (
 	"bytes"
+	"context"
+	"flag"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -70,6 +74,7 @@ func TestCompactWALRecovery(t *testing.T) {
 					delete(data, "wal.997")
 				}
 				head := testWAL(t, data)
+				initial := len(data)
 				tip := int64(41)
 				delete(data, "wal.997")
 				delete(data, "wal.998")
@@ -77,9 +82,9 @@ func TestCompactWALRecovery(t *testing.T) {
 					tip++
 					delete(data, "wal.999")
 				}
-				for range 2 {
-					if err := trimWAL(head, tip); err != nil {
-						t.Fatal(err)
+				for _, want := range []int{initial - len(data), 0} {
+					if count, err := trimWAL(head, tip); err != nil || count != want {
+						t.Fatalf("removed %d segments, want %d: %v", count, want, err)
 					}
 					checkWAL(t, head, data)
 				}
@@ -92,7 +97,10 @@ func TestCompactWALSkipsUncertainHistory(t *testing.T) {
 	valid := walBytes(t, 3)
 	damaged := bytes.Clone(valid)
 	damaged[8] ^= 1
-	for _, which := range []string{"gap", "damaged", "missing", "ahead", "duplicate", "malformed", "partial", "older", "orphan", "permissions", "symlink", "genesis"} {
+	for _, which := range []string{
+		"gap", "damaged", "missing", "ahead", "duplicate", "malformed", "partial", "older",
+		"orphan", "permissions", "symlink", "genesis", "missing-head", "empty-segment", "reset", "duplicate-tip",
+	} {
 		t.Run(which, func(t *testing.T) {
 			data := map[string][]byte{"wal.003": walBytes(t, 1), "wal.004": walBytes(t, 2), "wal.005": valid, "wal": walBytes(t, 4)}
 			height := int64(4)
@@ -117,6 +125,15 @@ func TestCompactWALSkipsUncertainHistory(t *testing.T) {
 				delete(data, "wal")
 			case "genesis":
 				height = 0
+			case "missing-head":
+				delete(data, "wal")
+			case "empty-segment":
+				data["wal.004"] = nil
+			case "reset":
+				data["wal"] = walBytes(t, 0, 4)
+			case "duplicate-tip":
+				data["wal"] = walBytes(t, 3)
+				height = 3
 			}
 			head := testWAL(t, data)
 			if which == "permissions" {
@@ -130,10 +147,66 @@ func TestCompactWALSkipsUncertainHistory(t *testing.T) {
 				}
 				data["wal.006"] = data["wal"]
 			}
-			if err := trimWAL(head, height); (err == nil) != (height == 0) {
-				t.Fatal(err)
+			if count, err := trimWAL(head, height); count != 0 || (err == nil) != (height == 0) {
+				t.Fatalf("unexpected reclamation %d: %v", count, err)
 			}
 			checkWAL(t, head, data)
 		})
+	}
+}
+
+func TestObserverWALOption(t *testing.T) {
+	const opt = "--trim-observer-wal"
+	for _, args := range [][]string{nil, {opt}, {opt + "=true"}, {opt + "=false"}, {opt + "=True"}, {opt + "=1"}, {opt + "="}, {opt, opt}} {
+		var network labNetwork
+		flags := flag.NewFlagSet("start", flag.ContinueOnError)
+		flags.SetOutput(io.Discard)
+		network.register(flags)
+		err := flags.Parse(args)
+		enabled := len(args) == 1 && (args[0] == opt || args[0] == opt+"=true")
+		if (err == nil) != (len(args) == 0 || enabled) || (err == nil && network.trimObserverWAL != enabled) {
+			t.Fatalf("observer WAL option %v: enabled=%t err=%v", args, network.trimObserverWAL, err)
+		}
+	}
+	for _, command := range []string{"init", "snapshot", "restore", "inspect-snapshot", "snapshot-window"} {
+		err := run(t.Context(), []string{command, "--experimental", opt})
+		if err == nil || !strings.Contains(err.Error(), "flag provided but not defined") {
+			t.Fatalf("unexpected %s option handling: %v", command, err)
+		}
+	}
+}
+
+func TestObserverWALRoleAndLock(t *testing.T) {
+	for _, compact := range []bool{false, true} {
+		root := filepath.Join(t.TempDir(), "network")
+		if _, err := initialize(root, 28656, 1, compact); err != nil {
+			t.Fatal(err)
+		}
+		request := func(home string, want string) {
+			t.Helper()
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			err := run(ctx, []string{"start", "--experimental", "--home", home, "--trim-observer-wal"})
+			if err == nil || !strings.Contains(err.Error(), want) {
+				t.Fatalf("compact=%t: expected %q, got %v", compact, want, err)
+			}
+		}
+		request(filepath.Join(root, "node0"), "requires the non-signing observer")
+		home := filepath.Join(root, "node4")
+		h, err := (labNetwork{trimObserverWAL: true}).openHome(home)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if h.id.Retention != "" || h.config.TxIndex.Indexer != "kv" {
+			t.Fatal("observer archive policy changed")
+		}
+		request(home, "exclusive QNR2 home lock")
+		if err := h.lock.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Mkdir(filepath.Join(home, "validator"), 0700); err != nil {
+			t.Fatal(err)
+		}
+		request(home, "unexpected observer signer")
 	}
 }

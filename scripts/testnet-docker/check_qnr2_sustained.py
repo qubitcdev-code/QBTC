@@ -2,6 +2,7 @@
 """Reconcile sustained QNR2 receipts after signed verify-sustain replay."""
 
 import argparse
+import base64
 from bisect import bisect_left, bisect_right
 from hashlib import sha256
 from itertools import islice
@@ -12,7 +13,7 @@ import re
 from typing import NamedTuple
 
 from check_qnr2_concurrent import reconcile, timings, transaction
-from check_qnr2_live import digest, require, resources, rows, summary, timestamp
+from check_qnr2_live import digest, require, resources, summary, timestamp
 
 
 RATE = 110
@@ -249,42 +250,27 @@ def performance(receipts, seconds, elapsed):
     return result
 
 
-def check_observations(events, elapsed, pin, started, seconds=LONG_SECONDS, *, validators=None):
-    """Cross-check one continuous host timeline independently of the driver."""
-    budget = BUDGETS[seconds]
-    steps = [e for e in events if e["kind"] != "stats"]
-    require([e["kind"] for e in steps] ==
-            ["ready", "load", "finished", "shutdown"] + ["replica"] * 5 +
-            ["cold_start", "cold_stopped"] + ["cold_replica"] * 5 + ["limits"], "incomplete long run")
-    require(all(math.isfinite(e["elapsed"]) for e in events) and
-            all(a["elapsed"] <= b["elapsed"] for a, b in zip(events, events[1:])), "nonmonotonic observations")
-    ready, load, finished, stopped = steps[:4]
+def check_resource_samples(samples, names, limits):
+    for e in samples:
+        for key in ("data_bytes", "rss_kib", "heights", "log_bytes"):
+            values = e[key]
+            require(len(values) == 5 and all(type(v) is int and v >= 0 for v in values),
+                    "invalid resource observations")
+        require(type(e["free_bytes"]) is int and e["free_bytes"] >= limits["min_free_bytes"] and
+                min(e["data_bytes"]) > 0 and sorted(v.split()[0] for v in e["usage"]) == sorted(names),
+                "incomplete node sample")
+        if "min_available_bytes" in limits:
+            require(type(e["available_bytes"]) is int and e["available_bytes"] >= limits["min_available_bytes"],
+                    "incomplete node sample")
+    resources(samples)
+
+
+def sample_interval(events, steps, elapsed, started, seconds):
+    ready, load, finished = steps[:3]
     limits = steps[-1]
-    if seconds == TWO_HOURS:
-        require(all(type(x) is int for x in (ready["duration"], ready["rate"], load["seconds"], load["rate"])),
-                "invalid long run profile")
-        # Node directory order is independent of canonical voting order.
-        reported = ready.get("validators")
-        require(type(reported) is list and len(reported) == 4 and all(type(key) is str for key in reported)
-                and len(set(reported)) == 4 and set(reported) == validators, "wrong ready validator set")
-    require(ready["duration"] == load["seconds"] == seconds and ready["manifest_sha256"] == pin and
-            ready["policy"] == load["policy"] == "fifo" and ready["rate"] == load["rate"] == RATE and
-            all(re.fullmatch("[0-9a-f]{64}", ready[key]) for key in ("node_sha256", "load_sha256")),
-            "wrong long run profile")
+    require(all(type(e["elapsed"]) in (float, int) and math.isfinite(e["elapsed"]) for e in events) and
+            all(a["elapsed"] <= b["elapsed"] for a, b in zip(events, events[1:])), "nonmonotonic observations")
     require(ready["time"] <= started <= load["time"] <= started + 5, "inconsistent load start")
-    for event in (ready, finished):
-        heights = event["heights"]
-        require(len(heights) == 5 and all(type(h) is int and h >= 2 for h in heights)
-                and max(heights) - min(heights) <= 2, "inconsistent node heights")
-    require(min(finished["heights"]) > max(ready["heights"]), "missing node progress")
-    names = ready["nodes"]
-    require(len(names) == len(set(names)) == 5 and names == stopped["nodes"] ==
-            steps[9]["nodes"] == steps[10]["nodes"], "changed cold restart group")
-    for key, initial, reserve in (("free_bytes", budget.start_free, budget.reserve_free),
-                                  ("available_bytes", budget.start_memory, budget.reserve_memory)):
-        low = limits["min_" + key]
-        require(type(low) is type(ready[key]) is int and ready[key] >= initial and reserve <= low <= ready[key],
-                "inadequate resource reserve")
     observed = finished["elapsed"] - load["elapsed"]
     # The driver starts before the controller notices its marker. Translate
     # that one local offset once. All subsequent boundaries use monotonic time.
@@ -302,16 +288,65 @@ def check_observations(events, elapsed, pin, started, seconds=LONG_SECONDS, *, v
             all(e["phase"] == "running" for e in running), "incomplete resource samples")
     require(active[0]["elapsed"] - start <= 45 and end - active[-1]["elapsed"] <= 45 and
             all(0 < b["elapsed"] - a["elapsed"] <= 45 for a, b in zip(running, running[1:])), "sampling gap")
-    for e in samples:
-        for key in ("data_bytes", "rss_kib", "heights", "log_bytes"):
-            values = e[key]
-            require(len(values) == 5 and all(type(v) is int and v >= 0 for v in values),
-                    "invalid resource observations")
-        require(type(e["free_bytes"]) is type(e["available_bytes"]) is int and
-                e["free_bytes"] >= limits["min_free_bytes"] and e["available_bytes"] >= limits["min_available_bytes"]
-                and min(e["data_bytes"]) > 0
-                and sorted(v.split()[0] for v in e["usage"]) == sorted(names), "incomplete node sample")
-    resources(samples)
+    check_resource_samples(samples, ready["nodes"], limits)
+    return samples, active, start, host
+
+
+def short_observations(events, pin, elapsed, started):
+    """The five-minute audit records disk reserves, including checks between live samples."""
+    steps = [e for e in events if e["kind"] != "stats"]
+    require([e["kind"] for e in steps] ==
+            ["ready", "load", "finished"] + ["replica"] * 5 + ["cold_replica"] * 5 + ["limits"] and
+            events[-1]["kind"] == "limits", "incomplete five-minute resource evidence")
+    ready, load, limits = steps[0], steps[1], steps[-1]
+    require(ready["manifest_sha256"] == pin and ready["policy"] == load["policy"] == "fifo" and
+            all(type(x) is int for x in (ready["rate"], load["rate"], ready["duration"], load["seconds"])) and
+            ready["rate"] == load["rate"] == RATE and ready["duration"] == load["seconds"] == SECONDS,
+            "wrong five-minute resource profile")
+    low = limits["min_free_bytes"]
+    require(type(low) is type(ready["free_bytes"]) is int and ready["free_bytes"] >= 12 << 30 and
+            RESERVE_FREE <= low <= ready["free_bytes"] and "min_available_bytes" not in limits,
+            "inadequate resource reserve")
+    require(len(ready["nodes"]) == len(set(ready["nodes"])) == 5, "incomplete resource samples")
+    _, active, _, host = sample_interval(events, steps, elapsed, started, SECONDS)
+    return dict(samples=len(active), min_free_bytes=low, observed_seconds=host)
+
+
+def check_observations(events, elapsed, pin, started, seconds=LONG_SECONDS, *, validators=None):
+    """Cross-check one continuous host timeline independently of the driver."""
+    budget = BUDGETS[seconds]
+    steps = [e for e in events if e["kind"] != "stats"]
+    require([e["kind"] for e in steps] ==
+            ["ready", "load", "finished", "shutdown"] + ["replica"] * 5 +
+            ["cold_start", "cold_stopped"] + ["cold_replica"] * 5 + ["limits"], "incomplete long run")
+    ready, load, finished, stopped = steps[:4]
+    limits = steps[-1]
+    if seconds == TWO_HOURS or ready.get("trim_observer_wal") is True:
+        require(all(type(x) is int for x in (ready["duration"], ready["rate"], load["seconds"], load["rate"])),
+                "invalid long run profile")
+    if seconds == TWO_HOURS:
+        # Node directory order is independent of canonical voting order.
+        reported = ready.get("validators")
+        require(type(reported) is list and len(reported) == 4 and all(type(key) is str for key in reported)
+                and len(set(reported)) == 4 and set(reported) == validators, "wrong ready validator set")
+    require(ready["duration"] == load["seconds"] == seconds and ready["manifest_sha256"] == pin and
+            ready["policy"] == load["policy"] == "fifo" and ready["rate"] == load["rate"] == RATE and
+            all(re.fullmatch("[0-9a-f]{64}", ready[key]) for key in ("node_sha256", "load_sha256")),
+            "wrong long run profile")
+    for event in (ready, finished):
+        heights = event["heights"]
+        require(len(heights) == 5 and all(type(h) is int and h >= 2 for h in heights)
+                and max(heights) - min(heights) <= 2, "inconsistent node heights")
+    require(min(finished["heights"]) > max(ready["heights"]), "missing node progress")
+    names = ready["nodes"]
+    require(len(names) == len(set(names)) == 5 and names == stopped["nodes"] ==
+            steps[9]["nodes"] == steps[10]["nodes"], "changed cold restart group")
+    for key, initial, reserve in (("free_bytes", budget.start_free, budget.reserve_free),
+                                  ("available_bytes", budget.start_memory, budget.reserve_memory)):
+        low = limits["min_" + key]
+        require(type(low) is type(ready[key]) is int and ready[key] >= initial and reserve <= low <= ready[key],
+                "inadequate resource reserve")
+    samples, active, start, host = sample_interval(events, steps, elapsed, started, seconds)
     result = dict(samples=len(active), min_free_bytes=limits["min_free_bytes"],
                   min_available_bytes=limits["min_available_bytes"], observed_seconds=host)
     if seconds == TWO_HOURS:
@@ -319,14 +354,29 @@ def check_observations(events, elapsed, pin, started, seconds=LONG_SECONDS, *, v
     return result
 
 
-def check_inventory(directory, result, *, long_run=False, block_rows=rows):
+def check_archive(item, summary, expected, first_hash):
+    proof = item.get("tx_search")
+    require(type(proof) is dict and type(proof.get("count")) is int and proof["count"] > 0 and
+            proof == expected and item["hashes"][0] == first_hash, "wrong observer search or first block")
+    summary.update(tx_search=proof, first_block_hash=first_hash)
+
+
+def check_inventory(directory, result, *, long_run=False, block_rows=bounded_rows, trim_observer_wal=False):
     from qnr2_retention import check_overlap, validate_store
     stores = json.loads((directory / "compact.json").read_text(), object_pairs_hook=unique)
     events = list(bounded_rows(directory / "events.jsonl"))
     replicas = [e for e in events if e["kind"] == "replica"]
     require(events[0]["kind"] == "ready" and events[0]["compact_validators"] is True and
             len(stores) == len(replicas) == 5, "incomplete compact profile")
-    signed = [item["Commit"]["block_id"]["hash"].lower() for item in block_rows(directory / "blocks.jsonl")]
+    signed, search, transfers = [], sha256(), 0
+    for h, item in enumerate(block_rows(directory / "blocks.jsonl"), 1):
+        signed.append(item["Commit"]["block_id"]["hash"].lower())
+        if trim_observer_wal:
+            # Reproduce observer-history from the signed bodies, in block order.
+            for i, tx in enumerate(item["Block"]["data"]["txs"] or []):
+                search.update(h.to_bytes(8, "big") + i.to_bytes(4, "big"))
+                search.update(sha256(base64.b64decode(tx, validate=True)).digest())
+                transfers += 1
     next_block = json.loads((directory / "node4.json").read_text(), object_pairs_hook=unique)["Commit"]
     require(len(signed) == result["height"] and int(next_block["height"]) == len(signed)+1,
             "wrong inventory checkpoint")
@@ -334,7 +384,12 @@ def check_inventory(directory, result, *, long_run=False, block_rows=rows):
     checked = []
     for i, (item, event) in enumerate(zip(stores, replicas)):
         store = validate_store(item, signed, i == 4)
-        require(event["node"] == i and event["result"] ==
+        if trim_observer_wal and i == 4:
+            require(transfers == result["confirmed"], "wrong observer search count")
+            check_archive(item, store, dict(count=transfers, sha256=search.hexdigest()), signed[0])
+        else:
+            require("tx_search" not in item, "unexpected observer search")
+        require(type(event["node"]) is int and event["node"] == i and event["result"] ==
                 f"durable={store['tip']} verified={result['height']} root={result['app_hash']}",
                 "wrong replica for inventory")
         checked.append(store)
@@ -349,7 +404,7 @@ def check_inventory(directory, result, *, long_run=False, block_rows=rows):
     return checked
 
 
-def check_cold(directory, result, timeout=600, *, two_hours=False):
+def check_cold(directory, result, timeout=600, *, two_hours=False, trim_observer_wal=False):
     from qnr2_retention import check_overlap, validate_store, validate_tail
 
     previous = json.loads((directory / "compact.json").read_text(), object_pairs_hook=unique)
@@ -358,7 +413,9 @@ def check_cold(directory, result, timeout=600, *, two_hours=False):
     events = list(bounded_rows(directory / "events.jsonl"))
     replicas = [e for e in events if e["kind"] == "cold_replica"]
     elapsed = record["elapsed_ns"]
-    require(events[0].get("cold_restart") is True and len(tails) == 4 and
+    require(events[0].get("cold_restart") is True and
+            events[0].get("trim_observer_wal", False) is trim_observer_wal and
+            len(tails) == (5 if trim_observer_wal else 4) and
             len(stores) == len(replicas) == len(heights) == 5, "incomplete cold inventory")
     target = max(s["tip"] for s in previous) + 3
     require(type(elapsed) is int and 0 < elapsed <= timeout * 10**9 and
@@ -382,29 +439,59 @@ def check_cold(directory, result, timeout=600, *, two_hours=False):
             require(type(item["tip"]) is int and item["tip"] >= len(anchor), "invalid cold tip")
             reference = stores[4]["hashes"][:item["tip"]]
         store = validate_store(item, reference, i == 4)
-        require(store["tip"] >= heights[i] and event["node"] == i and event["result"] ==
+        require(store["tip"] >= heights[i] and type(event["node"]) is int and event["node"] == i and event["result"] ==
                 f"durable={store['tip']} verified={result['height']} root={result['app_hash']}",
                 "wrong reopened ledger")
-        if i < 4:
+        if i == 4 and trim_observer_wal:
+            original = result["stores"][4]
+            check_archive(item, store, original["tx_search"], original["first_block_hash"])
+        else:
+            require("tx_search" not in item, "unexpected observer search")
+        if i < 4 or trim_observer_wal:
+            if trim_observer_wal:
+                require(type(tails[i].get("node")) is int and tails[i]["node"] == i, "wrong WAL inventory node")
             removed = validate_tail(tails[i])
+            if trim_observer_wal:
+                # CometBFT v0.40.1 rotates heads at 10 MiB. Reject short,
+                # artificially split WAL fixtures in a sustained rehearsal.
+                require(all(n >= 10 << 20 for key in ("before", "after") for n in tails[i][key].values()),
+                        "missing natural WAL rotation")
+                if i == 4:
+                    receipt = tails[i].get("startup")
+                    count = len(tails[i]["before"].keys() - tails[i]["after"].keys())
+                    require(type(receipt) is dict and all(type(v) is int for v in receipt.values()) and
+                            receipt == {"height": previous[i]["tip"], "segments": count},
+                            "wrong observer WAL startup receipt")
+                    store["startup_segments_removed"] = count
+                else:
+                    require("startup" not in tails[i], "unexpected observer WAL startup receipt")
             before = previous[i]["bytes"]["cs.wal"]
             after = store["bytes"]["cs.wal"]
             require(removed <= sum(tails[i]["before"].values()) <= before and
                     sum(tails[i]["after"].values()) <= after < before, "invalid WAL reduction")
             store.update(sealed_bytes_removed=removed, wal_bytes_saved=before-after)
+            if trim_observer_wal:
+                # Include both stopped inventories in the published summary,
+                # including hashes of the prefix absent after the restart.
+                encoded = json.dumps(tails[i], sort_keys=True, separators=(",", ":")).encode("ascii")
+                store["wal_inventory_sha256"] = sha256(encoded).hexdigest()
         summary.append(store)
     check_overlap(previous + stores)
     return dict(elapsed_ns=elapsed, heights=heights, stores=summary)
 
 
-def check_index_profile(events, bench, resident_index, cold, report=None, *, packed_journal=False):
+def check_index_profile(events, bench, resident_index, cold, report=None, *, packed_journal=False,
+                        trim_observer_wal=False):
     """The live driver records its actual index. The controller checks each reopened store."""
     require(bench.get("resident_index", False) is resident_index, "wrong live replay index")
     require("packed_journal" not in bench, "the live replay requires a plain journal")
+    require("trim_observer_wal" not in bench, "unexpected observer WAL option on the live driver")
     selected = [e for e in events if e["kind"] in ("ready", "load", "replica", "cold_replica")]
     require(all(e.get("resident_index", False) is resident_index for e in selected), "wrong replica index profile")
     require(all(e.get("packed_journal", False) is packed_journal for e in selected), "wrong replica journal profile")
-    if resident_index or packed_journal:
+    require(all(e.get("trim_observer_wal", False) is trim_observer_wal for e in selected),
+            "wrong observer WAL profile")
+    if resident_index or packed_journal or trim_observer_wal:
         replicas = ["replica"] * 5 + (["cold_replica"] * 5 if cold else [])
         require([e["kind"] for e in selected] == ["ready", "load", *replicas] and
                 all(type(e["node"]) is int and e["node"] == i % 5 for i, e in enumerate(selected[2:])),
@@ -415,7 +502,13 @@ def check_index_profile(events, bench, resident_index, cold, report=None, *, pac
                     "wrong replica checkpoint")
 
 
-def check_index_publication(directory, resident_index, *, packed_journal=False):
+def check_index_publication(directory, resident_index, *, packed_journal=False, trim_observer_wal=False,
+                            result=None, manifest_pin=None):
+    if trim_observer_wal:
+        require(result is not None and result.get("trim_observer_wal") is True and
+                result.get("resident_index", False) is resident_index and
+                result.get("packed_journal", False) is packed_journal, "wrong publication profile")
+        return check_publication(directory, manifest_pin, result, seconds=result.get("window_seconds"))
     for name in ("summary.json", "resources.json"):
         path = directory / name
         if resident_index or packed_journal or path.exists():
@@ -423,6 +516,8 @@ def check_index_publication(directory, resident_index, *, packed_journal=False):
             publication = json.loads(path.read_text(), object_pairs_hook=unique)
             require(publication.get("resident_index", False) is resident_index, f"wrong index profile in {name}")
             require(publication.get("packed_journal", False) is packed_journal, f"wrong journal profile in {name}")
+            require(publication.get("trim_observer_wal", False) is trim_observer_wal,
+                    f"wrong observer WAL profile in {name}")
 
 
 def check_charges(seconds, result):
@@ -431,8 +526,9 @@ def check_charges(seconds, result):
 
 
 def check(directory, seconds, compact=False, cold=False, *, include_diagnostics=False, manifest_pin=None,
-          resident_index=False, packed_journal=False):
+          resident_index=False, packed_journal=False, trim_observer_wal=False):
     require(not cold or compact, "cold recovery requires compact validators")
+    require(not trim_observer_wal or cold, "observer WAL trimming requires cold recovery")
     require(not include_diagnostics or seconds in LONG_RUNS, "diagnostics require the long run")
     events = directory / "events.jsonl"
     require(seconds in (30, *FULL_RUNS), "unexpected sustained duration")
@@ -452,7 +548,8 @@ def check(directory, seconds, compact=False, cold=False, *, include_diagnostics=
                 ready.get("cold_restart", False) is cold, "storage profile mismatch")
     bench = json.loads((directory / "benchmark.json").read_text(), object_pairs_hook=unique)
     report = json.loads((directory / "report.json").read_text(), object_pairs_hook=unique)
-    check_index_profile(timeline, bench, resident_index, cold, report, packed_journal=packed_journal)
+    check_index_profile(timeline, bench, resident_index, cold, report, packed_journal=packed_journal,
+                        trim_observer_wal=trim_observer_wal)
     require(type(bench["rate"]) is int and bench["rate"] == RATE and
             type(bench["seconds"]) is int and bench["seconds"] == seconds, "wrong sustained profile")
     # Reject extra records without reading an unbounded receipt stream.
@@ -465,11 +562,17 @@ def check(directory, seconds, compact=False, cold=False, *, include_diagnostics=
         result["resident_index"] = True
     if packed_journal:
         result["packed_journal"] = True
+    if trim_observer_wal:
+        result["trim_observer_wal"] = True
     if seconds in LONG_RUNS:
         pin = manifest_pin if seconds == TWO_HOURS else sha256((directory / "manifest.bin").read_bytes()).hexdigest()
         started = timestamp((directory / "started").read_text().strip())
         result["observations"] = check_observations(timeline, elapsed, pin, started, seconds,
                                                     validators=validators)
+    elif trim_observer_wal:
+        pin = sha256((directory / "manifest.bin").read_bytes()).hexdigest()
+        started = timestamp((directory / "started").read_text().strip())
+        result["observations"] = short_observations(timeline, pin, elapsed, started)
     result = reconcile(directory, receipts, LANES, Lanes().spend, result, block_rows=bounded_rows)
     if seconds in LONG_RUNS:
         check_charges(seconds, result)
@@ -477,33 +580,47 @@ def check(directory, seconds, compact=False, cold=False, *, include_diagnostics=
                       credited_atoms_by_slot=report["fees"])
     if compact:
         require(seconds in FULL_RUNS, "compact storage needs a full sustained run")
-        result["stores"] = check_inventory(directory, result, long_run=seconds in LONG_RUNS, block_rows=bounded_rows)
+        result["stores"] = check_inventory(directory, result, long_run=seconds in LONG_RUNS,
+                                           trim_observer_wal=trim_observer_wal)
         if cold:
             timeout = BUDGETS[seconds].cold_seconds if seconds in LONG_RUNS else 600
-            result["cold"] = check_cold(directory, result, timeout, two_hours=seconds == TWO_HOURS)
+            result["cold"] = check_cold(directory, result, timeout, two_hours=seconds == TWO_HOURS,
+                                        trim_observer_wal=trim_observer_wal)
     if include_diagnostics:
         result["diagnostics"] = diagnostics(receipts, seconds)
     return result
 
 
-def check_publication(directory, pin, result):
-    """The standalone two-hour check also reproduces both final summaries."""
+def check_publication(directory, pin, result, *, seconds=TWO_HOURS):
+    """Reproduce both publications from replay, samples and the final reserve observations."""
     from qnr2_concurrent import summarize
 
-    def recorded(name):
+    def matches(name, expected):
         path = directory / name
         require(path.is_file() and 0 < path.stat().st_size <= 16 << 20, f"missing or oversized {name}")
-        return json.loads(path.read_text(), object_pairs_hook=unique)
+        recorded = json.loads(path.read_text(), object_pairs_hook=unique)
+        if result.get("trim_observer_wal") is True:
+            # Numeric equality alone accepts booleans and floating-point byte counts.
+            return json.dumps(recorded, sort_keys=True, allow_nan=False) == json.dumps(
+                expected, sort_keys=True, allow_nan=False)
+        return recorded == expected
 
-    require(recorded("summary.json") == {k: v for k, v in result.items() if k != "diagnostics"},
+    require(matches("summary.json", {k: v for k, v in result.items() if k != "diagnostics"}),
             "changed run summary")
+    require(type(seconds) is int and seconds in FULL_RUNS, "wrong publication duration")
+    if seconds == TWO_HOURS:
+        require(isinstance(pin, str) and re.fullmatch("[0-9a-f]{64}", pin), "invalid external manifest pin")
+    else:
+        require(pin is None, "unexpected external manifest pin")
+        pin = sha256((directory / "manifest.bin").read_bytes()).hexdigest()
     samples = [e for e in bounded_rows(directory / "events.jsonl") if e["kind"] == "stats"]
-    profile = {key: True for key in ("resident_index", "packed_journal") if result.get(key) is True}
-    require(recorded("resources.json") == dict(
-        rate=RATE, seconds=TWO_HOURS, policy="fifo", manifest_sha256=pin,
-        height=result["height"], app_hash=result["app_hash"], resources=summarize(samples),
-        min_free_bytes=result["observations"]["min_free_bytes"],
-        min_available_bytes=result["observations"]["min_available_bytes"], **profile), "changed resource report")
+    profile = {key: True for key in ("resident_index", "packed_journal", "trim_observer_wal") if result.get(key) is True}
+    expected = dict(rate=RATE, seconds=seconds, policy="fifo", manifest_sha256=pin,
+                    height=result["height"], app_hash=result["app_hash"], resources=summarize(samples),
+                    min_free_bytes=result["observations"]["min_free_bytes"], **profile)
+    if seconds in LONG_RUNS:
+        expected["min_available_bytes"] = result["observations"]["min_available_bytes"]
+    require(matches("resources.json", expected), "changed resource report")
 
 
 def main():
@@ -514,9 +631,13 @@ def main():
     parser.add_argument("--resident-index", action="store_true", help="require a resident live index")
     parser.add_argument("--packed-journal", action="store_true", help="require packed journals on all five replicas")
     parser.add_argument("--cold-restart", action="store_true")
+    parser.add_argument("--trim-observer-wal", action="store_true",
+                        help="require observer WAL reclamation and complete transaction search evidence")
     parser.add_argument("--diagnostics", action="store_true", help="report short windows and five-minute latency trends")
     parser.add_argument("directory", type=Path)
     args = parser.parse_args()
+    if args.trim_observer_wal and not args.cold_restart:
+        parser.error("--trim-observer-wal requires --cold-restart")
     if args.diagnostics and args.seconds not in LONG_RUNS:
         parser.error("--diagnostics requires --seconds 1800 or 7200")
     if args.seconds == TWO_HOURS and args.manifest_pin is None:
@@ -530,9 +651,11 @@ def main():
         require(status == {"outcome": "passed"}, "incomplete benchmark")
     result = check(args.directory, args.seconds, args.compact_validators, args.cold_restart,
                    include_diagnostics=args.diagnostics, manifest_pin=args.manifest_pin,
-                   resident_index=args.resident_index, packed_journal=args.packed_journal)
-    check_index_publication(args.directory, args.resident_index, packed_journal=args.packed_journal)
-    if args.seconds == TWO_HOURS:
+                   resident_index=args.resident_index, packed_journal=args.packed_journal,
+                   trim_observer_wal=args.trim_observer_wal)
+    check_index_publication(args.directory, args.resident_index, packed_journal=args.packed_journal,
+                            trim_observer_wal=args.trim_observer_wal, result=result, manifest_pin=args.manifest_pin)
+    if args.seconds == TWO_HOURS and not args.trim_observer_wal:
         check_publication(args.directory, args.manifest_pin, result)
     print(json.dumps(result, indent=2))
 

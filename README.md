@@ -183,6 +183,7 @@ Use the [18-decimal acceptance instructions](docs/testing/devnet-v2-precision.md
 Use [fresh QNR2 homes](docs/testing/qnr2-node.md) on one private host. The lab runs four equal validators and one non-signing observer. It has a separate manifest and state format. Keep the existing wire v2 testnet and its keys separate.
 
 - [Bound recent validator history](docs/testing/qnr2-retention.md) and verify recovery after downtime beyond the retained window. Preserve the archive and plan capacity for the remaining ledger history.
+- [Reclaim sealed observer WAL segments](docs/testing/qnr2-sustained.md#observer-wal-rehearsal) at restart. Verify the retained recovery suffix, every archived block and both transaction lookups.
 - [Check which retained heights fit a portable snapshot](docs/testing/qnr2-snapshot-window.md) on a stopped home. The newest block with a signed successor can exceed a limit even when earlier heights still fit.
 - [Export a paged snapshot](docs/testing/qnr2-paged-snapshot.md) with `--paged` for a larger permanent ID budget. Upgrade readers first. Default exports still use v1 or v2.
 - [Export and restore application snapshots](docs/testing/qnr2-snapshot.md) with a signed successor and a bounded local replay. [Inspect a snapshot offline](docs/testing/qnr2-inspection.md) to verify its state and measure unused bytes and live coin slots. Keep signer state and the archival journal separate.

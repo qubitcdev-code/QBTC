@@ -273,6 +273,58 @@ The minimum free space covers the entire experiment, including recovery.
 The checker requires both flags for evidence marked as a cold run.
 Do not use this operation for live maintenance on a shared network.
 
+## Observer WAL rehearsal
+
+[Issue 242](https://github.com/qubitcdev-code/QBTC/issues/242) adds
+`--trim-observer-wal` to the compact cold run. Use the Linux binaries and
+fresh private directory from the setup above. Keep the original manifest
+digest separately when the controller prints it. This five-minute pilot
+uses a new internal bridge. The checker requires at least 30 active
+resource samples across the five-minute offer window, with at most 45
+seconds between samples. It verifies their timing against the driver.
+
+```sh
+python3 -B qnr2_concurrent.py --node ./node --load ./load --sustain \
+  --seconds 300 --compact-validators --cold-restart --resident-index \
+  --packed-journal --trim-observer-wal --evidence ./archive-300
+./load verify-sustain ./archive-300 300
+python3 -B check_qnr2_sustained.py --seconds 300 --compact-validators \
+  --cold-restart --resident-index --packed-journal --trim-observer-wal ./archive-300
+```
+
+For 30 minutes replace 300 with 1800 throughout. The [two-hour
+profile](qnr2-two-hour.md) also requires its independent manifest pin.
+The resident index and packed journal flags are optional. Repeat all
+selected flags on the Python checker. On an interrupted long run pass
+`--trim-observer-wal` to `inspect_qnr2_interruption.py` as well. That
+diagnostic records the request only.
+
+The controller passes the [startup flag](../protocol/qnr2-retention.md#optional-observer-maintenance)
+only to the observer. It has no effect at genesis. At shutdown hash all
+five sets of numbered segments. Require a natural rotation (at least
+10 MiB per sealed file), a removed contiguous prefix, an unchanged
+recovery suffix and a drop in allocated WAL bytes on each node. Match
+the observer's startup receipt to its previous durable height and the
+exact number of removed files. A size reduction from ordinary engine
+rotation alone fails this check. Keep the first stopped and restarted
+allocations separate from live peaks and from sealed file lengths.
+
+Run `/load observer-history /data` against the stopped observer's
+read-only data directory on each side of the restart. Check body parts,
+their stored inclusion proofs, the absence of orphaned parts,
+header metadata and hashes by height from block one. Check the block
+hash index and query each height through CometBFT's transaction index.
+Look up every transaction again by its hash. Both paths must return the
+original bytes and position and an empty success result. In block order,
+hash the concatenation of the eight-byte height, four-byte zero-based
+position (both big-endian) and 32-byte SHA-256 of each transaction.
+Empty blocks contribute no bytes. The Python checker recomputes this
+digest from the signed history and requires the same total and digest
+after recovery. It also reproduces the published storage and resource
+reports. The local WAL receipts and index observations are not signed
+consensus commitments. Archive growth and startup replay still require
+disk and time budgets.
+
 ## Initial measurements at 500 ms
 
 The initial profile was measured in two independent five-minute runs on a
