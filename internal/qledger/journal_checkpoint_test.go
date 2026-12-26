@@ -48,27 +48,21 @@ func TestJournalCheckpoint(t *testing.T) {
 	appMust(t, err)
 
 	for _, tc := range []struct {
-		name                      string
-		resident, packed, reverse bool
+		name    string
+		mode    openMode
+		reverse bool
 	}{
-		{"disk", false, false, false},
-		{"resident", true, false, false},
-		{"packed", false, true, false},
-		{"resident-packed", true, true, false},
-		{"reversed", true, true, true},
+		{"disk", openOrCreate, false},
+		{"resident", createResident, false},
+		{"packed", createPacked, false},
+		{"resident-packed", createPackedResident, false},
+		{"reversed", createPackedResident, true},
+		{"height", createHeightJournal, false},
+		{"height reversed", createHeightJournal, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "ledger.db")
-			var db *Store
-			var err error
-			switch {
-			case tc.packed:
-				db, err = CreatePacked(path, m, tc.resident)
-			case tc.resident:
-				db, err = CreateResident(path, m)
-			default:
-				db, err = Open(path, m)
-			}
+			db, err := openStore(path, m, utxo.Hash{}, tc.mode)
 			appMust(t, err)
 			defer db.Close()
 			b := first
@@ -78,7 +72,7 @@ func TestJournalCheckpoint(t *testing.T) {
 				b.Transactions = [][]byte{txs[1], txs[0]}
 			}
 			applyLedger(t, db, b)
-			if tc.packed && (len(db.tip.encoded) == 0 || db.tip.encoded[0] != rowS2) {
+			if tc.mode.packed() && (len(db.tip.encoded) == 0 || db.tip.encoded[0] != rowS2) {
 				t.Fatal("expected compressed transfers")
 			}
 			applyLedger(t, db, second)

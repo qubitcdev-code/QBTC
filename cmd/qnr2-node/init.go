@@ -170,9 +170,20 @@ func initialize(root string, port, grants int, compact bool) (string, error) {
 	return initializeStorage(root, port, grants, compact, false, false)
 }
 
+type storageProfile struct {
+	resident, packed, heightJournal bool
+}
+
+func initializeStorage(root string, port, grants int, compact, resident, packed bool) (string, error) {
+	return initializeProfile(root, port, grants, compact, storageProfile{resident: resident, packed: packed})
+}
+
 // Creation is exclusive. A failed attempt is never resumed or overwritten.
 // Database markers select the index and journal on every subsequent open.
-func initializeStorage(root string, port, grants int, compact, resident, packed bool) (string, error) {
+func initializeProfile(root string, port, grants int, compact bool, profile storageProfile) (string, error) {
+	if profile.heightJournal && (!profile.resident || !profile.packed) {
+		return "", errors.New("--height-journal requires --resident-index and --packed-journal")
+	}
 	if root == "" || port < 1024 || port > 65526 {
 		return "", errors.New("init requires a new root and port base 1024..65526")
 	}
@@ -243,11 +254,13 @@ func initializeStorage(root string, port, grants int, compact, resident, packed 
 	}
 
 	create := qledger.Open
-	if packed {
+	if profile.heightJournal {
+		create = qledger.CreateHeightJournal
+	} else if profile.packed {
 		create = func(path string, m []byte) (*qledger.Store, error) {
-			return qledger.CreatePacked(path, m, resident)
+			return qledger.CreatePacked(path, m, profile.resident)
 		}
-	} else if resident {
+	} else if profile.resident {
 		create = qledger.CreateResident
 	}
 	for _, home := range homes {
@@ -262,7 +275,7 @@ func initializeStorage(root string, port, grants int, compact, resident, packed 
 		if err != nil {
 			return "", err
 		}
-		if ledger.ResidentIndex() != resident || ledger.PackedJournal() != packed {
+		if ledger.ResidentIndex() != profile.resident || ledger.PackedJournal() != profile.packed || ledger.HeightJournal() != profile.heightJournal {
 			return "", errors.Join(errors.New("unexpected ledger storage profile"), ledger.Close())
 		}
 		if err = ledger.Close(); err != nil {

@@ -131,17 +131,17 @@ func TestLiveEvidence(t *testing.T) {
 	// The driver and independent replay compute the correct root but
 	// neither records the ABCI decisions required of a durable replica.
 	for _, tc := range []struct {
-		mode, replica, wrong string
+		mode, replica string
 	}{
-		{"sustain", "replica", "replica-resident"},
-		{"sustain-resident", "replica-resident", "replica"},
-		{"verify-sustain", "replica", "replica-resident"},
+		{"sustain", "replica"},
+		{"sustain-resident", "replica-resident"},
+		{"verify-sustain", "replica"},
 	} {
 		t.Run(tc.mode, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "state.db")
 			store, err := openReplay(tc.mode, path, m)
 			must(t, err)
-			if store.ResidentIndex() != (tc.mode == "sustain-resident") || store.PackedJournal() {
+			if store.ResidentIndex() != (tc.mode == "sustain-resident") || store.PackedJournal() || store.HeightJournal() {
 				t.Fatal("wrong replay storage profile")
 			}
 			live := replay{doc: doc, db: store, results: sm.TxResultsHash(nil)}
@@ -154,10 +154,13 @@ func TestLiveEvidence(t *testing.T) {
 			if run([]string{tc.replica, dir, path}) == nil {
 				t.Fatal("accepted a pure replay store without ABCI decisions")
 			}
-			if tc.mode != "verify-sustain" {
-				checkABCIReplica(t, dir, m, doc, blocks, bound, tc.replica, tc.wrong, tc.replica+"-packed")
-				checkABCIReplica(t, dir, m, doc, blocks, bound, tc.replica+"-packed", tc.replica, tc.wrong+"-packed")
-			}
+		})
+	}
+	// All layouts have identical signed checkpoints. The durable marker
+	// must still match the requested profile for both report formats.
+	for _, mode := range replicaProfiles {
+		t.Run(mode, func(t *testing.T) {
+			checkABCIReplica(t, dir, m, doc, blocks, bound, mode)
 		})
 	}
 	write("report.json", []byte("{}"))
@@ -183,7 +186,23 @@ func TestLiveEvidence(t *testing.T) {
 	}
 }
 
-func checkABCIReplica(t *testing.T, dir string, manifest []byte, doc *types.GenesisDoc, blocks []*types.Block, bound []byte, mode string, wrong ...string) {
+var replicaProfiles = [...]string{
+	"replica", "replica-resident", "replica-packed", "replica-resident-packed", "replica-resident-packed-height",
+}
+
+func checkReplicaModes(t *testing.T, dir, path, mode, suffix string) {
+	t.Helper()
+	for _, other := range replicaProfiles {
+		err := run([]string{other + suffix, dir, path})
+		if other == mode {
+			must(t, err)
+		} else if err == nil || !strings.Contains(err.Error(), "unexpected replica storage profile") {
+			t.Fatalf("expected storage mismatch for %s on %s, got %v", other+suffix, mode, err)
+		}
+	}
+}
+
+func checkABCIReplica(t *testing.T, dir string, manifest []byte, doc *types.GenesisDoc, blocks []*types.Block, bound []byte, mode string) {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "replica.db")
 	if run([]string{mode, dir, path}) == nil {
@@ -192,7 +211,11 @@ func checkABCIReplica(t *testing.T, dir string, manifest []byte, doc *types.Gene
 	if _, err := os.Stat(path); !os.IsNotExist(err) {
 		t.Fatal("replica audit created a ledger", err)
 	}
-	if strings.HasSuffix(mode, "-packed") {
+	if mode == "replica-resident-packed-height" {
+		db, err := qledger.CreateHeightJournal(path, manifest)
+		must(t, err)
+		must(t, db.Close())
+	} else if strings.HasSuffix(mode, "-packed") {
 		db, err := qledger.CreatePacked(path, manifest, mode == "replica-resident-packed")
 		must(t, err)
 		must(t, db.Close())
@@ -232,14 +255,12 @@ func checkABCIReplica(t *testing.T, dir string, manifest []byte, doc *types.Gene
 		}
 	}
 	must(t, app.Close())
-	must(t, run([]string{mode, dir, path}))
-	for _, other := range wrong {
-		if run([]string{other, dir, path}) == nil {
-			t.Fatal("accepted the wrong durable profile", other)
-		}
-	}
+	checkReplicaModes(t, dir, path, mode, "")
 	if mode == "replica" && run([]string{mode, dir, path, strings.Repeat("0", 64)}) == nil {
 		t.Fatal("accepted an explicit zero snapshot pin")
+	}
+	if mode != "replica" && run([]string{mode, dir, path, strings.Repeat("f", 64)}) == nil {
+		t.Fatal("accepted a snapshot pin for an incompatible physical layout")
 	}
 	checkOrderedReceipt(t, dir, path, mode, bound)
 }

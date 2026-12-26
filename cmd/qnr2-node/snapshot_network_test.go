@@ -18,10 +18,22 @@ import (
 	"github.com/qubitcdev-code/QBTC/internal/qledger"
 )
 
+func checkReplicaProfile(t *testing.T, path string, manifest []byte, pin [32]byte, want storageProfile) {
+	t.Helper()
+	s, err := qledger.OpenReplica(path, manifest, pin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := storageProfile{s.ResidentIndex(), s.PackedJournal(), s.HeightJournal()}
+	if err := s.Close(); err != nil || got != want {
+		t.Fatalf("storage %s: got %+v, want %+v, close=%v", path, got, want, err)
+	}
+}
+
 // The stopped observer and compact validator may have different tips.
 // Compare the same signed execution across nodes and the exact local tip
 // against the validator's original full application journal.
-func recoverCompact(t *testing.T, bin, wallet, root string, manifest []byte, next *types.SignedHeader, resident, packed bool) string {
+func recoverCompact(t *testing.T, bin, wallet, root string, manifest []byte, next *types.SignedHeader, profile storageProfile) string {
 	t.Helper()
 	h := next.Height - 1
 	read := func(path string) []byte {
@@ -37,19 +49,8 @@ func recoverCompact(t *testing.T, bin, wallet, root string, manifest []byte, nex
 	compact, archive := filepath.Join(root, "node3"), filepath.Join(root, "node4")
 	db, pos := filepath.Join(compact, "data", "qnr2.db"), filepath.Join(compact, "validator", "state.json")
 	original, signer := read(db), read(pos)
-	checkProfile := func(path string, pin [32]byte, wantResident, wantPacked bool) {
-		t.Helper()
-		s, err := qledger.OpenReplica(path, manifest, pin)
-		if err != nil {
-			t.Fatal(err)
-		}
-		r, p := s.ResidentIndex(), s.PackedJournal()
-		if err := s.Close(); err != nil || r != wantResident || p != wantPacked {
-			t.Fatalf("storage: resident=%t, packed=%t, expected %t/%t, close=%v", r, p, wantResident, wantPacked, err)
-		}
-	}
-	checkProfile(db, [32]byte{}, resident, packed)
-	checkProfile(filepath.Join(archive, "data", "qnr2.db"), [32]byte{}, resident, packed)
+	checkReplicaProfile(t, db, manifest, [32]byte{}, profile)
+	checkReplicaProfile(t, filepath.Join(archive, "data", "qnr2.db"), manifest, [32]byte{}, profile)
 	call := func(valid bool, mode, home, name string, height int64, extra ...string) snapshotReport {
 		t.Helper()
 		args := []string{mode, "--experimental", "--home", home, "--manifest-pin", fmt.Sprintf("%x", sha256.Sum256(manifest)), "--file", name, "--height", strconv.FormatInt(height, 10)}
@@ -82,7 +83,7 @@ func recoverCompact(t *testing.T, bin, wallet, root string, manifest []byte, nex
 	}
 	call(false, "restore", compact, damaged, h, "--snapshot-pin", pin)
 	candidate := call(true, "restore", compact, file, h, "--snapshot-pin", pin)
-	checkProfile(filepath.Join(compact, "data", "qnr2-"+pin+".db"), sha256.Sum256(read(file)), false, false)
+	checkReplicaProfile(t, filepath.Join(compact, "data", "qnr2-"+pin+".db"), manifest, sha256.Sum256(read(file)), storageProfile{})
 	call(false, "restore", compact, file, h, "--snapshot-pin", pin)
 	if source.Root != candidate.Root || source.Results != candidate.Results || source.Chain != candidate.Chain {
 		t.Fatal("cross-node snapshot mismatch")
@@ -130,7 +131,7 @@ func recoverCompact(t *testing.T, bin, wallet, root string, manifest []byte, nex
 	paged := call(true, "snapshot", archive, pagedFile, h, "--paged")
 	checkWindow(archive, 3, []snapshotReport{paged}, "--paged")
 	restored := call(true, "restore", compact, pagedFile, h, "--snapshot-pin", paged.SHA)
-	checkProfile(filepath.Join(compact, "data", "qnr2-"+paged.SHA+".db"), sha256.Sum256(read(pagedFile)), false, false)
+	checkReplicaProfile(t, filepath.Join(compact, "data", "qnr2-"+paged.SHA+".db"), manifest, sha256.Sum256(read(pagedFile)), storageProfile{})
 	repeated := call(true, "snapshot", compact, pagedFile+".again", h, "--paged", "--source-pin", paged.SHA)
 	back := call(true, "snapshot", compact, pagedFile+".legacy", h+1, "--source-pin", paged.SHA)
 	if paged.SHA == pin || repeated.SHA != paged.SHA || !equalTip(candidate, restored) || back.SHA != reference.SHA {

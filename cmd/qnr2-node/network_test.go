@@ -50,22 +50,26 @@ func reservePorts(t *testing.T) (int, func()) {
 }
 
 func TestLiveQNR2Restart(t *testing.T) {
-	testLiveQNR2Restart(t, false, false, false)
+	testLiveQNR2Restart(t, false, storageProfile{})
 }
 
 func TestCompactQNR2Restart(t *testing.T) {
-	testLiveQNR2Restart(t, true, false, false)
+	testLiveQNR2Restart(t, true, storageProfile{})
 }
 
 func TestResidentQNR2Restart(t *testing.T) {
-	testLiveQNR2Restart(t, true, true, false)
+	testLiveQNR2Restart(t, true, storageProfile{resident: true})
 }
 
 func TestPackedQNR2Restart(t *testing.T) {
-	testLiveQNR2Restart(t, true, true, true)
+	testLiveQNR2Restart(t, true, storageProfile{resident: true, packed: true})
 }
 
-func testLiveQNR2Restart(t *testing.T, compact, resident, packed bool) {
+func TestHeightJournalQNR2Restart(t *testing.T) {
+	testLiveQNR2Restart(t, true, storageProfile{resident: true, packed: true, heightJournal: true})
+}
+
+func testLiveQNR2Restart(t *testing.T, compact bool, profile storageProfile) {
 	if testing.Short() {
 		t.Skip("starts five local nodes")
 	}
@@ -81,7 +85,7 @@ func testLiveQNR2Restart(t *testing.T, compact, resident, packed bool) {
 		}
 	}
 	base, release := reservePorts(t)
-	if _, err := initializeStorage(root, base, 1, compact, resident, packed); err != nil {
+	if _, err := initializeProfile(root, base, 1, compact, profile); err != nil {
 		t.Fatal(err)
 	}
 	raw, err := os.ReadFile(filepath.Join(root, "coordinator", "genesis.json"))
@@ -232,7 +236,7 @@ func testLiveQNR2Restart(t *testing.T, compact, resident, packed bool) {
 		}
 		stop(3)
 		stop(4)
-		recovered = recoverCompact(t, binary, wallet, root, manifest, &signed.SignedHeader, resident, packed)
+		recovered = recoverCompact(t, binary, wallet, root, manifest, &signed.SignedHeader, profile)
 		start(4)
 		start(3)
 		h = wait(h + 4)
@@ -257,6 +261,15 @@ func testLiveQNR2Restart(t *testing.T, compact, resident, packed bool) {
 		}
 		if !bytes.Equal(expected, hash) {
 			t.Fatal("signed header mismatch", i)
+		}
+	}
+	if profile.heightJournal {
+		// The restored validator uses a separate portable database. All
+		// five original stores must retain their per-height layout.
+		for i := range processes {
+			stop(i)
+			path := filepath.Join(root, fmt.Sprintf("node%d", i), "data", "qnr2.db")
+			checkReplicaProfile(t, path, manifest, [32]byte{}, profile)
 		}
 	}
 }

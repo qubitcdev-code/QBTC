@@ -302,18 +302,76 @@ class Rotation(unittest.TestCase):
                 check(d, 30, resident_index=True)
             self.assertEqual(check(d, 30, resident_index=True, packed_journal=True),
                              dict(result, packed_journal=True, **profile))
-            for name, key in (("events.jsonl", "packed_journal"), ("benchmark.json", "resident_index"),
+            storage = dict(resident_index=True, packed_journal=True, height_journal=True)
+            with self.assertRaisesRegex(ValueError, "height journal"):
+                check(d, 30, **storage)
+            for event in events:
+                event["height_journal"] = True
+            (d / "events.jsonl").write_text("".join(json.dumps(e)+"\n" for e in events))
+            self.assertEqual(check(d, 30, **storage), dict(result, **storage))
+            with self.assertRaisesRegex(ValueError, "height journal"):
+                check(d, 30, resident_index=True, packed_journal=True)
+            for name, key in (("events.jsonl", "packed_journal"), ("events.jsonl", "height_journal"),
+                              ("benchmark.json", "resident_index"),
                               ("report.json", "app_hash")):
                 path = d / name
                 saved = path.read_text()
                 field = json.dumps(key) + ":"
                 path.write_text(saved.replace(field, field + " false, " + field))
                 with self.assertRaisesRegex(ValueError, "duplicate JSON"):
-                    check(d, 30, resident_index=True, packed_journal=True)
+                    check(d, 30, **storage)
                 path.write_text(saved)
 
 
 class CompactInventory(unittest.TestCase):
+    def test_height_journal_observations(self):
+        report = dict(height=31, app_hash="f" * 64)
+        bench = dict(resident_index=True)
+        flat = dict(resident_index=True, packed_journal=True)
+        profile = dict(height_journal=True, **flat)
+        events = [dict(kind=kind, **profile) for kind in ("ready", "load")]
+        events += [dict(kind=kind, node=i, result="durable=32 verified=31 root=" + report["app_hash"], **profile)
+                   for kind in ("replica", "cold_replica") for i in range(5)]
+
+        def verify():
+            check_index_profile(events, bench, cold=True, report=report, **profile)
+
+        verify()
+        for item in (bench, report):
+            for marker in (True, False):
+                with patch.dict(item, height_journal=marker), self.assertRaisesRegex(ValueError, "plain journal"):
+                    verify()
+        for key in ("packed_journal", "resident_index", "trim_observer_wal"):
+            with patch.dict(report, {key: False}), self.assertRaisesRegex(ValueError, "plain journal"):
+                verify()
+        for item in events:
+            with patch.dict(item), self.assertRaisesRegex(ValueError, "height journal"):
+                del item["height_journal"]
+                verify()
+            for value in (None, 1, False, "true"):
+                with patch.dict(item, height_journal=value), self.assertRaisesRegex(ValueError, "height journal"):
+                    verify()
+        for key in flat:
+            with patch.dict(profile, {key: False}), self.assertRaisesRegex(ValueError, "height journal options"):
+                verify()
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)
+            publications = [path / name for name in ("summary.json", "resources.json")]
+            for file in publications:
+                file.write_text(json.dumps(profile))
+            check_index_publication(path, **profile)
+            with self.assertRaisesRegex(ValueError, "height journal"):
+                check_index_publication(path, **flat)
+            for file in publications:
+                for bad in (flat, dict(flat, height_journal=1), dict(flat, height_journal=False)):
+                    file.write_text(json.dumps(bad))
+                    with self.assertRaisesRegex(ValueError, "height journal"):
+                        check_index_publication(path, **profile)
+                file.write_text('{"height_journal":false,' + json.dumps(profile)[1:])
+                with self.assertRaisesRegex(ValueError, "duplicate JSON"):
+                    check_index_publication(path, **profile)
+                file.write_text(json.dumps(profile))
+
     def test_packed_journal_observations(self):
         report = dict(height=31, app_hash="f" * 64)
         profile = dict(packed_journal=True)

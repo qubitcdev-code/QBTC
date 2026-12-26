@@ -140,7 +140,7 @@ func TestPackedJournalProfiles(t *testing.T) {
 					_, err := tx.CreateBucket(journal)
 					return err
 				case "unknown":
-					_, err := tx.CreateBucket([]byte("QNR2/journal/3"))
+					_, err := tx.CreateBucket([]byte("QNR2/journal/4"))
 					return err
 				case "snapshot":
 					_, err := tx.CreateBucket(snapshotBucket)

@@ -22,7 +22,7 @@ func checkOrderedReceipt(t *testing.T, dir, path, mode string, bound []byte) {
 		t.Fatal("accepted a root-only report in ordered mode")
 	}
 	must(t, os.WriteFile(name, bound, 0600))
-	must(t, run([]string{mode + "-ordered", dir, path}))
+	checkReplicaModes(t, dir, path, mode, "-ordered")
 	if run([]string{mode, dir, path}) == nil || run([]string{mode + "-ordered", dir, path, strings.Repeat("f", 64)}) == nil {
 		t.Fatal("accepted a downgraded verification or a snapshot pin")
 	}
@@ -56,6 +56,61 @@ func checkOrderedReceipt(t *testing.T, dir, path, mode string, bound []byte) {
 	output.Reset()
 	if c.check(db, &output) == nil || output.Len() != 0 {
 		t.Fatal("accepted the wrong root with the correct journal")
+	}
+}
+
+func TestCheckpointEvidenceBoundaries(t *testing.T) {
+	dir := t.TempDir()
+	name := filepath.Join(dir, "report.json")
+	write := func(data string) { must(t, os.WriteFile(name, []byte(data), 0600)) }
+	root, chain := strings.Repeat("b", 64), strings.Repeat("c", 64)
+	for _, ordered := range []bool{false, true} {
+		fields := map[string]any{"height": 1, "app_hash": root, "fees": []string{"1", "2"}}
+		if ordered {
+			fields["journal_chain"] = chain
+		}
+		marshal := func() string {
+			data, err := json.Marshal(fields)
+			must(t, err)
+			return string(data)
+		}
+		reject := func(data string) {
+			t.Helper()
+			write(data)
+			if _, err := readCheckpoint(dir, ordered); err == nil {
+				t.Fatalf("accepted invalid report (ordered=%t): %q", ordered, data)
+			}
+		}
+		good := marshal()
+		write(good)
+		_, err := readCheckpoint(dir, ordered)
+		must(t, err)
+		for _, key := range []string{"height_journal", "packed_journal", "resident_index", "trim_observer_wal"} {
+			for _, value := range []any{true, false, nil} {
+				fields[key] = value
+				reject(marshal())
+			}
+			delete(fields, key)
+		}
+		// A duplicate outside the checkpoint fields is ambiguous too.
+		for _, prefix := range []string{
+			`"height":2,`, `"\u0068eight":1,`, `"app_hash":null,`,
+			`"fees":[],`, `"height\u005fjournal":false,`, `"packed\u005fjournal":null,`,
+		} {
+			reject("{" + prefix + good[1:])
+		}
+		reject(good + " {}")
+		reject(good + " garbage")
+		reject(good[:len(good)-1])
+		reject("[" + good + "]")
+		if ordered {
+			reject(good + "\n")
+			reject(fmt.Sprintf(`{"height":1,"app_hash":%q,"journal_chain":%q}`, root, chain))
+		}
+	}
+	write(fmt.Sprintf(`  { "height": 1, "fees": ["1", "2"], "app_hash": %q }`, root) + "\n")
+	if c, err := readCheckpoint(dir, false); err != nil || c.height != 1 || c.root != root || c.journal != "" {
+		t.Fatal("rejected a legacy Python checkpoint", err)
 	}
 }
 

@@ -17,9 +17,13 @@ type replayScan struct {
 
 func (r replayScan) walk(first int64, apply func(Block, []byte) error) error {
 	h := first
-	for k, disk := r.journal.Next(); k != nil; k, disk = r.journal.Next() {
+	for k, direct := r.journal.Next(); k != nil; k, direct = r.journal.Next() {
 		if h < 1 || !bytes.Equal(k, heightKey(h)) {
 			return errStore
+		}
+		disk, err := r.rows.raw(k, direct)
+		if err != nil {
+			return err
 		}
 		if r.hint {
 			hintJournalRead(disk, r.rows.packed)

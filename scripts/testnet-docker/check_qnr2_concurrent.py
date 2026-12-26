@@ -10,6 +10,39 @@ from pathlib import Path
 from check_qnr2_live import GRANT, Ledger, WITNESS, digest, require, rows, summary
 
 
+class StorageFlag(argparse.Action):
+    """Require one unambiguous selection on every storage-aware CLI."""
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        if getattr(namespace, self.dest):
+            parser.error(f"duplicate option {option_string}")
+        setattr(namespace, self.dest, True)
+
+
+def storage_arguments(parser):
+    for option, help_text in (
+            ("--resident-index", "use a resident index on all five replicas and the live driver"),
+            ("--packed-journal", "use packed journals on all five replicas, keeping the driver and replay plain"),
+            ("--height-journal", "isolate packed rows by height, requires --resident-index and --packed-journal")):
+        parser.add_argument(option, action=StorageFlag, nargs=0, default=False, help=help_text)
+
+
+def valid_storage(resident, packed, height):
+    return (all(type(flag) is bool for flag in (resident, packed, height)) and
+            (not height or (resident and packed)))
+
+
+def plain_replay(report):
+    flags = ("resident_index", "packed_journal", "height_journal", "trim_observer_wal")
+    return isinstance(report, dict) and all(key not in report for key in flags)
+
+
+def unique(pairs):
+    obj = dict(pairs)
+    require(len(obj) == len(pairs), "duplicate JSON field")
+    return obj
+
+
 def transaction(index, count, net, owners):
     amount = GRANT // count + (GRANT % count if index == count - 1 else 0)
     slot = index % 3 + 1
@@ -69,8 +102,9 @@ def timings(receipts, rate, seconds, elapsed):
 
 def check(directory):
     def read(name):
-        return json.loads((directory / name).read_text())
+        return json.loads((directory / name).read_text(), object_pairs_hook=unique)
     bench = read("benchmark.json")
+    require("height_journal" not in bench, "height journals require a sustained workload")
     rate, seconds = bench["rate"], bench["seconds"]
     require(type(rate) is int and type(seconds) is int and rate in (10, 50, 100) and seconds in (5, 30),
             "unknown profile")
@@ -88,7 +122,8 @@ def check(directory):
 def reconcile(directory, receipts, grants, spend, result, *, block_rows=rows):
     """Check an exact transfer plan in signed execution order."""
     n = len(receipts)
-    report = json.loads((directory / "report.json").read_text())
+    report = json.loads((directory / "report.json").read_text(), object_pairs_hook=unique)
+    require(plain_replay(report), "independent replay requires a plain journal and no replica storage flags")
     manifest = (directory / "manifest.bin").read_bytes()
     offset = 44 + 4 * (1952 + 8 + 32)
     require(len(manifest) == offset + 4 + grants * 57 and

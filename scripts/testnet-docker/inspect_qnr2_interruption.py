@@ -10,9 +10,10 @@ import json
 from pathlib import Path
 import re
 
+from check_qnr2_concurrent import storage_arguments, unique, valid_storage
 from check_qnr2_live import require
 from check_qnr2_sustained import (HIGH_RATE, LANES, LONG_SECONDS, MICROS, RATE, TARGET, TWO_HOURS,
-                                  Workload, select_workload, unique)
+                                  Workload, check_height_marker, select_workload)
 
 
 SHA256 = re.compile("[0-9a-f]{64}")
@@ -43,7 +44,8 @@ def workload_for(seconds, target_tps):
 
 
 def read_metadata(directory, pin, seconds=None, *, resident_index=False, packed_journal=False,
-                  trim_observer_wal=False, target_tps=TARGET):
+                  height_journal=False, trim_observer_wal=False, target_tps=TARGET):
+    require(valid_storage(resident_index, packed_journal, height_journal), "invalid height journal options")
     seconds = LONG_SECONDS if seconds is None else seconds
     workload = workload_for(seconds, target_tps)
     require(SHA256.fullmatch(pin), "invalid external manifest pin")
@@ -60,6 +62,25 @@ def read_metadata(directory, pin, seconds=None, *, resident_index=False, packed_
         line = stream.readline(65537)
         require(len(line) <= 65536, "oversized ready event")
         ready = decode(line)
+        check_height_marker(ready, height_journal)
+        # Interrupted runs may stop before any audits. Check each profile
+        # that was actually recorded without assuming a complete timeline.
+        while line := stream.readline(65537):
+            require(len(line) <= 65536, "oversized event")
+            try:
+                event = decode(line)
+            except json.JSONDecodeError:
+                if not line.endswith(b"\n"):
+                    break  # A crash can leave one unfinished final line.
+                raise
+            require(event["kind"] != "ready", "repeated ready event")
+            selected = event["kind"] in ("load", "replica", "cold_replica")
+            check_height_marker(event, height_journal and selected)
+            if selected:
+                require(event.get("resident_index", False) is resident_index and
+                        event.get("packed_journal", False) is packed_journal and
+                        event.get("trim_observer_wal", False) is trim_observer_wal,
+                        "unexpected recorded storage profile")
     compact = seconds != 30
     require(ready["kind"] == "ready" and ready["manifest_sha256"] == pin and
             ready["policy"] == "fifo" and ready["compact_validators"] is compact and
@@ -249,10 +270,10 @@ def summarize(rows, elapsed, seconds=None, *, target_tps=TARGET):
 
 
 def inspect(directory, pin, seconds=None, *, resident_index=False, packed_journal=False,
-            trim_observer_wal=False, target_tps=TARGET):
+            height_journal=False, trim_observer_wal=False, target_tps=TARGET):
     seconds = LONG_SECONDS if seconds is None else seconds
     elapsed = read_metadata(directory, pin, seconds, resident_index=resident_index, packed_journal=packed_journal,
-                            trim_observer_wal=trim_observer_wal, target_tps=target_tps)
+                            height_journal=height_journal, trim_observer_wal=trim_observer_wal, target_tps=target_tps)
     result = summarize(receipts(directory / "transactions.jsonl"), elapsed, seconds, target_tps=target_tps)
     if seconds == TWO_HOURS or target_tps == HIGH_RATE.target:
         result["window_seconds"] = seconds
@@ -263,6 +284,8 @@ def inspect(directory, pin, seconds=None, *, resident_index=False, packed_journa
         result["resident_index"] = True
     if packed_journal:
         result["packed_journal"] = True
+    if height_journal:
+        result["height_journal"] = True
     if trim_observer_wal:
         # Startup intent alone cannot establish reclamation after recovery.
         result["trim_observer_wal_requested"] = True
@@ -273,18 +296,20 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path)
     parser.add_argument("--manifest-pin", required=True)
-    parser.add_argument("--resident-index", action="store_true", help="require a resident live index")
-    parser.add_argument("--packed-journal", action="store_true", help="require a packed replica profile at startup")
+    storage_arguments(parser)
     parser.add_argument("--trim-observer-wal", action="store_true",
                         help="require the observer cleanup request at startup")
     parser.add_argument("--seconds", type=int, choices=(30, 300, LONG_SECONDS, TWO_HOURS))
     parser.add_argument("--target-tps", type=int, choices=(TARGET, HIGH_RATE.target), default=TARGET)
     args = parser.parse_args()
+    if not valid_storage(args.resident_index, args.packed_journal, args.height_journal):
+        parser.error("--height-journal requires --resident-index and --packed-journal")
     if args.target_tps == HIGH_RATE.target and args.seconds is None:
         parser.error("--target-tps 200 requires an explicit --seconds")
     try:
         report = inspect(args.directory, args.manifest_pin, args.seconds, resident_index=args.resident_index,
-                         packed_journal=args.packed_journal, trim_observer_wal=args.trim_observer_wal,
+                         packed_journal=args.packed_journal, height_journal=args.height_journal,
+                         trim_observer_wal=args.trim_observer_wal,
                          target_tps=args.target_tps)
     except (ValueError, KeyError, OSError, RecursionError) as error:
         parser.error(str(error))

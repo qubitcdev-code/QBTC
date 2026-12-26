@@ -15,7 +15,7 @@ import tempfile
 import time
 
 from check_qnr2_live import resources
-from check_qnr2_concurrent import check
+from check_qnr2_concurrent import check, plain_replay, storage_arguments, unique, valid_storage
 from qnr2_live import docker, require
 
 
@@ -105,7 +105,7 @@ def check_replica(result, report, *, ordered=False):
 
 
 def check_replay(evidence, pin, output, *, ordered=False):
-    from check_qnr2_sustained import unique, valid_journal_chain
+    from check_qnr2_sustained import valid_journal_chain
 
     # The live driver had a writable evidence mount. Only the original
     # coordinator digest, held by this process, is an independent anchor.
@@ -118,6 +118,7 @@ def check_replay(evidence, pin, output, *, ordered=False):
     require(lines[1] == (evidence / "report.json").read_text(), "wrong replay report")
     report = json.loads(lines[1], object_pairs_hook=unique)
     require(valid_journal_chain(report, ordered), "wrong replay journal chain")
+    require(plain_replay(report), "independent replay requires a plain journal and no replica storage flags")
     return report
 
 
@@ -237,6 +238,9 @@ def workload_for(args):
     compact = getattr(args, "compact_validators", False)
     cold = getattr(args, "cold_restart", False)
     require(not getattr(args, "trim_observer_wal", False) or cold, "observer WAL trimming requires cold recovery")
+    require(valid_storage(getattr(args, "resident_index", False), getattr(args, "packed_journal", False),
+                          getattr(args, "height_journal", False)),
+            "--height-journal requires --resident-index and --packed-journal")
     require(not getattr(args, "packed_journal", False) or sustained, "packed journals require a sustained workload")
     if not sustained:
         require(target is None and args.seconds in (5, 30) and not compact and not cold and
@@ -258,6 +262,7 @@ def run(args, work):
     sustained = workload is not None
     resident = getattr(args, "resident_index", False)
     packed = getattr(args, "packed_journal", False)
+    height_journal = getattr(args, "height_journal", False)
     compact = getattr(args, "compact_validators", False)
     cold = getattr(args, "cold_restart", False)
     trim = getattr(args, "trim_observer_wal", False)
@@ -266,13 +271,15 @@ def run(args, work):
     profile = {"resident_index": True} if resident else {}
     if packed:
         profile["packed_journal"] = True
+    if height_journal:
+        profile["height_journal"] = True
     if trim:
         profile["trim_observer_wal"] = True
     verify_options = profile.copy()
     selector = []
     ordered = False
     if sustained:
-        from check_qnr2_sustained import HIGH_RATE, check as sustained_check, unique
+        from check_qnr2_sustained import HIGH_RATE, check as sustained_check
         require(type(args.rate) is int and args.rate == workload.rate, "wrong sustained rate")
         ordered = workload == HIGH_RATE
         if ordered:
@@ -290,10 +297,9 @@ def run(args, work):
         free_bytes.append(check_space(work, docker_root, minimum))
         return free_bytes[-1]
 
-    decode = json.loads
+    # Reject ambiguous objects before normalizing the offline history.
+    decode = partial(json.loads, object_pairs_hook=unique)
     if sustained:
-        # Reject ambiguous objects before normalizing the offline history.
-        decode = partial(json.loads, object_pairs_hook=unique)
         docker_root = docker("info", "--format", "{{.DockerRootDir}}")
         if budget:
             check_storage(work, docker_root)
@@ -369,6 +375,7 @@ def run(args, work):
                *(["--compact-validators"] if compact else []),
                *(["--resident-index"] if resident else []),
                *(["--packed-journal"] if packed else []),
+               *(["--height-journal"] if height_journal else []),
                "--bench-grants", workload.lanes if sustained else args.rate * args.seconds)
         pin = digest(wallet / "manifest.bin")
         shutil.copyfile(wallet / "manifest.bin", evidence / "manifest.bin")
@@ -450,6 +457,7 @@ def run(args, work):
         require(type(benchmark["rate"]) is int and benchmark["rate"] == args.rate and
                 type(benchmark["seconds"]) is int and benchmark["seconds"] == args.seconds and
                 benchmark.get("resident_index", False) is resident and "packed_journal" not in benchmark and
+                "height_journal" not in benchmark and
                 "trim_observer_wal" not in benchmark and "journal_chain" not in benchmark, "wrong workload profile")
         if sustained:
             workload.check_markers(benchmark)
@@ -477,6 +485,8 @@ def run(args, work):
             replica = "replica-resident" if resident else "replica"
             if packed:
                 replica += "-packed"
+            if height_journal:
+                replica += "-height"
             if ordered:
                 replica += "-ordered"
             result = offline("-v", f"{home}/data:/data", tag, "/load", replica, "/out", "/data/qnr2.db")
@@ -538,10 +548,7 @@ def main():
     mode.add_argument("--sustain", action="store_true", help="measure signed execution at 110 or 220 offered TPS")
     parser.add_argument("--target-tps", type=int, choices=(100, 200),
                         help="confirmation target with --sustain (default 100)")
-    parser.add_argument("--resident-index", action="store_true",
-                        help="use a resident node index on all five homes and the sustained live driver")
-    parser.add_argument("--packed-journal", action="store_true",
-                        help="pack all five node journals and keep the driver and replay plain")
+    storage_arguments(parser)
     parser.add_argument("--seconds", type=int, default=30, choices=(5, 30, 300, *LONG_RUNS))
     parser.add_argument("--compact-validators", action="store_true",
                         help="use pruned validators for a full sustained test")

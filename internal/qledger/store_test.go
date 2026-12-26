@@ -49,18 +49,22 @@ func prepareCut(t *testing.T, db *Store) Block {
 }
 
 func TestStoreCrash(t *testing.T) {
-	testStoreCrash(t, false, false)
+	testStoreCrash(t, openOrCreate)
 }
 
 func TestPackedStoreCrash(t *testing.T) {
-	testStoreCrash(t, false, true)
+	testStoreCrash(t, createPacked)
 }
 
 func TestPackedResidentStoreCrash(t *testing.T) {
-	testStoreCrash(t, true, true)
+	testStoreCrash(t, createPackedResident)
 }
 
-func testStoreCrash(t *testing.T, resident, packed bool) {
+func TestHeightJournalStoreCrash(t *testing.T) {
+	testStoreCrash(t, createHeightJournal)
+}
+
+func testStoreCrash(t *testing.T, mode openMode) {
 	t.Helper()
 	test := t.Name()
 	if phase := os.Getenv("QNR2_TEST_KILL"); phase != "" {
@@ -69,9 +73,11 @@ func testStoreCrash(t *testing.T, resident, packed bool) {
 			t.Fatal("expected a fresh database path")
 		}
 		var db *Store
-		if packed {
-			db = packedFixture(t, path, resident)
-		} else if resident {
+		if mode == createHeightJournal {
+			db = heightFixture(t, path)
+		} else if mode.packed() {
+			db = packedFixture(t, path, mode.resident())
+		} else if mode.resident() {
 			db = residentFixture(t, path)
 		} else {
 			db = openFixture(t, path)
@@ -106,7 +112,7 @@ func testStoreCrash(t *testing.T, resident, packed bool) {
 	want := applyLedger(t, control, b)
 	_, newRoot := control.Tip()
 	phases := []string{"executed", "staged", "committed"}
-	if resident {
+	if mode.resident() {
 		phases = append(phases, "replayed")
 	}
 	for _, phase := range phases {
@@ -129,7 +135,7 @@ func testStoreCrash(t *testing.T, resident, packed bool) {
 				t.Fatal("missing crash marker", err)
 			}
 			db := openFixture(t, path)
-			if db.ResidentIndex() != resident || db.PackedJournal() != packed {
+			if db.ResidentIndex() != mode.resident() || db.PackedJournal() != mode.packed() || db.HeightJournal() != (mode == createHeightJournal) {
 				t.Fatal("crash recovery changed the storage layout")
 			}
 			recovered, root := db.Tip()

@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -57,15 +58,30 @@ func run(ctx context.Context, args []string) error {
 	var network labNetwork
 	var root, home string
 	var port, grants int
-	var compact, resident, packed bool
+	var compact bool
+	var profile storageProfile
+	var residentOptions int
 	if args[0] == "init" {
 		flags.BoolVar(&compact, "compact-validators", false, "retain recent validator blocks and keep the observer archival")
-		flags.BoolVar(&resident, "resident-index", false, "rebuild derived tree nodes in memory on each open")
+		flags.BoolFunc("resident-index", "rebuild derived tree nodes in memory on each open", func(value string) error {
+			// Preserve the original boolean syntax for existing profiles.
+			residentOptions++
+			var err error
+			profile.resident, err = strconv.ParseBool(value)
+			return err
+		})
 		flags.BoolFunc("packed-journal", "use lossless execution journals on new node databases", func(value string) error {
-			if packed || value != "true" {
+			if profile.packed || value != "true" {
 				return errors.New("specify --packed-journal once to select packed storage")
 			}
-			packed = true
+			profile.packed = true
+			return nil
+		})
+		flags.BoolFunc("height-journal", "store packed rows in separate height buckets on new resident databases", func(value string) error {
+			if profile.heightJournal || value != "true" {
+				return errors.New("specify --height-journal once to select per-height storage")
+			}
+			profile.heightJournal = true
 			return nil
 		})
 		flags.StringVar(&root, "root", "", "new network directory")
@@ -82,7 +98,10 @@ func run(ctx context.Context, args []string) error {
 		return errors.New("requires --experimental and named options only")
 	}
 	if args[0] == "init" {
-		chain, err := initializeStorage(root, port, grants, compact, resident, packed)
+		if profile.heightJournal && residentOptions > 1 {
+			return errors.New("specify --resident-index once with --height-journal")
+		}
+		chain, err := initializeProfile(root, port, grants, compact, profile)
 		if err == nil {
 			fmt.Println(chain)
 		}
