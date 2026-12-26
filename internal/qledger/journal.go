@@ -58,6 +58,16 @@ func (c *checkpoint) diskRow() []byte {
 	return c.row
 }
 
+// ABCI previews already own the exact bytes to publish. Reject any
+// disagreement with the durable layout before writing the pending row.
+func (c *checkpoint) writePrepared(tx *bolt.Tx) error {
+	j, err := journalFor(tx)
+	if err != nil || j.packed != (c.encoded != nil) {
+		return errStore
+	}
+	return j.Put(heightKey(c.state.height), c.diskRow())
+}
+
 // Keep the exact bytes given to bbolt. Recompressing a row later could
 // produce a different representation of the same execution inputs.
 func (c *checkpoint) writeJournal(tx *bolt.Tx) error {

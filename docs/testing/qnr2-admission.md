@@ -53,6 +53,26 @@ per transfer. Keep the 250 ms commit timeout, all round deadlines,
 peer rate limits, rechecks and the existing mempool and block limits.
 Leave the regular and soak profiles at the engine defaults.
 
+## Measuring commit stalls
+
+[Issue 257](https://github.com/qubitcdev-code/QBTC/issues/257) tracks
+the remaining long acknowledgements. Compare time spent acquiring the
+observer's mempool read lock with time inside admission. In a separate
+diagnostic build, measure the corresponding write lock, application
+commit, synchronous database writes and rechecks. Align requests with
+their own receipts. Report coverage, scheduling delay, host pressure
+and the cost of instrumentation. Time overlap by itself cannot establish
+why a call waited. Use the uninstrumented binary for acceptance.
+
+Reduce temporary copies during block encoding. Prepare immutable journal
+bytes and the decision fingerprint during private finalization. Preserve
+the journal format byte for byte. Check the durable profile, pinned tip,
+next height, decision slot and computed root inside the write transaction.
+Publish the checkpoint only after the existing synchronous update
+succeeds. Exercise plain and packed journals, conflicting requests,
+mutation of caller buffers, uncertain commits and reopen. Compare
+allocation and latency on the same encoded blocks.
+
 ## Acceptance
 
 - Hold a read-only proposal open through the real local ABCI client.
