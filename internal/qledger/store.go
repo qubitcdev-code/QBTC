@@ -452,25 +452,14 @@ func (s *Store) replay(g State, index *qtree.Resident, export *snapshotExport, s
 				}
 			}
 		}
+		scan := replayScan{b, cursor, decided}
+		walk := scan.walk
+		if memory != nil {
+			walk = scan.readAhead
+		}
 		var lastRow []byte
-		for k, disk := cursor.Next(); k != nil; k, disk = cursor.Next() {
-			h := c.state.height + 1
-			if h < 1 || !bytes.Equal(k, heightKey(h)) {
-				return errStore
-			}
-			v, err := b.decode(disk)
-			if err != nil {
-				return err
-			}
-			if decided != nil {
-				if err := nextDecision(decided, k, v); err != nil {
-					return err
-				}
-			}
-			block, err := decodeBlock(h, v[64:])
-			if err != nil {
-				return err
-			}
+		err = walk(c.state.height+1, func(block Block, v []byte) error {
+			h := block.Height
 			if s.base > 0 && h == s.base+1 && matchSuccessor(s.certificate, block) != nil {
 				return errSnapshot
 			}
@@ -494,13 +483,10 @@ func (s *Store) replay(g State, index *qtree.Resident, export *snapshotExport, s
 				}
 				c = checkpoint{state: st, root: root, chain: chain}
 				lastRow = v
-				if err := s.cut("replayed"); err != nil {
-					return err
-				}
-				continue
+				return s.cut("replayed")
 			}
 			parent := c.chain
-			err = scratch.Update(func(tmp *bolt.Tx) error {
+			err := scratch.Update(func(tmp *bolt.Tx) error {
 				st, changes, err := c.state.execute(tmp, block)
 				if err != nil {
 					return err
@@ -523,12 +509,14 @@ func (s *Store) replay(g State, index *qtree.Resident, export *snapshotExport, s
 			// Capture only after the scratch transaction has committed
 			// and its node index has published the same root.
 			if export != nil && export.height == h {
-				if err := scratch.View(func(tmp *bolt.Tx) error {
+				return scratch.View(func(tmp *bolt.Tx) error {
 					return export.capture(tx, tmp, s.manifest, c, parent)
-				}); err != nil {
-					return err
-				}
+				})
 			}
+			return nil
+		})
+		if err != nil {
+			return err
 		}
 		if lastRow != nil {
 			// A literal or plain row may still refer to the read transaction.
