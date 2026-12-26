@@ -1,0 +1,96 @@
+# Full-history recovery with a resident index
+
+[Issue 251](https://github.com/qubitcdev-code/QBTC/issues/251) covers
+the cost of restarting the experimental [resident
+profile](qnr2-resident.md). The existing [tree rules](../protocol/qnr2-tree.md),
+journal and ABCI formats, authentication checks, issuance, fees and
+durable commit boundaries stay unchanged.
+
+## Acceptance
+
+1. Replay the same signed history through the previous temporary database
+   and the new in-memory reconstruction. Compare the exact checkpoint,
+   ordered journal digest, all intermediate roots, balances, fee credits,
+   burns, claims, live supply and issuance. Test plain and packed journals,
+   genesis, empty blocks and dependent transfers in one block.
+2. Reject an invalid signature even after the journal chain, checksums and
+   decision fingerprints are made consistent with the changed bytes.
+   Reject an incorrect intermediate root with the original final root,
+   duplicate spends, inconsistent decision records and damaged durable
+   state. An unsuccessful recovery must never publish a usable tip.
+3. Verify unchanged portable snapshot exports and pinned imports, reopen
+   after interrupted recovery, and cover live storage crash boundaries.
+   Check that the regular resident restart needs no scratch directory.
+   Run the package tests with the race detector.
+4. Measure repeated opens of the same closed, unmodified database on the
+   same machine with each implementation. Report time, peak memory and
+   scratch disk use. Separate application replay from engine startup,
+   archive verification and any later offline audit.
+5. Repeat the [30-minute Docker trial](qnr2-200.md) on an isolated network
+   with four equal validators and a non-signing archive. Require all
+   existing confirmation and recovery checks. Compare a common execution
+   height on every replica before and after the cold restart, including
+   signed successor commitments, ordered journal history and all accounts.
+   Require measured improvement in recovery time. A short run or a
+   component benchmark alone cannot establish this result.
+
+## Scope
+
+Select the disposable memory tree only for full-history resident stores
+with no snapshot pin and no snapshot export in progress. Reconstruct the
+tree from the manifest and authenticated execution inputs, independently
+of the index rebuilt from durable records. Validate every decision,
+authorization, monetary transition, root and chain digest in height order.
+Recheck the durable tree and all records against the result before
+publishing the recovered state. The scratch tree never supplies a live
+index, persistent checkpoint, cached authorization or external trust pin.
+
+Keep the temporary database for disk indexes, snapshot recovery and
+exports. There is no migration or new command-line switch. Budget for
+both the permanent index and the reconstruction during a restart. Memory
+grows with the permanent ID set and live records, independently of the
+number of old journal bytes. An interrupted reconstruction starts over
+from the original database.
+
+## How the replay works
+
+1. Load and check the durable resident index as before. Start a separate,
+   empty Patricia tree and derive its first records from the manifest.
+   Compare the complete genesis row.
+2. Read each journal row and decision in order. The regular block executor
+   reads coins and ID markers from this second tree, with the normal
+   overlay for earlier transactions in the block. The tree checks each
+   visited node against its digest once per block. Untrusted inputs cannot
+   supply nodes, hashes or cached authorizations.
+3. Apply the final record changes in memory. The tree owns its keys and
+   values, collapses empty branches and recomputes the canonical digest
+   of each changed node once. Compare the root and ordered chain digest
+   with the row before advancing. Preserve the exact decoded and stored
+   bytes of the tip for subsequent pinning.
+4. After the last row, audit the original index and durable records,
+   including all coin values, permanent IDs, header and supply totals.
+   Publish only that original index with the independently computed tip.
+   An error discards all progress in the second tree.
+
+## Reproduction
+
+Run from the repository root with Go 1.25 or newer.
+
+```sh
+go test -race -count=1 ./internal/qtree ./internal/qledger
+```
+
+The resident crash tests send `SIGKILL` during replay after the first
+verified block of a three-block history. They open the original database
+again, check its tip against an uninterrupted run and repeat the last
+commit to verify that it cannot charge fees or redeem credits twice.
+
+For the signed comparison, provision one packed resident replica from
+verified decisions. Close it and record a SHA-256 digest of the database.
+Start a fresh process for each observation and alternate which revision
+opens the database first. Time `OpenReplica` including resident index
+construction, full replay and the final audit. Check the historical root,
+journal chain, signed result commitment and all monetary fields against
+the original report. Confirm that the database digest never changes.
+Report peak process memory including database mappings and the largest
+observed temporary file size separately from cumulative Go allocations.

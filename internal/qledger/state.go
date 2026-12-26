@@ -63,22 +63,40 @@ func coinKey(p utxo.Outpoint) []byte {
 }
 func idKey(id utxo.Hash) []byte { return append([]byte{'I'}, id[:]...) }
 
+type recordReader func([]byte) ([]byte, error)
+
+func (s *State) reader(tx *bolt.Tx) recordReader {
+	if tx == nil {
+		return nil // Genesis has only the initial overlay.
+	}
+	index := s.index
+	return func(k []byte) ([]byte, error) { return index.Get(tx, k) }
+}
+
 func (s State) get(tx *bolt.Tx, k []byte) ([]byte, error) {
-	if v, ok := s.changes[string(k)]; ok || tx == nil {
+	return s.overlay(s.reader(tx), k)
+}
+
+func (s *State) overlay(read recordReader, k []byte) ([]byte, error) {
+	if v, ok := s.changes[string(k)]; ok || read == nil {
 		return v, nil
 	}
-	return s.index.Get(tx, k)
+	return read(k)
 }
 
 func (s *State) create(tx *bolt.Tx, id utxo.Hash, coins []Coin) error {
+	return s.createFrom(s.reader(tx), id, coins)
+}
+
+func (s *State) createFrom(read recordReader, id utxo.Hash, coins []Coin) error {
 	key := idKey(id)
-	if v, err := s.get(tx, key); err != nil || v != nil {
+	if v, err := s.overlay(read, key); err != nil || v != nil {
 		return utxo.ErrOutpoint
 	}
 	s.changes[string(key)] = []byte{1}
 	for i, c := range coins {
 		k := coinKey(utxo.Outpoint{TxID: id, Index: uint32(i)})
-		if v, err := s.get(tx, k); err != nil || v != nil {
+		if v, err := s.overlay(read, k); err != nil || v != nil {
 			return utxo.ErrOutpoint
 		}
 		sum, err := s.live.Add(c.Value)
@@ -147,16 +165,22 @@ func (s State) auditRecords(scan func(func([]byte, []byte) error) error, getID f
 }
 
 func (s State) execute(tx *bolt.Tx, b Block) (State, map[string][]byte, error) {
-	if b.Height < 1 || b.Height != s.height+1 || b.Hash == (utxo.Hash{}) || len(b.Votes) > 4 || len(b.Transactions) > utxo.MaxBlockInputs {
+	return s.executeFrom(s.reader(tx), b)
+}
+
+// All execution paths, including independent reconstruction, use the same
+// ordering, authorization, issuance and accounting rules.
+func (s State) executeFrom(read recordReader, b Block) (State, map[string][]byte, error) {
+	if read == nil || b.Height < 1 || b.Height != s.height+1 || b.Hash == (utxo.Hash{}) || len(b.Votes) > 4 || len(b.Transactions) > utxo.MaxBlockInputs {
 		return State{}, nil, errInvalid
 	}
-	raw, err := s.index.Get(tx, []byte("H"))
+	raw, err := read([]byte("H"))
 	if err != nil || !bytes.Equal(raw, s.header()) {
 		return State{}, nil, errInvalid
 	}
 	s.height, s.at, s.block = b.Height, b.Time.UTC(), b.Hash
 	s.changes = make(map[string][]byte)
-	if err := s.apply(tx, b); err != nil {
+	if err := s.apply(read, b); err != nil {
 		return State{}, nil, err
 	}
 	changes := s.changes
@@ -165,7 +189,7 @@ func (s State) execute(tx *bolt.Tx, b Block) (State, map[string][]byte, error) {
 	return s, changes, nil
 }
 
-func (s *State) apply(tx *bolt.Tx, b Block) error {
+func (s *State) apply(read recordReader, b Block) error {
 	var owners [4]utxo.Hash
 	for i, v := range s.validators {
 		owners[i] = v.Owner
@@ -174,7 +198,7 @@ func (s *State) apply(tx *bolt.Tx, b Block) error {
 	var fees utxo.Amount
 	remaining, size := utxo.MaxBlockInputs, utxo.MaxBlockTxBytes
 	lookup := func(p utxo.Outpoint) (Coin, error) {
-		v, err := s.get(tx, coinKey(p))
+		v, err := s.overlay(read, coinKey(p))
 		if err != nil {
 			return Coin{}, err
 		}
@@ -187,7 +211,7 @@ func (s *State) apply(tx *bolt.Tx, b Block) error {
 		return c, err
 	}
 	spend := func(p utxo.Outpoint) { s.changes[string(coinKey(p))] = nil }
-	create := func(id utxo.Hash, out []Coin) error { return s.create(tx, id, out) }
+	create := func(id utxo.Hash, out []Coin) error { return s.createFrom(read, id, out) }
 	for _, raw := range b.Transactions {
 		if remaining <= 0 || len(raw) > size || len(raw) > utxo.MaxTransactionBytes {
 			return utxo.ErrBlockLimit

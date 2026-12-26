@@ -93,6 +93,11 @@ func testStoreCrash(t *testing.T, resident, packed bool) {
 			return nil
 		}
 		_, err := db.Apply(b)
+		if err == nil && phase == "replayed" {
+			// Audit calls the same full-history recovery as Open. Kill the
+			// child after it verifies the first of three committed rows.
+			err = db.Audit()
+		}
 		t.Fatal("child survived crash cut", phase, err)
 	}
 	control := openFixture(t, filepath.Join(t.TempDir(), "control.db"))
@@ -100,7 +105,11 @@ func testStoreCrash(t *testing.T, resident, packed bool) {
 	_, oldRoot := control.Tip()
 	want := applyLedger(t, control, b)
 	_, newRoot := control.Tip()
-	for _, phase := range []string{"executed", "staged", "committed"} {
+	phases := []string{"executed", "staged", "committed"}
+	if resident {
+		phases = append(phases, "replayed")
+	}
+	for _, phase := range phases {
 		t.Run(phase, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "crash.db")
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -125,7 +134,7 @@ func testStoreCrash(t *testing.T, resident, packed bool) {
 			}
 			recovered, root := db.Tip()
 			expected := oldRoot
-			if phase == "committed" {
+			if phase == "committed" || phase == "replayed" {
 				expected = newRoot
 			}
 			if root != expected {

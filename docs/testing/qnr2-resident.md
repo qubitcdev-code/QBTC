@@ -16,6 +16,9 @@ signatures or wallet proofs.
 Only the derived tree nodes move to memory. The header, all permanent
 IDs, live coins, root, execution journal and ABCI decisions still persist
 synchronously. A restart reconstructs every node and replays the journal.
+For unpinned full histories, [resident recovery](qnr2-resident-recovery.md)
+uses a separate memory tree for replay. Snapshots and exports keep the
+temporary database.
 The memory footprint grows with historical IDs even with a fixed number
 of live coins. Budget for two indexes, the independent audit, host page
 caches and the consensus process during recovery. Stop using this profile
