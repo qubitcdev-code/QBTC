@@ -258,6 +258,25 @@ class Interrupted(unittest.TestCase):
             self.assertFalse(result["accepted"])
             profile = dict(resident_index=True, packed_journal=True)
             self.assertNotIn("trim_observer_wal_requested", result)
+            self.assertNotIn("height_journal", result)
+            height = dict(profile, height_journal=True)
+            with self.assertRaisesRegex(ValueError, "height journal"):
+                report.inspect(directory, pin, **height)
+            initial = json.dumps(dict(ready, **height)) + "\n"
+            events = directory / "events.jsonl"
+            for kind in ("load", "replica", "cold_replica"):
+                events.write_text(initial + json.dumps(dict(kind=kind, **height)) + "\n" + '{"kind":')
+                result = report.inspect(directory, pin, **height)
+                self.assertIs(result["height_journal"], True)
+                self.assertFalse(result["accepted"] or result["signed_replay"])
+                with self.assertRaisesRegex(ValueError, "height journal"):
+                    report.inspect(directory, pin, **profile)
+                events.write_text(initial + json.dumps(dict(kind=kind, **profile)))
+                with self.assertRaisesRegex(ValueError, "height journal"):
+                    report.inspect(directory, pin, **height)
+            events.write_text('{"height_journal":true,' + initial[1:])
+            with self.assertRaisesRegex(ValueError, "duplicate JSON"):
+                report.inspect(directory, pin, **height)
             for marker in (False, None, 1, "true", True):
                 event = dict(ready, **profile, trim_observer_wal=marker)
                 (directory / "events.jsonl").write_text(json.dumps(event))

@@ -23,6 +23,43 @@ func checkpointHash(value string) bool {
 	return err == nil && len(raw) == 32 && hex.EncodeToString(raw) == value
 }
 
+// Report keys must be unique even for legacy Python output with arbitrary
+// whitespace and field order. Physical storage flags belong to the replica
+// evidence. The independent replay always writes a plain journal.
+func checkpointFields(data []byte) map[string]json.RawMessage {
+	d := json.NewDecoder(bytes.NewReader(data))
+	if tok, err := d.Token(); err != nil || tok != json.Delim('{') {
+		return nil
+	}
+	fields := make(map[string]json.RawMessage)
+	for d.More() {
+		tok, err := d.Token()
+		key, ok := tok.(string)
+		if err != nil || !ok {
+			return nil
+		}
+		switch key {
+		case "resident_index", "packed_journal", "height_journal", "trim_observer_wal":
+			return nil
+		}
+		if _, duplicate := fields[key]; duplicate {
+			return nil
+		}
+		var value json.RawMessage
+		if d.Decode(&value) != nil {
+			return nil
+		}
+		fields[key] = value
+	}
+	if tok, err := d.Token(); err != nil || tok != json.Delim('}') {
+		return nil
+	}
+	if _, err := d.Token(); err != io.EOF {
+		return nil
+	}
+	return fields
+}
+
 // The controller first compares the report with the independent signed
 // replay. Do not fall back to a root-only receipt on missing fields.
 func readCheckpoint(dir string, ordered bool) (replicaCheckpoint, error) {
@@ -37,8 +74,11 @@ func readCheckpoint(dir string, ordered bool) (replicaCheckpoint, error) {
 	if err != nil {
 		return c, err
 	}
-	var fields map[string]json.RawMessage
-	if len(data) > limit || json.Unmarshal(data, &fields) != nil ||
+	if len(data) > limit {
+		return c, mismatch
+	}
+	fields := checkpointFields(data)
+	if fields == nil ||
 		json.Unmarshal(fields["height"], &c.height) != nil || c.height <= 0 ||
 		json.Unmarshal(fields["app_hash"], &c.root) != nil || !checkpointHash(c.root) {
 		return c, mismatch
@@ -48,8 +88,7 @@ func readCheckpoint(dir string, ordered bool) (replicaCheckpoint, error) {
 		return c, mismatch
 	}
 	if ordered {
-		// Re-encoding rejects duplicate keys. The legacy report may also
-		// have been written by a Python checkpoint tool with whitespace.
+		// Ordered receipts also require the exact replay serialization.
 		canonical, err := json.Marshal(fields)
 		if err != nil || !bytes.Equal(canonical, data) ||
 			json.Unmarshal(raw, &c.journal) != nil || !checkpointHash(c.journal) {

@@ -260,8 +260,15 @@ class Evidence(unittest.TestCase):
                     verify()
 
     def test_combined_interruption(self):
+        for height in (False, True):
+            with self.subTest(height=height), patch.dict(self.ready):
+                self.combined_interruption(height)
+
+    def combined_interruption(self, height):
         # The observer startup request alone never proves a successful trim.
         storage = dict(resident_index=True, packed_journal=True, trim_observer_wal=True)
+        if height:
+            storage["height_journal"] = True
         self.ready.update(duration=300, cold_restart=True, compact_validators=True, **storage)
         self.write("events.jsonl", self.ready)
         bench = dict(rate=220, seconds=300, elapsed_us=5000, resident_index=True, **PROFILE)
@@ -269,19 +276,23 @@ class Evidence(unittest.TestCase):
         (self.path / "transactions.jsonl").touch()
         args = ["inspect", "--seconds", "300", "--target-tps", "200", "--manifest-pin", self.pin,
                 "--resident-index", "--packed-journal", "--trim-observer-wal", str(self.path)]
+        if height:
+            args.append("--height-journal")
         prior = dict(outcome="incomplete", accepted=False, signed_replay=False, sent=1, confirmed=0)
         with patch("sys.argv", args), patch("sys.stdout", io.StringIO()) as output, \
                 patch.object(interrupted, "summarize", return_value=prior):
             interrupted.main()
         result = json.loads(output.getvalue())
         self.assertTrue(result["trim_observer_wal_requested"] and result["packed_journal"])
+        self.assertEqual("height_journal" in result, height)
+        self.assertIs(result.get("height_journal", False), height)
         self.assertNotIn("trim_observer_wal", result)
         self.assertFalse(result["accepted"] or result["signed_replay"])
         self.assertEqual(result["unconfirmed_sends"], 1)
         for field in storage:
             with patch.dict(storage, {field: False}), self.assertRaises(ValueError):
                 interrupted.read_metadata(self.path, self.pin, 300, target_tps=200, **storage)
-        for field in ("trim_observer_wal", "packed_journal"):
+        for field in ("trim_observer_wal", "packed_journal", "height_journal"):
             self.write("benchmark.json", dict(bench, **{field: True}))
             with self.assertRaises(ValueError):
                 interrupted.read_metadata(self.path, self.pin, 300, target_tps=200, **storage)
@@ -339,7 +350,14 @@ class Evidence(unittest.TestCase):
             self.write(name, {})
 
     def test_combined_profile_publication(self):
+        for height in (False, True):
+            with self.subTest(height=height), patch.dict(self.ready):
+                self.combined_profile_publication(height)
+
+    def combined_profile_publication(self, height):
         storage = dict(resident_index=True, packed_journal=True, trim_observer_wal=True)
+        if height:
+            storage["height_journal"] = True
         profile = dict(**storage, **PROFILE)
         self.ready.update(duration=1800, cold_restart=True, compact_validators=True, **storage)
         bench = dict(rate=220, seconds=1800, elapsed_us=1_805_000_000, resident_index=True, **PROFILE)
@@ -350,10 +368,11 @@ class Evidence(unittest.TestCase):
         events = [self.ready, samples[0], dict(kind="load", **profile), samples[1]]
         events.extend(dict(kind=kind, node=i, result="durable=4205 verified=4200 root=" + result["app_hash"],
                            journal_chain=JOURNAL, **profile) for kind in ("replica", "cold_replica") for i in range(5))
-        check.check_index_profile(events, bench, cold=True, report=result, workload=HIGH, **storage)
+        report = dict(height=result["height"], app_hash=result["app_hash"], journal_chain=JOURNAL)
+        check.check_index_profile(events, bench, cold=True, report=report, workload=HIGH, **storage)
         for field in profile:
             with patch.dict(events[-1], {field: False}), self.assertRaises(ValueError):
-                check.check_index_profile(events, bench, cold=True, report=result, workload=HIGH, **storage)
+                check.check_index_profile(events, bench, cold=True, report=report, workload=HIGH, **storage)
         (self.path / "events.jsonl").write_text("".join(json.dumps(e)+"\n" for e in events))
         self.write("run-status.json", dict(outcome="passed"))
         self.write("summary.json", result)
@@ -364,11 +383,13 @@ class Evidence(unittest.TestCase):
         args = ["verify", "--seconds", "1800", "--target-tps", "200", "--manifest-pin", self.pin,
                 "--compact-validators", "--cold-restart", "--resident-index", "--packed-journal",
                 "--trim-observer-wal", str(self.path)]
+        if height:
+            args.append("--height-journal")
         with patch("sys.argv", args), patch("sys.stdout", io.StringIO()), \
                 patch.object(check, "check", return_value=result) as verify:
             check.main()
         verify.assert_called_once_with(self.path, 1800, True, True, manifest_pin=self.pin,
-                                       target_tps=200, include_diagnostics=False, **storage)
+                                       target_tps=200, include_diagnostics=False, **dict(storage, height_journal=height))
         for field in profile:
             self.write("resources.json", dict(resources, **{field: False}))
             with self.assertRaisesRegex(ValueError, "resource report"):

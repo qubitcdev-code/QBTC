@@ -16,12 +16,38 @@ the journal layout from the database on every open. The existing plain
 layout remains the default. There is no in-place migration or automatic
 retirement of an existing database. Upgrade readers before writers.
 
-The plain journal uses the bbolt bucket `QNR2/journal/1`. The packed
-journal uses `QNR2/journal/2`. Exactly one is allowed. Both use the
-same big-endian height keys and the original 96-byte genesis row.
-Older readers require the plain bucket and must refuse a packed store.
+The plain journal uses the bbolt bucket `QNR2/journal/1`. A flat packed
+journal uses `QNR2/journal/2` and a per-height packed journal uses
+`QNR2/journal/3`. Require exactly one known layout. All use the same
+big-endian height keys and the original direct 96-byte genesis row.
+Readers must refuse a store with an unsupported journal version.
 Portable imports continue to produce plain journals with a disk index.
 They still require their independently trusted snapshot pin.
+
+### Per-height storage
+
+[Issue 262](https://github.com/qubitcdev-code/QBTC/issues/262) addresses
+the cost of rewriting large values on a shared bbolt leaf. To try it,
+initialize a fresh experimental home with all three options
+`--resident-index --packed-journal --height-journal`. The last option
+is init-only. Without it, packed journals keep the flat layout.
+
+At positive heights, version 3 places each envelope in its own child
+bucket under the height key. Require one direct value at the exact ASCII
+key `row`. Reject flat entries, missing rows, nested values and extra
+keys. Large values now occupy separate pages. An append can rewrite
+nearby bucket descriptors without copying previous large envelopes.
+The extra lookups and page rounding can increase read costs and disk
+space. Check actual allocation, write traffic and recovery separately.
+Keep the same transaction for the state changes, row and ABCI decision.
+The wire version and the bytes of the packed envelope are unchanged.
+
+For a height above the retained base and below the tip, a checkpoint
+lookup checks the link to the previous row and the height. This catches
+an intact envelope copied into the wrong slot. Compare the checkpoint
+with independent signed replay even when this local check succeeds.
+
+### Packed envelope
 
 The codec uses the S2 package from `github.com/klauspost/compress`
 v1.19.1, already in the module graph. See the
@@ -71,6 +97,15 @@ receipts without this setting continue to describe plain journals.
 Reject duplicate JSON fields so a single receipt cannot name two
 storage profiles.
 
+For per-height storage, add `--height-journal` to both Python commands
+in the [200 TPS example](qnr2-200.md#reproduction) and to interruption
+inspection. Keep `--resident-index` and `--packed-journal`. Start with a
+new evidence directory. Require `height_journal` to be true throughout
+the selected replica profile and match `replica-resident-packed-height`
+on every database. The ordered verifier also checks the journal chain.
+Historical records without this field use their original layouts. The
+live driver and independent signed replay always use a plain journal.
+
 With the [Linux Docker harness](qnr2-sustained.md) and an empty output
 path, run the following. Save the printed manifest SHA-256 separately.
 Compare that pin with the replay output and the archived manifest.
@@ -119,3 +154,20 @@ row size. Evaluate actual file allocation and full recovery separately.
 Compression adds CPU work and savings depend on the input. The permanent
 ID set and full signed history keep growing. This profile cannot bound
 disk, replay time or resident memory.
+
+For the per-height layout, append the same packed 128-transfer envelope
+to separate new databases. Use the same number of synchronous writes
+for both layouts. The benchmark measures the journal alone. It excludes
+execution, encoding, decisions and tree updates. Compare bbolt page
+allocation, write calls, live bucket size and file growth separately
+from whole-device traffic in the Docker trial.
+
+```sh
+go test -run '^$' -bench '^BenchmarkHeightJournalAppend$' -benchtime=64x -count=5 -benchmem ./internal/qledger
+go test -tags devnet_integration -count=1 -timeout=8m -run '^TestHeightJournalQNR2Restart$' ./cmd/qnr2-node
+```
+
+Also test an older reader against an isolated copy. Require it to
+refuse version 3 without changing the file. Open a flat packed database
+created by that reader with the new binary, append a block, and verify
+that both binaries agree on the new tip and balances.

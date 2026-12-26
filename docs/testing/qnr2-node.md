@@ -19,7 +19,8 @@ network, `init --resident-index` selects a [memory-resident index](qnr2-resident
 for all five homes. Budget memory for every permanent ID and for a second
 index during recovery. The setting persists in the new application database.
 Separately, `init --packed-journal` selects [lossless per-block storage](qnr2-packed-journal.md)
-for the execution journal. Upgrade readers before using it. Existing
+for the execution journal. With both options, `--height-journal` can
+isolate large rows in separate buckets. Upgrade readers before using it. Existing
 databases keep their original layout.
 
 Start node1 through node4 in separate processes. For Docker mount only each

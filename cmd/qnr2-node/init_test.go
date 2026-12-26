@@ -157,13 +157,20 @@ func TestLiveInitBounds(t *testing.T) {
 }
 
 func TestResidentIndexInit(t *testing.T) {
-	for _, tc := range []struct{ resident, packed bool }{
-		{false, false}, {true, false}, {false, true}, {true, true},
+	for _, tc := range []storageProfile{
+		{}, {resident: true}, {packed: true}, {resident: true, packed: true},
+		{resident: true, packed: true, heightJournal: true},
 	} {
 		root := filepath.Join(t.TempDir(), "network")
 		args := []string{"init", "--experimental", "--root", root, "--compact-validators"}
+		if tc.heightJournal {
+			// The dependent options can appear in either order.
+			args = append(args, "--height-journal")
+		}
 		if tc.resident {
 			args = append(args, "--resident-index")
+		} else if tc.packed {
+			args = append(args, "--resident-index=false")
 		}
 		if tc.packed {
 			args = append(args, "--packed-journal")
@@ -184,9 +191,9 @@ func TestResidentIndexInit(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			resident, packed := db.ResidentIndex(), db.PackedJournal()
-			if err := db.Close(); err != nil || resident != tc.resident || packed != tc.packed {
-				t.Fatalf("node %d: resident=%t, packed=%t, expected %+v, close=%v", i, resident, packed, tc, err)
+			got := storageProfile{db.ResidentIndex(), db.PackedJournal(), db.HeightJournal()}
+			if err := db.Close(); err != nil || got != tc {
+				t.Fatalf("node %d: got %+v, expected %+v, close=%v", i, got, tc, err)
 			}
 		}
 	}
@@ -210,5 +217,29 @@ func TestPackedJournalInitOnly(t *testing.T) {
 	err := run(t.Context(), []string{"start", "--experimental", "--packed-journal", "--home", "unused"})
 	if err == nil || !strings.Contains(err.Error(), "flag provided but not defined: -packed-journal") {
 		t.Fatal("expected an init-only journal flag", err)
+	}
+}
+
+func TestHeightJournalInitOnly(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "network")
+	const resident, packed, height = "--resident-index", "--packed-journal", "--height-journal"
+	for _, options := range [][]string{
+		{height}, {packed, height}, {resident, height},
+		{resident + "=false", packed, height}, {resident, packed + "=false", height},
+		{resident, packed, height + "=false"}, {resident, packed, height, height},
+		{resident, packed, height, packed}, {resident, packed, height, resident},
+		{resident + "=false", packed, height, resident},
+	} {
+		args := append([]string{"init", "--experimental", "--root", root}, options...)
+		if err := run(t.Context(), args); err == nil {
+			t.Fatal("accepted invalid storage profile", options)
+		}
+		if _, err := os.Lstat(root); !os.IsNotExist(err) {
+			t.Fatal("invalid storage options created a network", err)
+		}
+	}
+	err := run(t.Context(), []string{"start", "--experimental", height, "--home", "unused"})
+	if err == nil || !strings.Contains(err.Error(), "flag provided but not defined: -height-journal") {
+		t.Fatal("expected an init-only height journal flag", err)
 	}
 }

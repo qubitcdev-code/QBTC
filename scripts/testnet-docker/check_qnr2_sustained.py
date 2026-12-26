@@ -12,7 +12,7 @@ from pathlib import Path
 import re
 from typing import NamedTuple
 
-from check_qnr2_concurrent import reconcile, timings, transaction
+from check_qnr2_concurrent import plain_replay, reconcile, storage_arguments, timings, transaction, unique, valid_storage
 from check_qnr2_live import digest, require, resources, summary, timestamp
 
 
@@ -146,12 +146,6 @@ def pinned_files(directory, pin, seconds=TWO_HOURS, workload=STANDARD):
                 header["last_results_hash"].lower() == report["results_hash"], "wrong signed successor")
     # Slots contain the voting public key, power and payout owner.
     return {manifest[start:start + 1952].hex() for start in range(44, offset, 1992)}
-
-
-def unique(pairs):
-    obj = dict(pairs)
-    require(len(obj) == len(pairs), "duplicate JSON field")
-    return obj
 
 
 def bounded_rows(path, limit=16 << 20):
@@ -569,17 +563,27 @@ def check_cold(directory, result, timeout=600, *, two_hours=False, trim_observer
     return dict(elapsed_ns=elapsed, heights=heights, stores=summary)
 
 
+def check_height_marker(record, enabled):
+    # Older archives carry no marker. Only an explicit JSON true selects the new layout.
+    require(record.get("height_journal") is True if enabled else "height_journal" not in record,
+            "wrong height journal profile")
+
+
 def check_index_profile(events, bench, resident_index, cold, report=None, workload=STANDARD, *, packed_journal=False,
-                        trim_observer_wal=False):
+                        height_journal=False, trim_observer_wal=False):
     """The live driver records its actual index. The controller checks each reopened store."""
+    require(valid_storage(resident_index, packed_journal, height_journal), "invalid height journal options")
     require(bench.get("resident_index", False) is resident_index, "wrong live replay index")
-    require("packed_journal" not in bench, "the live replay requires a plain journal")
+    require("packed_journal" not in bench and "height_journal" not in bench, "the live replay requires a plain journal")
     require("trim_observer_wal" not in bench, "unexpected observer WAL option on the live driver")
     ordered = workload == HIGH_RATE
     require(valid_journal_chain(report if report is not None else {}, ordered), "wrong report journal chain")
+    if report is not None:
+        require(plain_replay(report), "independent replay requires a plain journal and no replica storage flags")
     require("journal_chain" not in bench, "unexpected benchmark journal chain")
     for event in events:
         replica = event["kind"] in ("replica", "cold_replica")
+        check_height_marker(event, height_journal and (replica or event["kind"] in ("ready", "load")))
         if ordered and replica:
             require(event.get("journal_chain") == report["journal_chain"], "wrong replica journal chain")
         else:
@@ -632,8 +636,12 @@ def check_standard_labels(name, publication, result):
                     publication[key] == expected[key], f"unexpected {key} in {name}")
 
 
-def check_index_publication(directory, resident_index, *, packed_journal=False, trim_observer_wal=False,
+def check_index_publication(directory, resident_index, *, packed_journal=False, height_journal=False,
+                            trim_observer_wal=False,
                             result=None, manifest_pin=None, workload=STANDARD):
+    require(valid_storage(resident_index, packed_journal, height_journal), "invalid height journal options")
+    if result is not None:
+        check_height_marker(result, height_journal)
     if trim_observer_wal:
         require(result is not None and result.get("trim_observer_wal") is True and
                 result.get("resident_index", False) is resident_index and
@@ -652,6 +660,7 @@ def check_index_publication(directory, resident_index, *, packed_journal=False, 
                 check_standard_labels(name, publication, result)
             require(publication.get("resident_index", False) is resident_index, f"wrong index profile in {name}")
             require(publication.get("packed_journal", False) is packed_journal, f"wrong journal profile in {name}")
+            check_height_marker(publication, height_journal)
             require(publication.get("trim_observer_wal", False) is trim_observer_wal,
                     f"wrong observer WAL profile in {name}")
 
@@ -670,7 +679,8 @@ def check_capacity(result):
 
 
 def check(directory, seconds, compact=False, cold=False, *, include_diagnostics=False, manifest_pin=None,
-          resident_index=False, packed_journal=False, trim_observer_wal=False, target_tps=TARGET):
+          resident_index=False, packed_journal=False, height_journal=False, trim_observer_wal=False, target_tps=TARGET):
+    require(valid_storage(resident_index, packed_journal, height_journal), "invalid height journal options")
     workload = select_workload(target_tps, seconds)
     pinned = workload.pinned(seconds)
     budget = workload.budget(seconds)
@@ -698,7 +708,7 @@ def check(directory, seconds, compact=False, cold=False, *, include_diagnostics=
     bench = json.loads((directory / "benchmark.json").read_text(), object_pairs_hook=unique)
     report = json.loads((directory / "report.json").read_text(), object_pairs_hook=unique)
     check_index_profile(timeline, bench, resident_index, cold, report, workload, packed_journal=packed_journal,
-                        trim_observer_wal=trim_observer_wal)
+                        height_journal=height_journal, trim_observer_wal=trim_observer_wal)
     require(type(bench["rate"]) is int and bench["rate"] == workload.rate and
             type(bench["seconds"]) is int and bench["seconds"] == seconds, "wrong sustained profile")
     # Reject extra records without reading an unbounded receipt stream.
@@ -713,6 +723,8 @@ def check(directory, seconds, compact=False, cold=False, *, include_diagnostics=
         result["resident_index"] = True
     if packed_journal:
         result["packed_journal"] = True
+    if height_journal:
+        result["height_journal"] = True
     if trim_observer_wal:
         result["trim_observer_wal"] = True
     if budget:
@@ -757,6 +769,9 @@ def check_publication(directory, pin, result, seconds=TWO_HOURS, workload=STANDA
                 json.dumps(expected, sort_keys=True, allow_nan=False))
 
     require(valid_journal_chain(result, workload == HIGH_RATE), "wrong summary journal chain")
+    if "height_journal" in result:
+        require(result["height_journal"] is True and result.get("resident_index") is True and
+                result.get("packed_journal") is True, "wrong height journal profile")
     require(matches("summary.json", {k: v for k, v in result.items() if k != "diagnostics"}),
             "changed run summary")
     require(type(seconds) is int and (seconds in FULL_RUNS or (seconds == 30 and workload == HIGH_RATE)),
@@ -767,7 +782,8 @@ def check_publication(directory, pin, result, seconds=TWO_HOURS, workload=STANDA
         require(pin is None, "unexpected external manifest pin")
         pin = sha256((directory / "manifest.bin").read_bytes()).hexdigest()
     samples = [e for e in bounded_rows(directory / "events.jsonl") if e["kind"] == "stats"]
-    profile = {key: True for key in ("resident_index", "packed_journal", "trim_observer_wal") if result.get(key) is True}
+    profile = {key: True for key in ("resident_index", "packed_journal", "height_journal", "trim_observer_wal")
+               if result.get(key) is True}
     expected = dict(rate=workload.rate, seconds=seconds, **workload.markers(), policy="fifo", manifest_sha256=pin,
                     height=result["height"], app_hash=result["app_hash"], resources=summarize(samples),
                     min_free_bytes=result["observations"]["min_free_bytes"], **profile)
@@ -782,14 +798,15 @@ def main():
     parser.add_argument("--target-tps", type=int, choices=(TARGET, HIGH_RATE.target), default=TARGET)
     parser.add_argument("--manifest-pin", help="external manifest SHA-256 for 7200 seconds or 200 TPS")
     parser.add_argument("--compact-validators", action="store_true")
-    parser.add_argument("--resident-index", action="store_true", help="require a resident live index")
-    parser.add_argument("--packed-journal", action="store_true", help="require packed journals on all five replicas")
+    storage_arguments(parser)
     parser.add_argument("--cold-restart", action="store_true")
     parser.add_argument("--trim-observer-wal", action="store_true",
                         help="require observer WAL reclamation and complete transaction search evidence")
     parser.add_argument("--diagnostics", action="store_true", help="report short windows and five-minute latency trends")
     parser.add_argument("directory", type=Path)
     args = parser.parse_args()
+    if not valid_storage(args.resident_index, args.packed_journal, args.height_journal):
+        parser.error("--height-journal requires --resident-index and --packed-journal")
     if args.trim_observer_wal and not args.cold_restart:
         parser.error("--trim-observer-wal requires --cold-restart")
     if args.diagnostics and args.seconds not in LONG_RUNS:
@@ -807,8 +824,10 @@ def main():
     result = check(args.directory, args.seconds, args.compact_validators, args.cold_restart,
                    include_diagnostics=args.diagnostics, manifest_pin=args.manifest_pin,
                    resident_index=args.resident_index, packed_journal=args.packed_journal,
+                   height_journal=args.height_journal,
                    trim_observer_wal=args.trim_observer_wal, target_tps=args.target_tps)
     check_index_publication(args.directory, args.resident_index, packed_journal=args.packed_journal,
+                            height_journal=args.height_journal,
                             trim_observer_wal=args.trim_observer_wal, result=result, manifest_pin=args.manifest_pin,
                             workload=workload)
     if workload.pinned(args.seconds) and not args.trim_observer_wal:

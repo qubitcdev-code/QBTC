@@ -198,10 +198,26 @@ func openReplay(mode, path string, manifest []byte) (*qledger.Store, error) {
 	if err != nil {
 		return nil, err
 	}
-	if db.ResidentIndex() != resident || db.PackedJournal() {
+	if db.ResidentIndex() != resident || db.PackedJournal() || db.HeightJournal() {
 		return nil, errors.Join(mismatch, db.Close())
 	}
 	return db, nil
+}
+
+// Derive the exact mode from the reopened store. A per-height journal
+// also contains packed rows, but cannot satisfy a flat packed request.
+func replicaMode(db *qledger.Store) string {
+	mode := "replica"
+	if db.ResidentIndex() {
+		mode += "-resident"
+	}
+	if db.PackedJournal() {
+		mode += "-packed"
+	}
+	if db.HeightJournal() {
+		mode += "-height"
+	}
+	return mode
 }
 
 func run(args []string) error {
@@ -251,7 +267,7 @@ func run(args []string) error {
 		return err
 	}
 	switch profile, ordered := strings.CutSuffix(mode, "-ordered"); profile {
-	case "replica", "replica-resident", "replica-packed", "replica-resident-packed":
+	case "replica", "replica-resident", "replica-packed", "replica-resident-packed", "replica-resident-packed-height":
 		if len(args) != 3 && !(mode == "replica" && len(args) == 4) {
 			return mismatch
 		}
@@ -275,9 +291,7 @@ func run(args []string) error {
 			return err
 		}
 		defer db.Close()
-		resident := profile == "replica-resident" || profile == "replica-resident-packed"
-		packed := profile == "replica-packed" || profile == "replica-resident-packed"
-		if db.ResidentIndex() != resident || db.PackedJournal() != packed {
+		if replicaMode(db) != profile {
 			return fmt.Errorf("%w: unexpected replica storage profile", mismatch)
 		}
 		return report.check(db, os.Stdout)

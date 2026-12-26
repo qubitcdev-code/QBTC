@@ -155,6 +155,11 @@ class Sustained(unittest.TestCase):
                          "--cold-restart"],
                         ["--rate", "100", "--resident-index"],
                         ["--rate", "100", "--packed-journal"],
+                        ["--rate", "100", "--resident-index", "--packed-journal", "--height-journal"],
+                        ["--sustain", "--height-journal"],
+                        ["--sustain", "--resident-index", "--height-journal"],
+                        ["--sustain", "--packed-journal", "--height-journal"],
+                        ["--sustain", "--resident-index", "--packed-journal", "--height-journal", "--height-journal"],
                         ["--sustain", "--seconds", "300", "--compact-validators", "--trim-observer-wal"],
                         ["--sustain", "--seconds", "1800"], ["--sustain", "--seconds", "1800", "--compact-validators"],
                         ["--rate", "100", "--seconds", "1800", "--compact-validators", "--cold-restart"],
@@ -180,6 +185,13 @@ class Sustained(unittest.TestCase):
                     patch.object(bench, "run") as run:
                 bench.main()
             self.assertTrue(run.call_args.args[0].resident_index)
+            args[-1] = str(Path(temp) / "height")
+            flags = ["--sustain", "--resident-index", "--packed-journal", "--height-journal"]
+            with patch("sys.argv", args + flags), patch.object(bench.os, "umask"), \
+                    patch.object(bench.shutil, "disk_usage", return_value=Namespace(free=12 << 30)), \
+                    patch.object(bench, "run") as run:
+                bench.main()
+            self.assertTrue(run.call_args.args[0].height_journal)
 
     def test_long_status(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -274,7 +286,7 @@ class Sustained(unittest.TestCase):
                         bench.check_space("work", "/docker", minimum)
 
     def simulate(self, seconds=30, fault=None, expected=None, compact=False, collected=False, resident=False,
-                 cold=False, packed=False, trim=False, high=False):
+                 cold=False, packed=False, trim=False, high=False, height_journal=False):
         with tempfile.TemporaryDirectory() as temp, patch("sys.stdout", io.StringIO()) as output:
             work = Path(temp).resolve()
             evidence = work / "out"
@@ -287,7 +299,7 @@ class Sustained(unittest.TestCase):
                              seconds=seconds, target_tps=200 if high else None,
                              policy="fifo", sustain=True, compact_validators=compact, resident_index=resident,
                              cold_restart=cold or fault == "audit" or (long_run and seconds != 30), packed_journal=packed,
-                             trim_observer_wal=trim)
+                             trim_observer_wal=trim, height_journal=height_journal)
             profile = {"resident_index": True} if resident else {}
             if trim:
                 profile["trim_observer_wal"] = True
@@ -297,12 +309,17 @@ class Sustained(unittest.TestCase):
             if packed:
                 replica += "-packed"
                 profile["packed_journal"] = True
+            if height_journal:
+                replica = "replica-resident-packed-height"
+                profile["height_journal"] = True
             if high:
                 replica += "-ordered"
             root, pin = "a" * 64, sha256(b"coordinator").hexdigest()
             chain = "bc" * 32
             ordered = dict(journal_chain=chain) if high else {}
             record = dict(height=51, app_hash=root, **ordered)
+            if fault == "height-replay":
+                record["height_journal"] = True
             if fault == "missing-chain":
                 del record["journal_chain"]
             if fault == "unexpected-chain":
@@ -327,6 +344,7 @@ class Sustained(unittest.TestCase):
                     self.assertIn("--internal", parts)
                     return "private-network"
                 if parts[0] == "run":
+                    self.assertEqual(parts.count("--height-journal"), int(height_journal and "init" in parts))
                     volume, = [v for v in parts if isinstance(v, str) and v.endswith(":/tmp")]
                     self.assertNotIn(volume, scratch)
                     scratch.add(volume)
@@ -367,6 +385,8 @@ class Sustained(unittest.TestCase):
                         meta["resident_index"] = True
                     if fault == "journal":
                         meta["packed_journal"] = True
+                    if fault == "height-driver":
+                        meta["height_journal"] = False
                     if fault == "observer":
                         meta["trim_observer_wal"] = True
                     if fault == "index":
@@ -528,6 +548,8 @@ class Sustained(unittest.TestCase):
                 if event["kind"] in ("ready", "load", "replica", "cold_replica"):
                     self.assertIs(event.get("resident_index", False), resident)
                     self.assertIs(event.get("packed_journal", False), packed)
+                    self.assertIs(event.get("height_journal"), True if height_journal else None)
+                    self.assertEqual("height_journal" in event, height_journal)
                     self.assertIs(event.get("trim_observer_wal", False), trim)
                     for key, value in markers.items():
                         self.assertEqual(event[key], value)
@@ -540,6 +562,8 @@ class Sustained(unittest.TestCase):
                 self.assertEqual(resources[key], value)
             self.assertIs(resources.get("resident_index", False), resident)
             self.assertIs(resources.get("packed_journal", False), packed)
+            self.assertEqual("height_journal" in resources, height_journal)
+            self.assertIs(resources.get("height_journal", False), height_journal)
             self.assertIs(resources.get("trim_observer_wal", False), trim)
             self.assertEqual(resources["manifest_sha256"], pin)
             self.assertEqual(resources["min_free_bytes"], floor)
@@ -566,6 +590,18 @@ class Sustained(unittest.TestCase):
 
     def test_combined_cold_storage(self):
         self.simulate(300, compact=True, cold=True, collected=True, resident=True, packed=True, trim=True)
+
+    def test_height_journal(self):
+        storage = dict(resident=True, packed=True, height_journal=True)
+        self.simulate(**storage)
+        self.simulate(300, high=True, compact=True, cold=True, collected=True, trim=True, **storage)
+        self.simulate(fault="height-driver", expected="wrong workload profile", **storage)
+        self.simulate(fault="height-replay", expected="plain journal", **storage)
+        for resident, packed in ((False, False), (False, True), (True, False)):
+            args = Namespace(sustain=True, height_journal=True, resident_index=resident, packed_journal=packed)
+            with patch.object(bench, "docker") as docker, self.assertRaisesRegex(RuntimeError, "height-journal"):
+                bench.run(args, None)
+            docker.assert_not_called()
 
     def test_high_rate_storage(self):
         self.simulate(30, high=True, collected=True, resident=True, packed=True)
