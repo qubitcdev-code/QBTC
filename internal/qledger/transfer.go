@@ -46,7 +46,8 @@ func transfer(raw []byte, network utxo.Hash, height int64, remaining *int,
 	if len(raw) > utxo.MaxTransactionBytes || !bytes.HasPrefix(raw, []byte(magic)) {
 		return zero, utxo.ErrEncoding
 	}
-	tx, err := utxo.DecodeTransaction(raw[len(magic):])
+	var buf utxo.TransactionBuffer
+	tx, err := buf.Decode(raw[len(magic):])
 	if err != nil {
 		return zero, err
 	}

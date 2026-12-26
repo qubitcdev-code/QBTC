@@ -117,7 +117,27 @@ func DecodeTransaction(raw []byte) (Transaction, error) {
 	return tx, err
 }
 
+// TransactionBuffer provides caller-owned storage for a single input,
+// witness and output. Its zero value is ready to use.
+type TransactionBuffer struct {
+	input   [1]Outpoint
+	output  [1]Output
+	witness [1]Witness
+}
+
+// Decode checks the same wire rules as DecodeTransaction. The result may
+// borrow storage until the next call on b. Do not share b between callers.
+// Larger transactions allocate the additional slices they need.
+func (b *TransactionBuffer) Decode(raw []byte) (Transaction, error) {
+	tx, _, err := b.decode(raw)
+	return tx, err
+}
+
 func decodeTransaction(raw []byte) (Transaction, []byte, error) {
+	return (*TransactionBuffer)(nil).decode(raw)
+}
+
+func (b *TransactionBuffer) decode(raw []byte) (Transaction, []byte, error) {
 	if len(raw) < 38 || len(raw) > MaxTransactionBytes {
 		return Transaction{}, nil, fmt.Errorf("%w: transaction size", ErrEncoding)
 	}
@@ -138,11 +158,19 @@ func decodeTransaction(raw []byte) (Transaction, []byte, error) {
 
 	var tx Transaction
 	copy(tx.NetworkID[:], raw[2:34])
-	tx.Inputs = make([]Outpoint, numInputs)
+	if b != nil && numInputs == 1 {
+		tx.Inputs = b.input[:]
+	} else {
+		tx.Inputs = make([]Outpoint, numInputs)
+	}
 	for i := range tx.Inputs {
 		tx.Inputs[i] = readOutpoint(raw[36+i*inputSize:])
 	}
-	tx.Outputs = make([]Output, numOutputs)
+	if b != nil && numOutputs == 1 {
+		tx.Outputs = b.output[:]
+	} else {
+		tx.Outputs = make([]Output, numOutputs)
+	}
 	for i := range tx.Outputs {
 		output := readOutput(raw[outputOffset+i*outputSize:])
 		if output.ConditionType != ConditionMLDSA65 {
@@ -150,7 +178,11 @@ func decodeTransaction(raw []byte) (Transaction, []byte, error) {
 		}
 		tx.Outputs[i] = output
 	}
-	tx.Witnesses = make([]Witness, numInputs)
+	if b != nil && numInputs == 1 {
+		tx.Witnesses = b.witness[:]
+	} else {
+		tx.Witnesses = make([]Witness, numInputs)
+	}
 	for i := range tx.Witnesses {
 		offset := bodySize + i*witnessSize
 		copy(tx.Witnesses[i].PublicKey[:], raw[offset:offset+mldsa65.PublicKeySize])

@@ -13,16 +13,23 @@ import (
 // goroutines can finish a block-store lookup after Node.OnStop closes its DB.
 // Once the block store is closed, late lookups see an unavailable block.
 func OpenDB(ctx *cfg.DBContext) (dbm.DB, error) {
-	return OpenDBWithWriteBuffer(ctx, 0)
+	return TableOptions{}.OpenDB(ctx)
 }
 
-// OpenDBWithWriteBuffer adjusts only GoLevelDB's in-memory flush threshold.
-// A zero size uses the standard provider. Both paths guard late gossip reads.
-func OpenDBWithWriteBuffer(ctx *cfg.DBContext, size int) (dbm.DB, error) {
+// TableOptions sets GoLevelDB table sizes in bytes. The zero value uses
+// the standard provider. All paths guard late block store reads.
+type TableOptions struct {
+	WriteBuffer int
+	BlockSize   int
+}
+
+func (o TableOptions) OpenDB(ctx *cfg.DBContext) (dbm.DB, error) {
 	var db dbm.DB
 	var err error
-	if size > 0 && dbm.BackendType(ctx.Config.DBBackend) == dbm.GoLevelDBBackend {
-		db, err = dbm.NewGoLevelDBWithOpts(ctx.ID, ctx.Config.DBDir(), &opt.Options{WriteBuffer: size})
+	if o != (TableOptions{}) && dbm.BackendType(ctx.Config.DBBackend) == dbm.GoLevelDBBackend {
+		db, err = dbm.NewGoLevelDBWithOpts(ctx.ID, ctx.Config.DBDir(), &opt.Options{
+			WriteBuffer: o.WriteBuffer, BlockSize: o.BlockSize,
+		})
 	} else {
 		db, err = cfg.DefaultDBProvider(ctx)
 	}

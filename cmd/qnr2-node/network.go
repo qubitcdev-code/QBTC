@@ -51,21 +51,26 @@ func (n labNetwork) databaseProvider(id identity) cfg.DBProvider {
 		return cometnode.OpenDB
 	}
 	return func(ctx *cfg.DBContext) (dbm.DB, error) {
-		return cometnode.OpenDBWithWriteBuffer(ctx, id.writeBuffer(ctx.ID))
+		return id.tableOptions(ctx.ID).OpenDB(ctx)
 	}
 }
 
 // Vary the threshold across validators ingesting the same blocks on one disk.
 // The observer retains full history. No additional stores are opened.
-func (id identity) writeBuffer(store string) int {
+func (id identity) tableOptions(store string) cometnode.TableOptions {
 	const mib = 1 << 20
 	switch store {
 	case "blockstore":
-		return min(20+4*id.Index, 32) * mib
+		return cometnode.TableOptions{WriteBuffer: min(20+4*id.Index, 32) * mib}
 	case "tx_index":
-		return 24 * mib
+		if id.Index == validators {
+			// Several signed transfers fit in one observer table block.
+			// Limit the additional read cost of a point lookup.
+			return cometnode.TableOptions{WriteBuffer: 64 * mib, BlockSize: 16 << 10}
+		}
+		return cometnode.TableOptions{WriteBuffer: 24 * mib}
 	}
-	return 0
+	return cometnode.TableOptions{}
 }
 
 func (n labNetwork) host(index int) netip.Addr {
