@@ -395,17 +395,26 @@ func TestResidentReadAheadDecisionOrder(t *testing.T) {
 // A malformed suffix without a matching decision leaves a complete
 // original history. Only the scan error can keep that prefix from passing.
 func TestResidentReadAheadInvalidSuffix(t *testing.T) {
-	for name, packed := range map[string]bool{"plain": false, "packed": true} {
-		t.Run(name, func(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		packed bool
+		size   int
+	}{
+		{"short plain", false, 1},
+		{"short packed", true, 1},
+		{"mapped plain", false, 2 * os.Getpagesize()},
+		{"mapped packed", true, 2 * os.Getpagesize()},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "store")
-			a := recoveryHistory(t, path, packed)
+			a := recoveryHistory(t, path, tc.packed)
 			s := a.Store()
 			appMust(t, s.db.Update(func(tx *bolt.Tx) error {
 				j, err := journalFor(tx)
 				if err != nil {
 					return err
 				}
-				return j.Put(heightKey(s.tip.state.height+1), []byte{42})
+				return j.Put(heightKey(s.tip.state.height+1), bytes.Repeat([]byte{42}, tc.size))
 			}))
 			requireRecoveryFailure(t, a, path, errStore)
 		})

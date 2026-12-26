@@ -473,7 +473,7 @@ func (s *Store) replay(g State, index *qtree.Resident, export *snapshotExport, s
 				}
 			}
 		}
-		scan := replayScan{b, cursor, decided}
+		scan := replayScan{rows: b, journal: cursor, decisions: decided}
 		walk := scan.walk
 		if memory != nil {
 			walk = scan.readAhead

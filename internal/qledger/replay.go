@@ -12,6 +12,7 @@ import (
 type replayScan struct {
 	rows               journalRows
 	journal, decisions *bolt.Cursor
+	hint               bool
 }
 
 func (r replayScan) walk(first int64, apply func(Block, []byte) error) error {
@@ -19,6 +20,9 @@ func (r replayScan) walk(first int64, apply func(Block, []byte) error) error {
 	for k, disk := r.journal.Next(); k != nil; k, disk = r.journal.Next() {
 		if h < 1 || !bytes.Equal(k, heightKey(h)) {
 			return errStore
+		}
+		if r.hint {
+			hintJournalRead(disk, r.rows.packed)
 		}
 		v, err := r.rows.decode(disk)
 		if err != nil {
@@ -53,6 +57,7 @@ func (r replayScan) readAhead(first int64, apply func(Block, []byte) error) erro
 	stop := make(chan struct{})
 	var reader sync.WaitGroup
 	var readErr error
+	r.hint = true
 	reader.Go(func() {
 		defer close(rows)
 		readErr = r.walk(first, func(b Block, row []byte) error {
