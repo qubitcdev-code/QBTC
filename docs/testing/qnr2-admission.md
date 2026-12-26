@@ -38,6 +38,21 @@ These changes are local to the experiment. FIFO, claim and transfer
 rules, signer persistence, storage formats and protocol commitments stay
 unchanged.
 
+## Backlog and idle gossip
+
+At 220 one-input payments per second, even a stream of full 128-input
+blocks needs an average interval of at most 128/220 seconds (about
+582 ms). Outstanding payments also require more rechecks while the
+mempool is locked. Separating read-only work cannot fix that backlog.
+
+In the local `--throughput` profile, poll for pending proposals, parts
+and votes after 20 ms of idle gossip instead of the default 100 ms.
+This is a retry interval when a peer has nothing to send. More frequent
+wakeups may increase CPU use, and shorter blocks can cost more storage
+per transfer. Keep the 250 ms commit timeout, all round deadlines,
+peer rate limits, rechecks and the existing mempool and block limits.
+Leave the regular and soak profiles at the engine defaults.
+
 ## Acceptance
 
 - Hold a read-only proposal open through the real local ABCI client.
@@ -51,6 +66,9 @@ unchanged.
   and resident trees. Run the package tests with the Go race detector.
 - Exercise connection reuse and the scheduler's 33rd request. Require
   exactly one request per payment, including uncertain outcomes.
+- Check both idle intervals on the same host. Compare full blocks,
+  peak unconfirmed payments, guest writes, CPU and cold recovery.
+  Keep any interrupted schedules separate from completed trials.
 - Run the [200 TPS profile](qnr2-200.md) with the existing 128-input limit
   and 220 offers per second. Confirm 396,000 distinct payments, check
   every rolling minute and drain, replay the signed history, reconcile

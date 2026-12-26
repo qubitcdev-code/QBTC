@@ -146,6 +146,9 @@ func (network labNetwork) configuration(home string, id identity) *cfg.Config {
 		cfg.Consensus.TimeoutCommit = 5 * time.Second
 	} else if network.throughput {
 		cfg.Consensus.TimeoutCommit = 250 * time.Millisecond
+		// Poll idle peers for pending proposals and votes more often.
+		// A full mempool increases recheck time during each commit.
+		cfg.Consensus.PeerGossipSleepDuration = 20 * time.Millisecond
 	}
 	cfg.Storage.DiscardABCIResponses = false
 	if id.Retention == compactProfile {

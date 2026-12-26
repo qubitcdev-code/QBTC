@@ -25,7 +25,9 @@ five nodes. The ordinary timeout remains one second. The five-second
 `--soak` setting and `--throughput` are mutually exclusive. Actual block
 intervals include consensus and application work. The throughput profile
 also uses [larger block and index write buffers](qnr2-write-pressure.md)
-to reduce repeated compaction at the cost of additional memory.
+to reduce repeated compaction at the cost of additional memory and
+[a 20 ms idle gossip interval](qnr2-admission.md#backlog-and-idle-gossip)
+to limit backlog during admission.
 
 Initialize with `--bench-grants 1024`. The 100 QBTC mining allocation
 splits exactly into 1,024 equal grants. They serve as independent transfer
