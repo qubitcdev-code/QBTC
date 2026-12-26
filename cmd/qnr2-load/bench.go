@@ -31,6 +31,7 @@ type receipt struct {
 }
 
 const confirmationDrain = 150 * time.Second
+const broadcastSlots = 32
 
 // A fetch can finish the last batch after the drain deadline. Check the
 // recorded confirmation times independently of the later worker join.
@@ -77,7 +78,7 @@ func (w *workload) presign(db *qledger.Store, n int) ([][]byte, []receipt, error
 // The scheduler writes admission fields only. The replay loop owns the
 // inclusion fields. Join every worker before serializing receipts.
 func offer(ctx context.Context, c *rpc.HTTP, start time.Time, rate int, lanes []chan []byte, rows []receipt) error {
-	slots := make(chan struct{}, 32)
+	slots := make(chan struct{}, broadcastSlots)
 	var wg sync.WaitGroup
 	defer wg.Wait()
 	for i := range rows {

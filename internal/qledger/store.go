@@ -31,7 +31,7 @@ type checkpoint struct {
 // Store publishes a new checkpoint only after the durable write succeeds.
 // The host must authenticate the decided blocks and pin the trusted tip.
 type Store struct {
-	mu           sync.Mutex
+	mu           sync.RWMutex
 	db           *bolt.DB
 	manifest     []byte
 	pin          utxo.Hash
