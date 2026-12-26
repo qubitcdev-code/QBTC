@@ -8,8 +8,6 @@ import (
 	"encoding/binary"
 	"errors"
 	"math"
-	"math/big"
-	"slices"
 	"time"
 
 	ml "github.com/cometbft/cometbft/crypto/mldsa65"
@@ -38,16 +36,12 @@ func digest(label string, parts ...[]byte) utxo.Hash {
 }
 
 func readAmount(b []byte) (utxo.Amount, error) {
-	raw := [16]byte(b)
-	slices.Reverse(raw[:])
-	return utxo.ParseAmount(new(big.Int).SetBytes(raw[:]).String())
+	return utxo.AmountFromAtomicBytesLE([16]byte(b))
 }
 
 func amountBytes(a utxo.Amount) []byte {
-	n, _ := new(big.Int).SetString(a.String(), 10)
-	raw := n.FillBytes(make([]byte, 16))
-	slices.Reverse(raw)
-	return raw
+	raw := a.AtomicBytesLE()
+	return raw[:]
 }
 
 // GrantCount returns the number of independent grants in a valid manifest.

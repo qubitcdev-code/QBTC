@@ -30,6 +30,25 @@ func bufferWire(t testing.TB, inputs, outputs int, mark byte) []byte {
 	return wire
 }
 
+func TestAtomicBytesLEUncheckedWire(t *testing.T) {
+	raw := bufferWire(t, 1, 1, 1)
+	const offset = 38 + inputSize
+	units := bytes.Repeat([]byte{0xff}, amountSize)
+	copy(raw[offset:], units)
+	var buffer TransactionBuffer
+	tx, err := buffer.Decode(raw)
+	if err != nil {
+		t.Fatalf("structural decode failed before validation: %v", err)
+	}
+	got := tx.Outputs[0].Amount.AtomicBytesLE()
+	if !bytes.Equal(got[:], units) {
+		t.Fatal("structural decode changed the amount")
+	}
+	if a, err := AmountFromAtomicBytesLE(got); !errors.Is(err, ErrAmount) || !a.IsZero() {
+		t.Fatalf("checked decode returned %v, %v", a, err)
+	}
+}
+
 func TestTransactionBuffer(t *testing.T) {
 	var b TransactionBuffer
 	original := bufferWire(t, 1, 1, 1)

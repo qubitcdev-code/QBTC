@@ -16,7 +16,10 @@ type Coin struct {
 }
 
 func (c Coin) encode() []byte {
-	b := append(amountBytes(c.Value), utxo.ConditionMLDSA65)
+	raw := c.Value.AtomicBytesLE()
+	b := make([]byte, 0, 57)
+	b = append(b, raw[:]...)
+	b = append(b, utxo.ConditionMLDSA65)
 	b = append(b, c.Owner[:]...)
 	return le.AppendUint64(b, uint64(c.First))
 }

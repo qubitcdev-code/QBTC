@@ -31,6 +31,28 @@ func TestCoinBytes(t *testing.T) {
 	}
 }
 
+func TestCoinAmountLayout(t *testing.T) {
+	amount, err := utxo.ParseQBTC("1.000000000000000001")
+	if err != nil {
+		t.Fatal(err)
+	}
+	coin := Coin{Value: amount, Owner: utxo.Hash{0: 7, 31: 9}, First: 0x0102}
+	want := [57]byte{
+		0x01, 0x00, 0x64, 0xa7, 0xb3, 0xb6, 0xe0, 0x0d,
+		16: utxo.ConditionMLDSA65, 17: 7, 48: 9, 49: 2, 50: 1,
+	}
+	if got := coin.encode(); !bytes.Equal(got, want[:]) {
+		t.Fatalf("encoded coin %x, want %x", got, want)
+	}
+	if got, err := decodeCoin(want[:]); err != nil || got != coin {
+		t.Fatalf("decoded coin %v, %v, want %v", got, err, coin)
+	}
+	clear(want[:16])
+	if _, err := decodeCoin(want[:]); !errors.Is(err, errInvalid) {
+		t.Fatalf("zero coin returned %v", err)
+	}
+}
+
 func TestQNR2Transfer(t *testing.T) {
 	units := utxo.AmountFromUint64
 	network, to := utxo.Hash{1}, utxo.Hash{2}

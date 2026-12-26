@@ -134,6 +134,24 @@ func (a *Amount) UnmarshalJSON(raw []byte) error {
 	return err
 }
 
+// AtomicBytesLE encodes the exact atomic units in the fixed-width
+// little-endian representation used by wire version 2. Like the wire
+// encoder, it preserves the bits even for an unvalidated transaction.
+func (a Amount) AtomicBytesLE() [amountSize]byte {
+	var out [amountSize]byte
+	return [amountSize]byte(a.appendLE(out[:0]))
+}
+
+// AmountFromAtomicBytesLE decodes fixed-width atomic units and rejects
+// values above the protocol limit.
+func AmountFromAtomicBytesLE(raw [amountSize]byte) (Amount, error) {
+	a := readAmountLE(raw[:])
+	if a.Cmp(MaxAmount()) > 0 {
+		return Amount{}, ErrAmount
+	}
+	return a, nil
+}
+
 func (a Amount) appendLE(raw []byte) []byte {
 	raw = binary.LittleEndian.AppendUint64(raw, a.lo)
 	return binary.LittleEndian.AppendUint64(raw, a.hi)
