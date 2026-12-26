@@ -80,6 +80,19 @@ func (s *Store) readCheckpoint(height int64, requireFullHistory bool) (root, cha
 			return err
 		}
 		root, chain = utxo.Hash(raw[:32]), utxo.Hash(raw[32:64])
+		// The exact tip is pinned above. Bind an older row to its slot
+		// when the predecessor is retained. A valid envelope alone could
+		// belong to another height. This local check does not replace
+		// comparison with a signed successor or a full audit.
+		if height > s.base && height < s.tip.state.height {
+			previous, err := j.read(height - 1)
+			if err != nil {
+				return err
+			}
+			if journalChain(utxo.Hash(previous[32:64]), root, height, raw[64:]) != chain {
+				return errStore
+			}
+		}
 		return nil
 	})
 	if err != nil {

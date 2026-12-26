@@ -9,25 +9,81 @@ import (
 	bolt "go.etcd.io/bbolt"
 )
 
-var packedJournal = []byte("QNR2/journal/2")
+var (
+	journalPrefix = []byte("QNR2/journal/")
+	journal       = []byte("QNR2/journal/1")
+	packedJournal = []byte("QNR2/journal/2")
+	heightJournal = []byte("QNR2/journal/3")
+	heightRow     = []byte("row")
+)
 
 type journalRows struct {
 	*bolt.Bucket
-	packed bool
+	packed, byHeight bool
 }
 
-// Choose exactly one layout. Portable restores always use the original
-// journal. The genesis row is identical in both buckets.
+// A prefix seek catches unknown and competing versions even on a live
+// store. Portable restores always use the original journal.
 func journalFor(tx *bolt.Tx) (journalRows, error) {
-	plain, packed := tx.Bucket(journal), tx.Bucket(packedJournal)
+	cursor := tx.Cursor()
+	name, _ := cursor.Seek(journalPrefix)
+	if !bytes.HasPrefix(name, journalPrefix) {
+		return journalRows{}, errStore
+	}
+	if extra, _ := cursor.Next(); bytes.HasPrefix(extra, journalPrefix) {
+		return journalRows{}, errStore
+	}
+	b := tx.Bucket(name)
+	if b == nil {
+		return journalRows{}, errStore
+	}
 	switch {
-	case plain != nil && packed == nil:
-		return journalRows{plain, false}, nil
-	case plain == nil && packed != nil && tx.Bucket(snapshotBucket) == nil:
-		return journalRows{packed, true}, nil
+	case bytes.Equal(name, journal):
+		return journalRows{Bucket: b}, nil
+	case bytes.Equal(name, packedJournal), bytes.Equal(name, heightJournal):
+		if tx.Bucket(snapshotBucket) != nil {
+			return journalRows{}, errStore
+		}
+		return journalRows{Bucket: b, packed: true, byHeight: bytes.Equal(name, heightJournal)}, nil
 	default:
 		return journalRows{}, errStore
 	}
+}
+
+// Genesis stays a direct value in every layout. In version 3 the
+// positive-height slots must be buckets with exactly one direct value.
+// The returned bytes belong to the transaction, like Bucket.Get.
+func (j journalRows) raw(key, direct []byte) ([]byte, error) {
+	if !j.byHeight || bytes.Equal(key, heightKey(0)) {
+		if direct == nil {
+			return nil, errStore
+		}
+		return direct, nil
+	}
+	if direct != nil {
+		return nil, errStore
+	}
+	child := j.Bucket.Bucket(key)
+	if child == nil {
+		return nil, errStore
+	}
+	cursor := child.Cursor()
+	k, value := cursor.First()
+	if !bytes.Equal(k, heightRow) || value == nil {
+		return nil, errStore
+	}
+	if extra, _ := cursor.Next(); extra != nil {
+		return nil, errStore
+	}
+	return value, nil
+}
+
+func (j journalRows) last(cursor *bolt.Cursor, height int64) ([]byte, error) {
+	key, direct := cursor.Last()
+	if !bytes.Equal(key, heightKey(height)) {
+		return nil, errStore
+	}
+	return j.raw(key, direct)
 }
 
 func (j journalRows) decode(data []byte) ([]byte, error) {
@@ -41,7 +97,11 @@ func (j journalRows) decode(data []byte) ([]byte, error) {
 }
 
 func (j journalRows) read(h int64) ([]byte, error) {
-	raw := j.Get(heightKey(h))
+	key := heightKey(h)
+	raw, err := j.raw(key, j.Get(key))
+	if err != nil {
+		return nil, err
+	}
 	if h == 0 {
 		if len(raw) != 96 {
 			return nil, errStore
@@ -49,6 +109,21 @@ func (j journalRows) read(h int64) ([]byte, error) {
 		return raw, nil
 	}
 	return j.decode(raw)
+}
+
+func (j journalRows) appendRow(h int64, data []byte) error {
+	if h < 1 {
+		return errStore
+	}
+	key := heightKey(h)
+	if !j.byHeight {
+		return j.Put(key, data)
+	}
+	child, err := j.CreateBucket(key)
+	if err != nil {
+		return err
+	}
+	return child.Put(heightRow, data)
 }
 
 func (c *checkpoint) diskRow() []byte {
@@ -65,7 +140,7 @@ func (c *checkpoint) writePrepared(tx *bolt.Tx) error {
 	if err != nil || j.packed != (c.encoded != nil) {
 		return errStore
 	}
-	return j.Put(heightKey(c.state.height), c.diskRow())
+	return j.appendRow(c.state.height, c.diskRow())
 }
 
 // Keep the exact bytes given to bbolt. Recompressing a row later could
@@ -81,7 +156,7 @@ func (c *checkpoint) writeJournal(tx *bolt.Tx) error {
 			return err
 		}
 	}
-	return j.Put(heightKey(c.state.height), c.diskRow())
+	return j.appendRow(c.state.height, c.diskRow())
 }
 
 const (

@@ -15,7 +15,6 @@ import (
 	bolt "go.etcd.io/bbolt"
 )
 
-var journal = []byte("QNR2/journal/1")
 var errStore = errors.New("inconsistent QNR2 store")
 
 type checkpoint struct {
@@ -41,6 +40,7 @@ type Store struct {
 	failure      error
 	hasDecisions bool
 	packed       bool
+	byHeight     bool
 	hook         func(string) error // private commit and recovery cut tests
 }
 
@@ -51,11 +51,16 @@ const (
 	createResident
 	createPacked
 	createPackedResident
+	createHeightJournal
 	requireReplica
 )
 
-func (m openMode) resident() bool  { return m == createResident || m == createPackedResident }
-func (m openMode) packed() bool    { return m == createPacked || m == createPackedResident }
+func (m openMode) resident() bool {
+	return m == createResident || m == createPackedResident || m == createHeightJournal
+}
+func (m openMode) packed() bool {
+	return m == createPacked || m == createPackedResident || m == createHeightJournal
+}
 func (m openMode) exclusive() bool { return m.resident() || m.packed() }
 
 // Height keys sort in replay order. Record values are local storage, not
@@ -158,7 +163,7 @@ func genesisCheckpoint(g State, root utxo.Hash) checkpoint {
 	return checkpoint{state: g, root: root, chain: chain, row: data}
 }
 
-func seed(tx *bolt.Tx, g State, resident, packed bool) (checkpoint, error) {
+func seed(tx *bolt.Tx, g State, resident bool, name []byte) (checkpoint, error) {
 	if resident {
 		index, err := qtree.InitResident(tx)
 		if err != nil {
@@ -173,10 +178,6 @@ func seed(tx *bolt.Tx, g State, resident, packed bool) (checkpoint, error) {
 		return checkpoint{}, err
 	}
 	c := genesisCheckpoint(g, root)
-	name := journal
-	if packed {
-		name = packedJournal
-	}
 	bucket, err := tx.CreateBucket(name)
 	if err != nil {
 		return checkpoint{}, err
@@ -198,7 +199,13 @@ func create(path string, g State, mode openMode) error {
 	if err != nil {
 		return err
 	}
-	err = db.Update(func(tx *bolt.Tx) error { _, err := seed(tx, g, mode.resident(), mode.packed()); return err })
+	name := journal
+	if mode == createHeightJournal {
+		name = heightJournal
+	} else if mode.packed() {
+		name = packedJournal
+	}
+	err = db.Update(func(tx *bolt.Tx) error { _, err := seed(tx, g, mode.resident(), name); return err })
 	closeErr := db.Close()
 	if err != nil {
 		return err
@@ -213,14 +220,6 @@ func checkNetwork(tx *bolt.Tx, network utxo.Hash) error {
 	b, err := journalFor(tx)
 	if err != nil {
 		return err
-	}
-	if err := tx.ForEach(func(name []byte, _ *bolt.Bucket) error {
-		if bytes.HasPrefix(name, []byte("QNR2/journal/")) && !bytes.Equal(name, journal) && !bytes.Equal(name, packedJournal) {
-			return errStore
-		}
-		return nil
-	}); err != nil {
-		return errStore
 	}
 	initial := b.Get(heightKey(0))
 	if len(initial) != 96 || !bytes.Equal(initial[64:], network[:]) {
@@ -259,8 +258,17 @@ func CreatePacked(path string, manifest []byte, resident bool) (*Store, error) {
 	return openStore(path, manifest, utxo.Hash{}, mode)
 }
 
-// PackedJournal reports the immutable journal layout selected on open.
+// CreateHeightJournal requires a new database and selects a resident
+// index with each packed block in its own bucket. Reopen with Open.
+func CreateHeightJournal(path string, manifest []byte) (*Store, error) {
+	return openStore(path, manifest, utxo.Hash{}, createHeightJournal)
+}
+
+// PackedJournal reports whether the store uses packed block envelopes.
 func (s *Store) PackedJournal() bool { return s.packed }
+
+// HeightJournal reports whether positive heights have separate buckets.
+func (s *Store) HeightJournal() bool { return s.byHeight }
 
 // ResidentIndex reports the selected storage mode of the open store.
 func (s *Store) ResidentIndex() bool {
@@ -341,7 +349,7 @@ func openStore(path string, manifest []byte, pin utxo.Hash, mode openMode) (*Sto
 		if err != nil {
 			return err
 		}
-		s.packed = j.packed
+		s.packed, s.byHeight = j.packed, j.byHeight
 		s.hasDecisions = tx.Bucket(decisions) != nil
 		if mode == requireReplica && !s.hasDecisions {
 			return errStore
@@ -352,8 +360,10 @@ func openStore(path string, manifest []byte, pin utxo.Hash, mode openMode) (*Sto
 		}
 		// Portable imports always use the disk-backed tree. Never
 		// silently substitute another profile for a requested creation.
-		if (index != nil && pin != (utxo.Hash{})) ||
-			(mode.exclusive() && ((index != nil) != mode.resident() || s.packed != mode.packed())) {
+		if (index != nil && pin != (utxo.Hash{})) || (s.byHeight && index == nil) {
+			return errStore
+		}
+		if mode.exclusive() && ((index != nil) != mode.resident() || s.packed != mode.packed() || s.byHeight != (mode == createHeightJournal)) {
 			return errStore
 		}
 		return nil
@@ -413,7 +423,7 @@ func (s *Store) replay(g State, index *qtree.Resident, export *snapshotExport, s
 			return err
 		}
 		b, err := journalFor(tx)
-		if err != nil || b.packed != s.packed {
+		if err != nil || b.packed != s.packed || b.byHeight != s.byHeight {
 			return errStore
 		}
 		cursor := b.Cursor()
@@ -437,7 +447,7 @@ func (s *Store) replay(g State, index *qtree.Resident, export *snapshotExport, s
 				c = genesisCheckpoint(g, root)
 			} else if err := scratch.Update(func(tmp *bolt.Tx) error {
 				var err error
-				c, err = seed(tmp, g, index != nil, false)
+				c, err = seed(tmp, g, index != nil, journal)
 				return err
 			}); err != nil {
 				return err
@@ -544,7 +554,10 @@ func (s *Store) replay(g State, index *qtree.Resident, export *snapshotExport, s
 			c.row = bytes.Clone(lastRow)
 		}
 		if b.packed && c.state.height > 0 {
-			_, last := cursor.Last()
+			last, err := b.last(cursor, c.state.height)
+			if err != nil {
+				return err
+			}
 			c.encoded = bytes.Clone(last)
 		}
 		if decided != nil {
@@ -607,11 +620,11 @@ func (s *Store) pinned(tx *bolt.Tx) error {
 		return errStore
 	}
 	b, err := journalFor(tx)
-	if err != nil || b.packed != s.packed {
+	if err != nil || b.packed != s.packed || b.byHeight != s.byHeight {
 		return errStore
 	}
-	key, raw := b.Cursor().Last()
-	if !bytes.Equal(key, heightKey(s.tip.state.height)) || !bytes.Equal(raw, s.tip.diskRow()) {
+	raw, err := b.last(b.Cursor(), s.tip.state.height)
+	if err != nil || !bytes.Equal(raw, s.tip.diskRow()) {
 		return errStore
 	}
 	return nil

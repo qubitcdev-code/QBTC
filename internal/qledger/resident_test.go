@@ -255,7 +255,7 @@ func TestResidentStoreTransitions(t *testing.T) {
 }
 
 func TestResidentStoreCrash(t *testing.T) {
-	testStoreCrash(t, true, false)
+	testStoreCrash(t, createResident)
 }
 
 func TestResidentRejectsCorruption(t *testing.T) {

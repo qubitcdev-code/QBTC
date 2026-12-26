@@ -201,9 +201,8 @@ func TestPreparedJournalLayoutMismatch(t *testing.T) {
 	}
 }
 
-// Include the record prefix and journal digest on both sides. Generate
-// full-size signed transactions outside the timed encoding loops.
-func BenchmarkPreparedJournal(b *testing.B) {
+func fullJournalBlock(b *testing.B) Block {
+	b.Helper()
 	state, err := New(ledgerManifest(b))
 	if err != nil {
 		b.Fatal(err)
@@ -215,6 +214,13 @@ func BenchmarkPreparedJournal(b *testing.B) {
 		raw, _ := signLedger(b, *state, point, coin, 8)
 		block.Transactions = append(block.Transactions, raw)
 	}
+	return block
+}
+
+// Include the record prefix and journal digest on both sides. Generate
+// full-size signed transactions outside the timed encoding loops.
+func BenchmarkPreparedJournal(b *testing.B) {
+	block := fullJournalBlock(b)
 	parent, root := utxo.Hash{1}, utxo.Hash{2}
 	b.Run("stream", func(b *testing.B) {
 		b.ReportAllocs()

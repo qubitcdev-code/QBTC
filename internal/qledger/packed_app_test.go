@@ -13,9 +13,13 @@ import (
 	bolt "go.etcd.io/bbolt"
 )
 
-func packedApplication(t *testing.T, path string, f walletFixture, resident bool) *Application {
+func packedApplication(t *testing.T, path string, f walletFixture, mode openMode) *Application {
 	t.Helper()
-	appMust(t, packedFixture(t, path, resident).Close())
+	if mode == createHeightJournal {
+		appMust(t, heightFixture(t, path).Close())
+	} else {
+		appMust(t, packedFixture(t, path, mode.resident()).Close())
+	}
 	a := testApplication(t, path)
 	_, init := appProfile(t)
 	_, err := a.InitChain(t.Context(), init)
@@ -47,22 +51,28 @@ func packedApplication(t *testing.T, path string, f walletFixture, resident bool
 
 func TestPackedApplication(t *testing.T) {
 	for _, tc := range []struct {
-		name              string
-		resident, literal bool
-	}{{"disk", false, false}, {"resident", true, false}, {"literal", true, true}} {
+		name    string
+		mode    openMode
+		literal bool
+	}{
+		{"disk", createPacked, false},
+		{"resident", createPackedResident, false},
+		{"literal", createPackedResident, true},
+		{"height", createHeightJournal, true},
+	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()
 			f := makeWallet(t)
 			path := filepath.Join(t.TempDir(), "ledger")
-			a := packedApplication(t, path, f, tc.resident)
+			a := packedApplication(t, path, f, tc.mode)
 			successor := f.signed(t, f.successor, types.BlockIDFlagCommit)
 			req := signedRequest(t, a, f.current)
 			for range 2 {
 				matchApplications(t, f.app, a)
 				matchResidentProof(t, f, a, 2)
-				checkResidentLayout(t, a.Store(), tc.resident)
-				if !a.Store().PackedJournal() {
-					t.Fatal("packed journal not detected")
+				checkResidentLayout(t, a.Store(), tc.mode.resident())
+				if !a.Store().PackedJournal() || a.Store().HeightJournal() != (tc.mode == createHeightJournal) {
+					t.Fatal("unexpected packed journal layout")
 				}
 				for h := int64(0); h <= 2; h++ {
 					expected, err := f.app.Store().HistoricalRoot(h)
@@ -87,6 +97,9 @@ func TestPackedApplication(t *testing.T) {
 				row := a.store.tip.row
 				literal := testEnvelope(rowLiteral, len(row), row)
 				appMust(t, a.store.db.Update(func(tx *bolt.Tx) error {
+					if tc.mode == createHeightJournal {
+						return tx.Bucket(heightJournal).Bucket(heightKey(2)).Put(heightRow, literal)
+					}
 					return tx.Bucket(packedJournal).Put(heightKey(2), literal)
 				}))
 				if _, err := a.store.HistoricalRoot(2); !errors.Is(err, errStore) || !errors.Is(a.store.Audit(), errStore) {
@@ -119,7 +132,7 @@ func TestPackedApplication(t *testing.T) {
 				dest := file + ".db"
 				appMust(t, RestoreSnapshot(dest, raw, file, pin))
 				restored := openRestored(t, dest, pin)
-				if restored.Store().PackedJournal() || restored.Store().ResidentIndex() {
+				if restored.Store().PackedJournal() || restored.Store().HeightJournal() || restored.Store().ResidentIndex() {
 					t.Fatal("inherited a local storage profile")
 				}
 				matchApplications(t, a, restored)
@@ -155,7 +168,7 @@ func TestPackedApplication(t *testing.T) {
 func TestPackedRollback(t *testing.T) {
 	f := makeWallet(t)
 	path := filepath.Join(t.TempDir(), "ledger")
-	a := packedApplication(t, path, f, true)
+	a := packedApplication(t, path, f, createPackedResident)
 	req := signedRequest(t, a, f.successor)
 	_, err := a.FinalizeBlock(t.Context(), req)
 	appMust(t, err)
@@ -177,10 +190,10 @@ func TestPackedRollback(t *testing.T) {
 }
 
 func TestPackedDecisionWriteRollback(t *testing.T) {
-	for _, resident := range []bool{false, true} {
+	for _, mode := range []openMode{createPacked, createPackedResident, createHeightJournal} {
 		f := makeWallet(t)
 		path := filepath.Join(t.TempDir(), "ledger")
-		a := packedApplication(t, path, f, resident)
+		a := packedApplication(t, path, f, mode)
 		req := signedRequest(t, a, f.successor)
 		_, err := a.FinalizeBlock(t.Context(), req)
 		appMust(t, err)
@@ -196,7 +209,11 @@ func TestPackedDecisionWriteRollback(t *testing.T) {
 			t.Fatal("expected a failed decision write", err)
 		}
 		appMust(t, a.store.db.Update(func(tx *bolt.Tx) error {
-			if tx.Bucket(packedJournal).Get(key) != nil {
+			j, err := journalFor(tx)
+			if err != nil {
+				return err
+			}
+			if j.Get(key) != nil || j.Bucket.Bucket(key) != nil {
 				t.Fatal("partial journal write survived rollback")
 			}
 			return tx.Bucket(decisions).DeleteBucket(key)
@@ -219,7 +236,7 @@ func TestPackedDecisionCoverage(t *testing.T) {
 		t.Run(kind, func(t *testing.T) {
 			f := makeWallet(t)
 			path := filepath.Join(t.TempDir(), "ledger")
-			a := packedApplication(t, path, f, true)
+			a := packedApplication(t, path, f, createPackedResident)
 			appMust(t, a.store.db.Update(func(tx *bolt.Tx) error {
 				idx := tx.Bucket(decisions)
 				entry := bytes.Clone(idx.Get(heightKey(2)))
