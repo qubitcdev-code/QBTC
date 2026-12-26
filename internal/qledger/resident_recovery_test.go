@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/cloudflare/circl/sign/mldsa/mldsa65"
@@ -316,6 +317,97 @@ func TestResidentRecoveryRejectsDifferentValidTree(t *testing.T) {
 				return replacement.auditFull(tx)
 			}))
 			requireRecoveryFailure(t, app, path, errStore)
+		})
+	}
+}
+
+func TestResidentReadAheadInterruption(t *testing.T) {
+	for name, packed := range map[string]bool{"plain": false, "packed": true} {
+		t.Run(name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "store")
+			a := recoveryHistory(t, path, packed)
+			s := a.Store()
+			before := s.tip
+			synctest.Test(t, func(t *testing.T) {
+				stop := errors.New("interrupted replay")
+				applied := 0
+				s.hook = func(stage string) error {
+					if stage != "replayed" {
+						t.Fatalf("unexpected cut %q", stage)
+					}
+					applied++
+					// The reader must stop at the next handoff. Leaving
+					// a blocked reader behind would deadlock this test.
+					synctest.Wait()
+					return stop
+				}
+				defer func() { s.hook = nil }()
+				if err := s.Audit(); !errors.Is(err, stop) || applied != 1 {
+					t.Fatalf("replayed %d rows, error %v", applied, err)
+				}
+			})
+			appMust(t, s.Audit())
+			appMust(t, a.Close())
+			replica, err := OpenReplica(path, ledgerManifest(t), utxo.Hash{})
+			appMust(t, err)
+			defer replica.Close()
+			if got := replica.tip; got.root != before.root || got.chain != before.chain ||
+				!bytes.Equal(got.row, before.row) || !bytes.Equal(got.diskRow(), before.diskRow()) {
+				t.Fatal("interrupted read-ahead changed the checkpoint")
+			}
+		})
+	}
+}
+
+func TestResidentReadAheadDecisionOrder(t *testing.T) {
+	for name, packed := range map[string]bool{"plain": false, "packed": true} {
+		t.Run(name, func(t *testing.T) {
+			for _, tc := range []struct {
+				name           string
+				earlier, extra bool
+				want           error
+			}{
+				{"missing", false, false, errStore},
+				{"surplus", false, true, errStore},
+				{"earlier execution error", true, false, utxo.ErrAuthorization},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					path := filepath.Join(t.TempDir(), "store")
+					a := recoveryHistory(t, path, packed)
+					s := a.Store()
+					if tc.earlier {
+						corruptRecoveryHistory(t, s, 1, "first spend")
+					}
+					appMust(t, s.db.Update(func(tx *bolt.Tx) error {
+						idx := tx.Bucket(decisions)
+						if tc.extra {
+							return idx.Put(heightKey(s.tip.state.height+1), make([]byte, 64))
+						}
+						return idx.Delete(heightKey(2))
+					}))
+					requireRecoveryFailure(t, a, path, tc.want)
+				})
+			}
+		})
+	}
+}
+
+// A malformed suffix without a matching decision leaves a complete
+// original history. Only the scan error can keep that prefix from passing.
+func TestResidentReadAheadInvalidSuffix(t *testing.T) {
+	for name, packed := range map[string]bool{"plain": false, "packed": true} {
+		t.Run(name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "store")
+			a := recoveryHistory(t, path, packed)
+			s := a.Store()
+			appMust(t, s.db.Update(func(tx *bolt.Tx) error {
+				j, err := journalFor(tx)
+				if err != nil {
+					return err
+				}
+				return j.Put(heightKey(s.tip.state.height+1), []byte{42})
+			}))
+			requireRecoveryFailure(t, a, path, errStore)
 		})
 	}
 }

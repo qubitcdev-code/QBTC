@@ -33,6 +33,12 @@ durable commit boundaries stay unchanged.
    signed successor commitments, ordered journal history and all accounts.
    Require measured improvement in recovery time. A short run or a
    component benchmark alone cannot establish this result.
+6. For [bounded read-ahead](https://github.com/qubitcdev-code/QBTC/issues/258),
+   verify that an earlier execution error wins over a later malformed
+   row. Reject gaps and surplus decisions. Interrupt replay with a
+   pending read, then repeat the audit and reopen the same database.
+   Compare both matched open time and time to resume progress with
+   five cold processes against the original profile.
 
 ## Scope
 
@@ -57,7 +63,14 @@ from the original database.
 1. Load and check the durable resident index as before. Start a separate,
    empty Patricia tree and derive its first records from the manifest.
    Compare the complete genesis row.
-2. Read each journal row and decision in order. The regular block executor
+2. A single reader owns the journal and decision cursors inside one
+   read transaction. It can decode and check the next bounded row while
+   the previous block executes. An unbuffered handoff limits read-ahead
+   to one row. Borrowed slices remain read-only until the reader has
+   stopped and execution has finished. Join the reader before reusing
+   either cursor or closing the transaction, including on failure.
+   Only the ordered executor advances the reconstructed state.
+   The regular block executor
    reads coins and ID markers from this second tree, with the normal
    overlay for earlier transactions in the block. The tree checks each
    visited node against its digest once per block. Untrusted inputs cannot
