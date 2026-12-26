@@ -39,6 +39,17 @@ func recoveryHistoryWithFee(t *testing.T, path string, packed bool, finalFee uin
 	} else {
 		appMust(t, residentFixture(t, path).Close())
 	}
+	return commitRecoveryHistory(t, path, finalFee)
+}
+
+func heightRecoveryHistory(t *testing.T, path string) *Application {
+	t.Helper()
+	appMust(t, heightFixture(t, path).Close())
+	return commitRecoveryHistory(t, path, 8)
+}
+
+func commitRecoveryHistory(t *testing.T, path string, finalFee uint64) *Application {
+	t.Helper()
 	app := testApplication(t, path)
 	_, init := appProfile(t)
 	_, err := app.InitChain(t.Context(), init)
@@ -161,11 +172,17 @@ func corruptRecoveryHistory(t *testing.T, s *Store, height int64, kind string) {
 		}
 		idx := tx.Bucket(decisions)
 		rewrite := func(h int64, row []byte) error {
+			key := heightKey(h)
+			if j.byHeight {
+				// writeJournal creates a fresh child for each height.
+				if err := j.DeleteBucket(key); err != nil {
+					return err
+				}
+			}
 			c := checkpoint{state: State{height: h}, row: row}
 			if err := c.writeJournal(tx); err != nil {
 				return err
 			}
-			key := heightKey(h)
 			return idx.Put(key, fingerprint(utxo.Hash(idx.Get(key)[:32]), row))
 		}
 		prev, err := j.read(height - 1)
@@ -322,12 +339,44 @@ func TestResidentRecoveryRejectsDifferentValidTree(t *testing.T) {
 }
 
 func TestResidentReadAheadInterruption(t *testing.T) {
-	for name, packed := range map[string]bool{"plain": false, "packed": true} {
-		t.Run(name, func(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		mode openMode
+		cut  int
+	}{
+		{"plain", createResident, 1},
+		{"packed", createPackedResident, 1},
+		// The empty fourth block borrows a literal row from its child bucket.
+		{"height", createHeightJournal, 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "store")
-			a := recoveryHistory(t, path, packed)
+			var a *Application
+			if tc.mode == createHeightJournal {
+				a = heightRecoveryHistory(t, path)
+			} else {
+				a = recoveryHistory(t, path, tc.mode.packed())
+			}
 			s := a.Store()
 			before := s.tip
+			if tc.mode == createHeightJournal {
+				appMust(t, s.db.View(func(tx *bolt.Tx) error {
+					j, err := journalFor(tx)
+					if err != nil {
+						return err
+					}
+					key := heightKey(int64(tc.cut + 1))
+					raw, err := j.raw(key, j.Get(key))
+					if err != nil {
+						return err
+					}
+					row, err := j.decode(raw)
+					if err != nil || raw[0] != rowLiteral || &row[0] != &raw[rowHeader] {
+						t.Fatal("expected a literal row borrowed from the next height bucket")
+					}
+					return nil
+				}))
+			}
 			synctest.Test(t, func(t *testing.T) {
 				stop := errors.New("interrupted replay")
 				applied := 0
@@ -336,13 +385,16 @@ func TestResidentReadAheadInterruption(t *testing.T) {
 						t.Fatalf("unexpected cut %q", stage)
 					}
 					applied++
+					if applied < tc.cut {
+						return nil
+					}
 					// The reader must stop at the next handoff. Leaving
 					// a blocked reader behind would deadlock this test.
 					synctest.Wait()
 					return stop
 				}
 				defer func() { s.hook = nil }()
-				if err := s.Audit(); !errors.Is(err, stop) || applied != 1 {
+				if err := s.Audit(); !errors.Is(err, stop) || applied != tc.cut {
 					t.Fatalf("replayed %d rows, error %v", applied, err)
 				}
 			})
@@ -351,12 +403,71 @@ func TestResidentReadAheadInterruption(t *testing.T) {
 			replica, err := OpenReplica(path, ledgerManifest(t), utxo.Hash{})
 			appMust(t, err)
 			defer replica.Close()
+			checkResidentLayout(t, replica, true)
+			if replica.PackedJournal() != tc.mode.packed() ||
+				replica.HeightJournal() != (tc.mode == createHeightJournal) {
+				t.Fatal("interrupted read-ahead changed the storage profile")
+			}
 			if got := replica.tip; got.root != before.root || got.chain != before.chain ||
-				!bytes.Equal(got.row, before.row) || !bytes.Equal(got.diskRow(), before.diskRow()) {
+				!bytes.Equal(got.row, before.row) || !bytes.Equal(got.diskRow(), before.diskRow()) ||
+				!bytes.Equal(got.state.header(), before.state.header()) {
 				t.Fatal("interrupted read-ahead changed the checkpoint")
 			}
 		})
 	}
+}
+
+func TestResidentReadAheadMalformedBucket(t *testing.T) {
+	t.Run("earlier invalid spend", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "store")
+		a := heightRecoveryHistory(t, path)
+		s := a.Store()
+		corruptRecoveryHistory(t, s, 1, "first spend")
+		appMust(t, s.db.Update(func(tx *bolt.Tx) error {
+			child := tx.Bucket(heightJournal).Bucket(heightKey(2))
+			return child.Put([]byte("extra"), []byte{1})
+		}))
+		requireRecoveryFailure(t, a, path, utxo.ErrAuthorization)
+	})
+	t.Run("invalid suffix", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "store")
+		a := heightRecoveryHistory(t, path)
+		s := a.Store()
+		appMust(t, s.Audit())
+		appMust(t, s.db.Update(func(tx *bolt.Tx) error {
+			// Leave all valid rows and decisions intact. A nested bucket
+			// in place of the next row must not end replay successfully.
+			child, err := tx.Bucket(heightJournal).CreateBucket(heightKey(s.tip.state.height + 1))
+			if err != nil {
+				return err
+			}
+			_, err = child.CreateBucket(heightRow)
+			return err
+		}))
+		// Check the scan itself, since the packed tip check would also
+		// reject a surplus height if the reader swallowed its error.
+		appMust(t, s.db.View(func(tx *bolt.Tx) error {
+			j, err := journalFor(tx)
+			if err != nil {
+				return err
+			}
+			scan := replayScan{rows: j, journal: j.Cursor()}
+			scan.journal.First()
+			var through int64
+			err = scan.readAhead(1, func(b Block, _ []byte) error {
+				through = b.Height
+				return nil
+			})
+			if through != s.tip.state.height || !errors.Is(err, errStore) {
+				t.Fatalf("read through height %d, scan error %v", through, err)
+			}
+			return nil
+		}))
+		requireRecoveryFailure(t, a, path, errStore)
+		if db, err := Open(path, ledgerManifest(t)); db != nil || !errors.Is(err, errStore) {
+			t.Fatalf("unexpected open result for malformed suffix: %v", err)
+		}
+	})
 }
 
 func TestResidentReadAheadDecisionOrder(t *testing.T) {
