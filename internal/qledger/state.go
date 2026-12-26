@@ -70,6 +70,9 @@ func (s *State) reader(tx *bolt.Tx) recordReader {
 		return nil // Genesis has only the initial overlay.
 	}
 	index := s.index
+	if index != nil && !tx.Writable() {
+		return index.ReadOnly(tx)
+	}
 	return func(k []byte) ([]byte, error) { return index.Get(tx, k) }
 }
 

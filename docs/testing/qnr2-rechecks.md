@@ -63,3 +63,35 @@ about 12 KiB per lookup but wrote about 11,380 MiB per pass.
 These are database counters for the transaction path. They exclude
 block events, the application, other stores and physical device traffic.
 Recheck both read and write costs for search-heavy workloads.
+
+## Allocation during admission and rechecks
+
+[Issue 272](https://github.com/qubitcdev-code/QBTC/issues/272) tracks slow
+acknowledgements late in sustained runs. The first full run with the
+four-way public key lookup admitted 396,000 payments. It recorded 226
+acknowledgements of at least 100 ms in the first half and 2,334 in the
+second half. Separate memory allocation from storage waits and queue depth.
+
+- Encode and read the existing 16-byte little-endian atomic amounts
+  directly. Preserve the 57-byte coin representation, the monetary bound,
+  zero-value rules and every byte covered by signatures or state roots.
+- In one read-only transaction, a resident reader may reuse its records
+  bucket and stored root. Before each lookup, check its transaction,
+  version and resident root. Authenticate the requested path including
+  absence, return a private value and discard the reader at the end of
+  the transaction. Keep independent views for separate requests.
+  Writes and nonresident indexes use the existing lookup path.
+- Check equal results against the decimal conversion, boundary values,
+  explicit coin bytes, corrupt records and paths, stale and closed views,
+  overlapping readers and staged writes. Preserve signature verification,
+  journal pinning, FIFO order, the two database syncs and commit exclusion.
+- Measure allocation and time separately on the same ordered signed
+  inputs. Use a fixed committed tip with 32 through 1,536 pending spends.
+  Distinguish these measurements from end-to-end acknowledgements.
+  Report both slow and fast cases, including collisions.
+- Compare early and late lock holds, pending counts, time in admission,
+  rechecks, synchronization, device demand and host pressure in a separate
+  diagnostic. Group samples by time only when the clocks permit it.
+  Use uninstrumented binaries for both full storage trials. Apply the
+  [original admission criteria](qnr2-admission.md#acceptance) and retain
+  each unsuccessful attempt.

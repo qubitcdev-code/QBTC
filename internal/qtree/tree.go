@@ -312,11 +312,15 @@ func (r *Resident) Get(tx *bolt.Tx, key []byte) ([]byte, error) {
 	if data == nil {
 		return nil, nil
 	}
+	return idx.getRecord(root, data, key)
+}
+
+func (idx nodeIndex) getRecord(root digest, data *bolt.Bucket, key []byte) ([]byte, error) {
 	v := data.Get(key)
 	if v == nil && data.Bucket(key) != nil {
 		return nil, corrupt
 	}
-	_, err = batch{tree: idx.bucket, byPath: idx.byPath, resident: r}.update(root, edit{path: hash('K', key), before: v}, 0)
+	_, err := batch{tree: idx.bucket, byPath: idx.byPath, resident: idx.resident}.update(root, edit{path: hash('K', key), before: v}, 0)
 	if err != nil {
 		return nil, err
 	}
