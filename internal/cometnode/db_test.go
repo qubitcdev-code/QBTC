@@ -5,13 +5,23 @@ import (
 	"sync"
 	"testing"
 
+	dbm "github.com/cometbft/cometbft-db"
 	cfg "github.com/cometbft/cometbft/config"
 	"github.com/cometbft/cometbft/store"
 )
 
 func TestBlockStoreLookupsDuringShutdown(t *testing.T) {
+	t.Run("default", func(t *testing.T) { checkShutdown(t, OpenDB) })
+	t.Run("buffered", func(t *testing.T) {
+		checkShutdown(t, func(ctx *cfg.DBContext) (dbm.DB, error) {
+			return OpenDBWithWriteBuffer(ctx, 8<<20)
+		})
+	})
+}
+
+func checkShutdown(t *testing.T, provider cfg.DBProvider) {
 	config := cfg.DefaultConfig().SetRoot(t.TempDir())
-	db, err := OpenDB(&cfg.DBContext{ID: "blockstore", Config: config})
+	db, err := provider(&cfg.DBContext{ID: "blockstore", Config: config})
 	if err != nil {
 		t.Fatal(err)
 	}

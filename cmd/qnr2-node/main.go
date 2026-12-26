@@ -265,7 +265,7 @@ func (network labNetwork) start(ctx context.Context, home string) error {
 		client = proxy.NewLocalClientCreator(compactApp{app})
 	}
 	instance, err := node.NewNodeWithContext(ctx, config, signer, &peer, client,
-		func() (*types.GenesisDoc, error) { return doc, nil }, cometnode.OpenDB, node.DefaultMetricsProvider(config.Instrumentation), logger)
+		func() (*types.GenesisDoc, error) { return doc, nil }, network.databaseProvider(id), node.DefaultMetricsProvider(config.Instrumentation), logger)
 	if err != nil {
 		return err
 	}

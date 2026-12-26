@@ -4,6 +4,10 @@ import (
 	"errors"
 	"flag"
 	"net/netip"
+
+	dbm "github.com/cometbft/cometbft-db"
+	cfg "github.com/cometbft/cometbft/config"
+	"github.com/qubitcdev-code/QBTC/internal/cometnode"
 )
 
 // A zero-value labNetwork uses loopback. Docker addressing is an explicit
@@ -19,7 +23,7 @@ type labNetwork struct {
 
 func (n *labNetwork) register(flags *flag.FlagSet) {
 	pinOption(flags, "snapshot-pin", "SHA-256 of the restored compact application base", &n.snapshotPin)
-	flags.BoolVar(&n.throughput, "throughput", false, "use a 250 ms commit timeout for local throughput tests")
+	flags.BoolVar(&n.throughput, "throughput", false, "use a 250 ms commit timeout and larger block and index write buffers for local throughput tests")
 	flags.BoolVar(&n.fair, "fair", false, "enable experimental fee ordering for independent transfers")
 	flags.BoolVar(&n.soak, "soak", false, "use a five-second commit timeout for endurance tests")
 	flags.BoolFunc("trim-observer-wal", "remove obsolete sealed observer WAL segments before startup", func(v string) error {
@@ -40,6 +44,28 @@ func (n *labNetwork) register(flags *flag.FlagSet) {
 		n.subnet = p
 		return nil
 	})
+}
+
+func (n labNetwork) databaseProvider(id identity) cfg.DBProvider {
+	if !n.throughput {
+		return cometnode.OpenDB
+	}
+	return func(ctx *cfg.DBContext) (dbm.DB, error) {
+		return cometnode.OpenDBWithWriteBuffer(ctx, id.writeBuffer(ctx.ID))
+	}
+}
+
+// Vary the threshold across validators ingesting the same blocks on one disk.
+// The observer retains full history. No additional stores are opened.
+func (id identity) writeBuffer(store string) int {
+	const mib = 1 << 20
+	switch store {
+	case "blockstore":
+		return min(20+4*id.Index, 32) * mib
+	case "tx_index":
+		return 24 * mib
+	}
+	return 0
 }
 
 func (n labNetwork) host(index int) netip.Addr {
