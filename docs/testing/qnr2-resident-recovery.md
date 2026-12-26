@@ -85,6 +85,25 @@ from the original database.
    Publish only that original index with the independently computed tip.
    An error discards all progress in the second tree.
 
+## Linux read hints
+
+[Issue 261](https://github.com/qubitcdev-code/QBTC/issues/261) covers
+page faults in the full resident scan. On Linux the reader may ask the
+kernel to read complete pages inside the current mapped row before
+decoding it. Skip partial pages and out-of-range lengths. This hint
+neither changes the mapping nor makes any assertion about the bytes.
+Always run the same decoder, authorization and audit, including when
+the kernel ignores or refuses the request. Keep synchronous scans,
+snapshot exports and other operating systems unchanged.
+
+For cold comparisons use private, byte-identical database copies.
+Evict only those files from the Linux guest cache and check residency
+before every open. Alternate the order with one process, then with
+five concurrent processes on five separate copies. Report the span
+from first start to last completion, major faults, input blocks and
+peak resident memory. The host and virtual disk can still cache data.
+Measure the time to resume live consensus separately.
+
 ## Reproduction
 
 Run from the repository root with Go 1.25 or newer.
