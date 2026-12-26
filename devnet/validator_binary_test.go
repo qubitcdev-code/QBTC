@@ -22,7 +22,7 @@ import (
 	"github.com/cometbft/cometbft/p2p"
 	"github.com/cometbft/cometbft/privval"
 	rpc "github.com/cometbft/cometbft/rpc/client/http"
-	"github.com/cometbft/cometbft/types"
+	ctypes "github.com/cometbft/cometbft/rpc/core/types"
 	utxo "github.com/qubitcdev-code/QBTC"
 	"github.com/qubitcdev-code/QBTC/genesis"
 )
@@ -271,31 +271,31 @@ func signerAddress(t *testing.T, manifest *genesis.Manifest, entry binaryValidat
 	return nil
 }
 
-func waitForValidatorVote(t *testing.T, node *localNode, verifier *Verifier, address []byte, next int64) int64 {
+func waitForValidatorVote(t *testing.T, node *localNode, verifier *Verifier, address []byte, first int64) int64 {
 	t.Helper()
-	var found int64
+	cursor := voteCursor{next: first}
+	progress := func() string {
+		msg := fmt.Sprintf("no authenticated block vote by %X in canonical heights [%d,%d)", address, first, cursor.next)
+		if cursor.seenOnly {
+			msg += fmt.Sprintf(", only a local quorum seen at height %d", cursor.next)
+		}
+		return msg
+	}
 	wait(t, node, "restarted validator commit vote", 40*time.Second, func(ctx context.Context) error {
 		status, err := node.client.Status(ctx)
 		if err != nil {
-			return err
+			return fmt.Errorf("%s: status: %w", progress(), err)
 		}
-		for next <= status.SyncInfo.LatestBlockHeight {
-			commit, err := node.client.Commit(ctx, &next)
-			if err != nil {
-				return err
-			}
-			if err := verifier.VerifyCommit(next, &commit.SignedHeader); err != nil {
-				t.Fatal(err)
-			}
-			for _, signature := range commit.Commit.Signatures {
-				if signature.BlockIDFlag == types.BlockIDFlagCommit && bytes.Equal(signature.ValidatorAddress, address) {
-					found = next
-					return nil
-				}
-			}
-			next++
+		found, err := cursor.scan(t, status.SyncInfo.LatestBlockHeight, verifier, address, func(height int64) (*ctypes.ResultCommit, error) {
+			return node.client.Commit(ctx, &height)
+		})
+		if err != nil {
+			return fmt.Errorf("%s: %w", progress(), err)
 		}
-		return fmt.Errorf("no authenticated vote by the restarted validator through height %d", next-1)
+		if found {
+			return nil
+		}
+		return fmt.Errorf("%s, peer tip %d", progress(), status.SyncInfo.LatestBlockHeight)
 	})
-	return found
+	return cursor.next
 }
