@@ -3,10 +3,33 @@ package main
 import (
 	"context"
 	"flag"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
+
+	cfg "github.com/cometbft/cometbft/config"
 )
+
+func TestThroughputIdleGossip(t *testing.T) {
+	for _, profile := range []labNetwork{{}, {soak: true}, {throughput: true}} {
+		expected := cfg.DefaultConfig()
+		if profile.soak {
+			expected.Consensus.TimeoutCommit = 5 * time.Second
+		} else if profile.throughput {
+			expected.Consensus.TimeoutCommit = 250 * time.Millisecond
+			expected.Consensus.PeerGossipSleepDuration = 20 * time.Millisecond
+		}
+		for i := 0; i <= validators; i++ {
+			actual := profile.configuration("", identity{Index: i})
+			if !reflect.DeepEqual(expected.Consensus, actual.Consensus) ||
+				!reflect.DeepEqual(expected.Mempool, actual.Mempool) ||
+				expected.P2P.SendRate != actual.P2P.SendRate || expected.P2P.RecvRate != actual.P2P.RecvRate {
+				t.Fatalf("unexpected timing or mempool settings for node %d, profile %+v", i, profile)
+			}
+		}
+	}
+}
 
 func TestThroughputTimeout(t *testing.T) {
 	var lab labNetwork

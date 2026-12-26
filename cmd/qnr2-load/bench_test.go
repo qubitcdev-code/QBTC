@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/sha256"
@@ -9,10 +10,12 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
 	"slices"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -94,6 +97,7 @@ func TestBenchmarkOffer(t *testing.T) {
 		t.Run(fmt.Sprint(rate), func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				const delay = 400 * time.Millisecond
+				var calls [33]atomic.Int32
 				transport := benchTransport(func(r *http.Request) (*http.Response, error) {
 					defer r.Body.Close()
 					var req struct {
@@ -105,6 +109,7 @@ func TestBenchmarkOffer(t *testing.T) {
 						t.Errorf("invalid request: %v", err)
 						return nil, mismatch
 					}
+					calls[req.Params.Tx[0]].Add(1)
 					time.Sleep(delay)
 					hash := sha256.Sum256(req.Params.Tx)
 					code := 0
@@ -129,6 +134,9 @@ func TestBenchmarkOffer(t *testing.T) {
 				}
 				must(t, offer(t.Context(), client, time.Now(), rate, txs, rows))
 				for i, row := range rows {
+					if n := calls[i].Load(); n != 1 {
+						t.Fatalf("payment %d sent %d times", i, n)
+					}
 					want := time.Second * time.Duration(i) / time.Duration(rate)
 					// The 33rd call may need to wait for a free slot.
 					if i == 32 {
@@ -144,6 +152,72 @@ func TestBenchmarkOffer(t *testing.T) {
 				}
 			})
 		})
+	}
+}
+
+func TestBroadcastConnectionReuse(t *testing.T) {
+	client := privateHTTP()
+	defer client.CloseIdleConnections()
+	tr := client.Transport.(*http.Transport)
+	const slots = 32
+	if tr.MaxIdleConnsPerHost != slots || tr.MaxIdleConns != slots || tr.MaxConnsPerHost != slots ||
+		tr.Proxy != nil || !tr.DisableCompression || client.Timeout != 4*time.Second ||
+		client.CheckRedirect(nil, nil) != mismatch {
+		t.Fatal("changed private RPC bounds")
+	}
+	// Hold an entire burst open, then send another on the same transport.
+	// The pipes exercise HTTP keep-alive without external listeners.
+	var dials atomic.Int32
+	ready, reply := make(chan struct{}, slots), make(chan struct{}, slots)
+	defer close(reply)
+	tr.DialContext = func(context.Context, string, string) (net.Conn, error) {
+		dials.Add(1)
+		conn, peer := net.Pipe()
+		go func() {
+			defer peer.Close()
+			reader := bufio.NewReader(peer)
+			for {
+				req, err := http.ReadRequest(reader)
+				if err != nil {
+					return
+				}
+				req.Body.Close()
+				ready <- struct{}{}
+				<-reply
+				if _, err := io.WriteString(peer, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"); err != nil {
+					return
+				}
+			}
+		}()
+		return conn, nil
+	}
+	for range 2 {
+		done := make(chan error, slots)
+		for range slots {
+			go func() {
+				res, err := client.Post("http://127.0.0.1:28665", "application/json", nil)
+				if err == nil {
+					err = res.Body.Close()
+				}
+				done <- err
+			}()
+		}
+		for range slots {
+			select {
+			case <-ready:
+			case err := <-done:
+				t.Fatal("request failed before the full burst", err)
+			}
+		}
+		for range slots {
+			reply <- struct{}{}
+		}
+		for range slots {
+			must(t, <-done)
+		}
+		if dials.Load() != slots {
+			t.Fatalf("two bursts must share %d connections, observed %d", slots, dials.Load())
+		}
 	}
 }
 

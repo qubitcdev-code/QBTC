@@ -16,6 +16,7 @@ import (
 	"syscall"
 	"time"
 
+	abci "github.com/cometbft/cometbft/abci/types"
 	cfg "github.com/cometbft/cometbft/config"
 	ed "github.com/cometbft/cometbft/crypto/ed25519"
 	cmtjson "github.com/cometbft/cometbft/libs/json"
@@ -26,6 +27,7 @@ import (
 	"github.com/cometbft/cometbft/types"
 	"github.com/qubitcdev-code/QBTC/internal/cometnode"
 	"github.com/qubitcdev-code/QBTC/internal/qledger"
+	bolt "go.etcd.io/bbolt"
 )
 
 func main() {
@@ -144,6 +146,9 @@ func (network labNetwork) configuration(home string, id identity) *cfg.Config {
 		cfg.Consensus.TimeoutCommit = 5 * time.Second
 	} else if network.throughput {
 		cfg.Consensus.TimeoutCommit = 250 * time.Millisecond
+		// Poll idle peers for pending proposals and votes more often.
+		// A full mempool increases recheck time during each commit.
+		cfg.Consensus.PeerGossipSleepDuration = 20 * time.Millisecond
 	}
 	cfg.Storage.DiscardABCIResponses = false
 	if id.Retention == compactProfile {
@@ -216,6 +221,33 @@ func (network labNetwork) openHome(home string) (*nodeHome, error) {
 	return &nodeHome{lock, id, config, raw, manifest, doc}, nil
 }
 
+// CometBFT v0.40.1 panics on a CheckTxAsync error during both admission
+// and recheck. An outstanding mempool update can outlive the application.
+// Reject that work while preserving the ledger failure for node shutdown.
+type admissionApp struct {
+	abci.Application
+	failure func() error
+}
+
+func (a admissionApp) CheckTx(ctx context.Context, req *abci.RequestCheckTx) (*abci.ResponseCheckTx, error) {
+	res, err := a.Application.CheckTx(ctx, req)
+	if err != nil && (errors.Is(err, bolt.ErrDatabaseNotOpen) || errors.Is(err, a.failure())) {
+		return &abci.ResponseCheckTx{Code: 1}, nil
+	}
+	return res, err
+}
+
+// The mempool connection serializes application calls and the global
+// callback. SetCallback runs the initial request callback after unlock,
+// so concurrent sends have no guaranteed relative order.
+func nodeClients(app *qledger.Application, compact bool) proxy.ClientCreator {
+	var local abci.Application = app
+	if compact {
+		local = compactApp{app}
+	}
+	return proxy.NewConnSyncLocalClientCreator(admissionApp{local, app.Failure})
+}
+
 func (network labNetwork) start(ctx context.Context, home string) error {
 	h, err := network.openHome(home)
 	if err != nil {
@@ -260,10 +292,7 @@ func (network labNetwork) start(ctx context.Context, home string) error {
 		}
 	}
 	// WAL maintenance is independent of the validator-only block policy.
-	client := proxy.NewLocalClientCreator(app)
-	if id.Retention == compactProfile {
-		client = proxy.NewLocalClientCreator(compactApp{app})
-	}
+	client := nodeClients(app, id.Retention == compactProfile)
 	instance, err := node.NewNodeWithContext(ctx, config, signer, &peer, client,
 		func() (*types.GenesisDoc, error) { return doc, nil }, network.databaseProvider(id), node.DefaultMetricsProvider(config.Instrumentation), logger)
 	if err != nil {

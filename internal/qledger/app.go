@@ -20,10 +20,12 @@ import (
 // host authenticates decisions before submitting them through ABCI.
 type Application struct {
 	abci.BaseApplication
-	doc         *types.GenesisDoc
-	store       *Store
-	genesis     utxo.Hash
-	setHash     []byte
+	doc     *types.GenesisDoc
+	store   *Store
+	genesis utxo.Hash
+	setHash []byte
+	// Serialize consensus and lifecycle calls. CheckTx takes only the
+	// store read lock and never inspects the pending block.
 	mu          sync.Mutex
 	initialized bool
 	fatal       error
@@ -71,7 +73,17 @@ func (a *Application) Close() error {
 	return a.store.Close()
 }
 func (a *Application) Failed() <-chan struct{} { return a.failed }
-func (a *Application) Failure() error          { a.mu.Lock(); defer a.mu.Unlock(); return a.fatal }
+
+// halt publishes the immutable first failure by closing failed. Readers
+// holding a store lock must never acquire the application lock.
+func (a *Application) Failure() error {
+	select {
+	case <-a.failed:
+		return a.fatal
+	default:
+		return nil
+	}
+}
 
 func (a *Application) halt(err error) error {
 	if a.fatal == nil {
@@ -187,34 +199,50 @@ func (p *trial) accept(tx *bolt.Tx, raw []byte) bool {
 func (a *Application) view(fn func(*bolt.Tx, State) error) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if a.fatal != nil {
-		return a.fatal
+	return a.committedView(fn)
+}
+
+// Every call opens its own pinned read transaction. InitChain sets
+// hasDecisions under the exclusive store lock, which also guards Commit,
+// resident index publication and Close. A conflicting finalization can
+// still halt the application during a read, so check again before return.
+func (a *Application) committedView(fn func(*bolt.Tx, State) error) error {
+	s := a.store
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if err := a.Failure(); err != nil {
+		return err
 	}
-	if !a.initialized {
+	if !s.hasDecisions {
 		return utxo.ErrUninitialized
 	}
-	s := a.store
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.db.View(func(tx *bolt.Tx) error {
+	err := s.db.View(func(tx *bolt.Tx) error {
 		if err := s.pinned(tx); err != nil {
 			return err
 		}
 		return fn(tx, s.tip.state)
 	})
+	if fatal := a.Failure(); fatal != nil {
+		return fatal
+	}
+	return err
 }
 
 func (a *Application) CheckTx(_ context.Context, r *abci.RequestCheckTx) (*abci.ResponseCheckTx, error) {
 	out := &abci.ResponseCheckTx{Code: 1}
-	err := a.view(func(tx *bolt.Tx, s State) error {
+	err := a.committedView(func(tx *bolt.Tx, s State) error {
 		p := selection(s)
 		if r != nil && p.accept(tx, r.Tx) {
 			out.Code = 0
 		}
 		return nil
 	})
-	if errors.Is(err, utxo.ErrUninitialized) {
-		return out, nil
+	if err != nil {
+		// A halt during validation invalidates even a successful trial.
+		out.Code = 1
+		if errors.Is(err, utxo.ErrUninitialized) {
+			return out, nil
+		}
 	}
 	return out, err
 }

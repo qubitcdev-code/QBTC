@@ -31,7 +31,23 @@ func endpoint(subnet string, i int) (*rpc.HTTP, error) {
 	a := p.Addr().As4()
 	a[3] = byte(10 + i)
 	url := fmt.Sprintf("http://%s:%d", netip.AddrFrom4(a), 28657+i*2)
-	return rpc.NewWithClient(url, "/websocket", &http.Client{Transport: &http.Transport{DisableCompression: true}, Timeout: 4 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return mismatch }})
+	return rpc.NewWithClient(url, "/websocket", privateHTTP())
+}
+
+// Keep burst connections available to the next group of broadcasts.
+// The scheduler still limits the total number of outstanding payments.
+func privateHTTP() *http.Client {
+	return &http.Client{
+		Transport: &http.Transport{
+			DisableCompression:  true,
+			MaxConnsPerHost:     broadcastSlots,
+			MaxIdleConns:        broadcastSlots,
+			MaxIdleConnsPerHost: broadcastSlots,
+			IdleConnTimeout:     90 * time.Second,
+		},
+		Timeout:       4 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return mismatch },
+	}
 }
 
 func fetch(c *rpc.HTTP, h int64) (decision, error) {

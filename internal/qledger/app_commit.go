@@ -152,8 +152,10 @@ func (a *Application) FinalizeBlock(_ context.Context, r *abci.RequestFinalizeBl
 		return response(p.next.root, len(r.Txs)), nil
 	}
 	s := a.store
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	// Finalization owns the private preview under a.mu. The published
+	// checkpoint stays read-only until Commit takes the write lock.
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	if s.base > 0 && b.Height == s.base+1 && matchSuccessor(s.certificate, b) != nil {
 		return nil, a.halt(errSnapshot)
 	}
