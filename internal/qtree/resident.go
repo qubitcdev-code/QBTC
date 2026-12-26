@@ -100,20 +100,61 @@ func (r *Resident) openIndex(tx *bolt.Tx) (digest, nodeIndex, error) {
 	if r == nil {
 		return openIndex(tx)
 	}
-	if tx == nil || r.db == nil || tx.DB() != r.db || tx.ID() < r.version || r.index == nil ||
-		(r.creating != nil && r.creating != tx) || r.applied.Value() == tx {
+	if !r.validView(tx) {
 		return digest{}, nodeIndex{}, corrupt
 	}
 	root, err := residentRoot(tx)
-	if err != nil || root != r.root || (root == empty) != (len(r.index) == 0) {
+	if err != nil || !r.validRoot(root) {
 		return digest{}, nodeIndex{}, corrupt
 	}
-	if root != empty {
-		if _, ok := r.index[root]; !ok {
-			return digest{}, nodeIndex{}, corrupt
-		}
-	}
 	return root, nodeIndex{resident: r}, nil
+}
+
+func (r *Resident) validView(tx *bolt.Tx) bool {
+	return tx != nil && r.db != nil && tx.DB() == r.db && tx.ID() >= r.version && r.index != nil &&
+		(r.creating == nil || r.creating == tx) && r.applied.Value() != tx
+}
+
+func (r *Resident) validRoot(root digest) bool {
+	if root != r.root || (root == empty) != (len(r.index) == 0) {
+		return false
+	}
+	if root == empty {
+		return true
+	}
+	_, ok := r.index[root]
+	return ok
+}
+
+// ReadOnly returns a serial reader for this resident index and one read
+// transaction. Discard the reader before leaving the transaction. Its
+// bucket and stored root are immutable in that snapshot. Recheck the live
+// binding and authenticate the record or its absence on every lookup.
+func (r *Resident) ReadOnly(tx *bolt.Tx) func([]byte) ([]byte, error) {
+	var root digest
+	var data *bolt.Bucket
+	return func(key []byte) ([]byte, error) {
+		if len(key) == 0 || len(key) > bolt.MaxKeySize {
+			return nil, badKey
+		}
+		if r == nil || tx == nil || tx.Writable() {
+			return nil, corrupt
+		}
+		if data == nil {
+			var err error
+			root, _, err = r.openIndex(tx)
+			if err != nil {
+				return nil, err
+			}
+			data = tx.Bucket(records)
+			if data == nil {
+				return nil, corrupt
+			}
+		} else if !r.validView(tx) || !r.validRoot(root) {
+			return nil, corrupt
+		}
+		return nodeIndex{resident: r}.getRecord(root, data, key)
+	}
 }
 
 // A weak identity guard distinguishes a retry after rollback, which can
