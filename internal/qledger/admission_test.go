@@ -20,6 +20,11 @@ func admissionSpend(t *testing.T, resident bool) (*Application, *abci.RequestFin
 	if resident {
 		appMust(t, packedFixture(t, path, true).Close())
 	}
+	return admissionPayment(t, path)
+}
+
+func admissionPayment(t *testing.T, path string) (*Application, *abci.RequestFinalizeBlock, []byte) {
+	t.Helper()
 	a := testApplication(t, path)
 	s, _ := a.Store().Tip()
 	p := utxo.Outpoint{TxID: digest("grant", s.network[:], make([]byte, 4))}
@@ -78,6 +83,157 @@ func TestAdmissionPublishedOnly(t *testing.T) {
 	}
 }
 
+func TestCommitAfterClose(t *testing.T) {
+	for name, provision := range map[string]func(*testing.T, string) *Store{
+		"disk": nil, "resident": residentFixture, "height": heightFixture,
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx := t.Context()
+			path := t.TempDir() + "/lifecycle.db"
+			if provision != nil {
+				appMust(t, provision(t, path).Close())
+			}
+			a, req, child := admissionPayment(t, path)
+			parent := req.Txs[0]
+			initial, genesis := a.Store().Tip()
+			preview, err := a.FinalizeBlock(ctx, req)
+			appMust(t, err)
+			reopen := func() {
+				t.Helper()
+				appMust(t, a.Close())
+				if res, err := a.Commit(ctx, nil); res != nil || !errors.Is(err, bolt.ErrDatabaseNotOpen) || a.Failure() != nil {
+					t.Fatalf("commit after close: response=%v err=%v failure=%v", res, err, a.Failure())
+				}
+				select {
+				case <-a.Failed():
+					t.Fatal("ordinary close signaled a fatal error")
+				default:
+				}
+				appMust(t, a.Close())
+				a = testApplication(t, path)
+			}
+			reopen()
+			if s, root := a.Store().Tip(); s.Height() != 0 || root != genesis {
+				t.Fatal("close published the pending payment")
+			}
+			checkAdmission(t, a, parent, true, nil)
+			checkAdmission(t, a, child, false, nil)
+
+			// Retry the same signed parent, then spend its output after
+			// recovery. The first fee burns in full and the second rounds
+			// down to zero per validator.
+			for _, want := range []struct {
+				height int64
+				burned uint64
+			}{{1, 8}, {2, 12}} {
+				if want.height == 2 {
+					s, _ := a.Store().Tip()
+					req = appRequest(a, ledgerBlock(s, s.at.Add(time.Second), child))
+				}
+				final, err := a.FinalizeBlock(ctx, req)
+				appMust(t, err)
+				if want.height == 1 && !bytes.Equal(final.AppHash, preview.AppHash) {
+					t.Fatal("resubmission changed the predicted root")
+				}
+				if res, err := a.Commit(ctx, nil); err != nil || res == nil || a.pending != nil {
+					t.Fatal("open commit failed to publish the preview", err)
+				}
+				root, chain, err := a.Store().JournalCheckpoint(want.height)
+				appMust(t, err)
+				if s, tip := a.Store().Tip(); s.Height() != want.height || tip != root || !bytes.Equal(root[:], final.AppHash) {
+					t.Fatal("first commit did not publish the expected root")
+				}
+				// Retry only the first height. Close immediately after the
+				// single successful commit of the child.
+				if want.height == 1 {
+					if res, err := a.Commit(ctx, nil); err != nil || res == nil {
+						t.Fatal("duplicate commit failed", err)
+					}
+					again, digest, err := a.Store().JournalCheckpoint(want.height)
+					appMust(t, err)
+					if again != root || digest != chain {
+						t.Fatal("duplicate commit changed history")
+					}
+				}
+				reopen()
+				s, tip := a.Store().Tip()
+				got, digest, err := a.Store().JournalCheckpoint(want.height)
+				appMust(t, err)
+				burn := utxo.AmountFromUint64(want.burned)
+				live, err := initial.Live().Sub(burn)
+				appMust(t, err)
+				if s.Height() != want.height || tip != root || got != root || chain != digest || !bytes.Equal(root[:], final.AppHash) ||
+					s.Totals().Burned != burn || s.Live() != live || s.Counters().Fees != ([4]utxo.Amount{}) {
+					t.Fatal("recovery changed history or payment accounting", want.height)
+				}
+				_, err = a.CheckDecision(req)
+				appMust(t, err)
+				checkAdmission(t, a, parent, false, nil)
+				checkAdmission(t, a, child, want.height == 1, nil)
+			}
+		})
+	}
+}
+
+func TestCommitCloseOrder(t *testing.T) {
+	for _, first := range []string{"commit", "close"} {
+		t.Run(first, func(t *testing.T) {
+			ctx := t.Context()
+			path := t.TempDir() + "/order.db"
+			appMust(t, heightFixture(t, path).Close())
+			a, req, child := admissionPayment(t, path)
+			_, genesis := a.Store().Tip()
+			preview, err := a.FinalizeBlock(ctx, req)
+			appMust(t, err)
+
+			// Keep the first operation inside the application lock while
+			// it waits for the store. Exercise each operation going first.
+			var workers sync.WaitGroup
+			var res *abci.ResponseCommit
+			var commitErr, closeErr error
+			commit := func() { res, commitErr = a.Commit(ctx, nil) }
+			shutdown := func() { closeErr = a.Close() }
+			lead, follow := commit, shutdown
+			if first == "close" {
+				lead, follow = shutdown, commit
+			}
+			a.store.mu.RLock()
+			release := sync.OnceFunc(a.store.mu.RUnlock)
+			defer workers.Wait()
+			defer release()
+			workers.Go(lead)
+			deadline := time.Now().Add(5 * time.Second)
+			for a.mu.TryLock() {
+				a.mu.Unlock()
+				if time.Now().After(deadline) {
+					t.Fatal("first operation did not acquire the application lock")
+				}
+				runtime.Gosched()
+			}
+			started := make(chan struct{})
+			workers.Go(func() {
+				close(started)
+				follow()
+			})
+			<-started
+			release()
+			workers.Wait()
+			appMust(t, closeErr)
+			b := testApplication(t, path)
+			s, root := b.Store().Tip()
+			if first == "commit" {
+				if res == nil || commitErr != nil || s.Height() != 1 || !bytes.Equal(root[:], preview.AppHash) {
+					t.Fatal("acknowledged commit did not survive close", commitErr)
+				}
+			} else if res != nil || !errors.Is(commitErr, bolt.ErrDatabaseNotOpen) || s.Height() != 0 || root != genesis {
+				t.Fatal("close did not discard the preview", commitErr)
+			}
+			checkAdmission(t, b, req.Txs[0], first == "close", nil)
+			checkAdmission(t, b, child, first == "commit", nil)
+		})
+	}
+}
+
 func TestAdmissionWaitsForCommit(t *testing.T) {
 	for _, fail := range []bool{false, true} {
 		a, req, next := admissionSpend(t, true)
@@ -121,10 +277,17 @@ func TestAdmissionWaitsForCommit(t *testing.T) {
 		if fail {
 			failure = utxo.ErrCommitUncertain
 		}
-		if commitErr := <-committed; !errors.Is(commitErr, failure) || !errors.Is(readErr, failure) || res == nil || res.Code == 0 {
+		commitErr := <-committed
+		if !errors.Is(commitErr, failure) || !errors.Is(readErr, failure) || res == nil || res.Code == 0 {
 			t.Fatalf("inconsistent publication: commit=%v admission=%v err=%v", commitErr, res, readErr)
 		}
 		checkAdmission(t, a, next, !fail, failure)
+		if fail {
+			appMust(t, a.Close())
+			if res, err := a.Commit(ctx, nil); res != nil || err != commitErr || a.Failure() != commitErr {
+				t.Fatal("close masked the original commit failure", err)
+			}
+		}
 	}
 }
 

@@ -28,6 +28,7 @@ type Application struct {
 	// store read lock and never inspects the pending block.
 	mu          sync.Mutex
 	initialized bool
+	closed      bool
 	fatal       error
 	failed      chan struct{}
 	pending     *preview
@@ -68,6 +69,7 @@ func (a *Application) GenesisRoot() utxo.Hash { return a.genesis }
 func (a *Application) Close() error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	a.closed = true
 	// A pending execution can hold the same derived index as the tip.
 	a.pending = nil
 	return a.store.Close()
