@@ -22,19 +22,35 @@ func (keys *spendKeys) verify(owner, message utxo.Hash, w *utxo.Witness) bool {
 	if utxo.OwnerID(w.PublicKey) != owner {
 		return false
 	}
-	// A slot is only a hint. A collision forces a full decode.
-	slot := &keys[int(owner[0])%len(keys)]
+	// Probe the original slot first, then the other three in its group.
+	// Slots never become empty. Fill the first vacancy, or replace the
+	// original slot if the whole group is occupied.
+	const ways = 4
+	home := int(owner[0]) % len(keys)
+	slot := &keys[home]
 	entry := slot.Load()
-	miss := entry == nil || entry.packed != w.PublicKey
-	if miss {
+	hit := entry != nil && entry.packed == w.PublicKey
+	if !hit && entry != nil {
+		for way := 1; way < ways; way++ {
+			next := &keys[(home+way*(len(keys)/ways))%len(keys)]
+			other := next.Load()
+			if other == nil || other.packed == w.PublicKey {
+				slot, entry, hit = next, other, other != nil
+				break
+			}
+		}
+	}
+	previous := entry
+	if !hit {
 		entry = &spendKey{packed: w.PublicKey}
 		entry.key.Unpack(&entry.packed)
 	}
 	if !mldsa65.Verify(&entry.key, message[:], []byte(spendContext), w.Signature[:]) {
 		return false
 	}
-	if miss {
-		slot.Store(entry)
+	if !hit {
+		// A racing replacement only loses this cache insertion.
+		slot.CompareAndSwap(previous, entry)
 	}
 	return true
 }
