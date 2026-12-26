@@ -83,6 +83,23 @@ func TestAdmissionPublishedOnly(t *testing.T) {
 	}
 }
 
+func TestAdmissionBeforeInit(t *testing.T) {
+	for _, halt := range []bool{false, true} {
+		app := testApplication(t, t.TempDir()+"/before-init.db")
+		checkAdmission(t, app, nil, false, nil)
+		want := bolt.ErrDatabaseNotOpen
+		if halt {
+			want = utxo.ErrUninitialized
+			if _, err := app.FinalizeBlock(t.Context(), nil); !errors.Is(err, want) {
+				t.Fatal("missing failure before initialization", err)
+			}
+			checkAdmission(t, app, nil, false, want)
+		}
+		appMust(t, app.Close())
+		checkAdmission(t, app, nil, false, want)
+	}
+}
+
 func TestCommitAfterClose(t *testing.T) {
 	for name, provision := range map[string]func(*testing.T, string) *Store{
 		"disk": nil, "resident": residentFixture, "height": heightFixture,

@@ -219,7 +219,7 @@ func (a *Application) Commit(context.Context, *abci.RequestCommit) (*abci.Respon
 	}
 	// Close can discard a preview. Only an open application may
 	// acknowledge a duplicate commit without a pending execution.
-	if a.closed {
+	if a.Closed() {
 		return nil, bolt.ErrDatabaseNotOpen
 	}
 	if !a.initialized {
