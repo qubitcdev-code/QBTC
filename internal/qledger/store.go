@@ -21,8 +21,8 @@ var errStore = errors.New("inconsistent QNR2 store")
 type checkpoint struct {
 	state       State
 	root, chain utxo.Hash
-	// record allocates this slice independently of the database and
-	// caller. Keep exactly the most recent row for byte-for-byte pinning.
+	// Own this slice independently of the database and caller. Keep
+	// exactly the most recent row for byte-for-byte pinning.
 	row []byte
 	// A packed store also pins the exact encoded tip. Genesis is plain.
 	encoded []byte
@@ -41,7 +41,7 @@ type Store struct {
 	failure      error
 	hasDecisions bool
 	packed       bool
-	hook         func(string) error // private commit-cut tests
+	hook         func(string) error // private commit and recovery cut tests
 }
 
 type openMode uint8
@@ -62,8 +62,12 @@ func (m openMode) exclusive() bool { return m.resident() || m.packed() }
 // consensus serialization: root || chain digest || exact execution inputs.
 func heightKey(h int64) []byte { return binary.BigEndian.AppendUint64(nil, uint64(h)) }
 
+func journalChain(parent, root utxo.Hash, h int64, inputs []byte) utxo.Hash {
+	return digest("journal", parent[:], heightKey(h), root[:], inputs)
+}
+
 func record(parent, root utxo.Hash, h int64, inputs []byte) ([]byte, utxo.Hash) {
-	chain := digest("journal", parent[:], heightKey(h), root[:], inputs)
+	chain := journalChain(parent, root, h, inputs)
 	data := make([]byte, 0, 64+len(inputs))
 	data = append(data, root[:]...)
 	data = append(data, chain[:]...)
@@ -127,6 +131,12 @@ func decodeBlock(h int64, data []byte) (Block, error) {
 	return b, nil
 }
 
+func genesisCheckpoint(g State, root utxo.Hash) checkpoint {
+	g.changes = nil
+	data, chain := record(utxo.Hash{}, root, 0, g.network[:])
+	return checkpoint{state: g, root: root, chain: chain, row: data}
+}
+
 func seed(tx *bolt.Tx, g State, resident, packed bool) (checkpoint, error) {
 	if resident {
 		index, err := qtree.InitResident(tx)
@@ -141,8 +151,7 @@ func seed(tx *bolt.Tx, g State, resident, packed bool) (checkpoint, error) {
 	if err != nil {
 		return checkpoint{}, err
 	}
-	g.changes = nil
-	data, chain := record(utxo.Hash{}, root, 0, g.network[:])
+	c := genesisCheckpoint(g, root)
 	name := journal
 	if packed {
 		name = packedJournal
@@ -151,7 +160,7 @@ func seed(tx *bolt.Tx, g State, resident, packed bool) (checkpoint, error) {
 	if err != nil {
 		return checkpoint{}, err
 	}
-	return checkpoint{state: g, root: root, chain: chain, row: data}, bucket.Put(heightKey(0), data)
+	return c, bucket.Put(heightKey(0), c.row)
 }
 
 // Publish a fully initialized database without replacing another file.
@@ -350,6 +359,9 @@ func openStore(path string, manifest []byte, pin utxo.Hash, mode openMode) (*Sto
 }
 
 func (s *Store) recover(g State, index *qtree.Resident, export *snapshotExport) (checkpoint, error) {
+	if index != nil && s.pin == (utxo.Hash{}) && export == nil {
+		return s.replay(g, index, nil, nil)
+	}
 	dir, err := os.MkdirTemp("", "qnr2-replay-*")
 	if err != nil {
 		return checkpoint{}, err
@@ -361,8 +373,21 @@ func (s *Store) recover(g State, index *qtree.Resident, export *snapshotExport) 
 		return checkpoint{}, err
 	}
 	defer scratch.Close()
+	return s.replay(g, index, export, scratch)
+}
+
+// Only a full resident history can use the private memory tree. Disk
+// profiles and portable checkpoints keep the original scratch database.
+func (s *Store) replay(g State, index *qtree.Resident, export *snapshotExport, scratch *bolt.DB) (checkpoint, error) {
+	var memory *qtree.Replay
+	if scratch == nil {
+		if index == nil || s.pin != (utxo.Hash{}) || export != nil {
+			return checkpoint{}, errStore
+		}
+		memory = qtree.NewReplay()
+	}
 	var c checkpoint
-	err = s.db.View(func(tx *bolt.Tx) error {
+	err := s.db.View(func(tx *bolt.Tx) error {
 		if err := checkNetwork(tx, g.network); err != nil {
 			return err
 		}
@@ -383,7 +408,13 @@ func (s *Store) recover(g State, index *qtree.Resident, export *snapshotExport) 
 			if err := verifyProfile(tx, s.pin); err != nil {
 				return err
 			}
-			if err := scratch.Update(func(tmp *bolt.Tx) error {
+			if memory != nil {
+				root, err := memory.Apply(g.changes)
+				if err != nil {
+					return err
+				}
+				c = genesisCheckpoint(g, root)
+			} else if err := scratch.Update(func(tmp *bolt.Tx) error {
 				var err error
 				c, err = seed(tmp, g, index != nil, false)
 				return err
@@ -421,6 +452,7 @@ func (s *Store) recover(g State, index *qtree.Resident, export *snapshotExport) 
 				}
 			}
 		}
+		var lastRow []byte
 		for k, disk := cursor.Next(); k != nil; k, disk = cursor.Next() {
 			h := c.state.height + 1
 			if h < 1 || !bytes.Equal(k, heightKey(h)) {
@@ -444,6 +476,28 @@ func (s *Store) recover(g State, index *qtree.Resident, export *snapshotExport) 
 			}
 			if export != nil && h == export.height+1 && matchSuccessor(export.certificate, block) != nil {
 				return errSnapshot
+			}
+			if memory != nil {
+				st, changes, err := c.state.executeFrom(memory.Get, block)
+				if err != nil {
+					return err
+				}
+				root, err := memory.Apply(changes)
+				if err != nil {
+					return err
+				}
+				// The decoded inputs are the exact suffix of this row. Check
+				// both prefix fields without copying the whole suffix again.
+				chain := journalChain(c.chain, root, h, v[64:])
+				if !bytes.Equal(v[:32], root[:]) || !bytes.Equal(v[32:64], chain[:]) {
+					return errStore
+				}
+				c = checkpoint{state: st, root: root, chain: chain}
+				lastRow = v
+				if err := s.cut("replayed"); err != nil {
+					return err
+				}
+				continue
 			}
 			parent := c.chain
 			err = scratch.Update(func(tmp *bolt.Tx) error {
@@ -475,6 +529,10 @@ func (s *Store) recover(g State, index *qtree.Resident, export *snapshotExport) 
 					return err
 				}
 			}
+		}
+		if lastRow != nil {
+			// A literal or plain row may still refer to the read transaction.
+			c.row = bytes.Clone(lastRow)
 		}
 		if b.packed && c.state.height > 0 {
 			_, last := cursor.Last()
