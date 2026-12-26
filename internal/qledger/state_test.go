@@ -20,7 +20,7 @@ import (
 )
 
 // Reuse only the published fixture keys, grant layout and leap-day timestamp.
-func ledgerManifest(t *testing.T) []byte {
+func ledgerManifest(t testing.TB) []byte {
 	t.Helper()
 	raw, err := os.ReadFile("../../docs/protocol/testdata/native-v1/vectors.json")
 	if err != nil {
@@ -82,7 +82,7 @@ func rejectLedger(t *testing.T, db *Store, b Block) {
 	}
 }
 
-func signLedger(t *testing.T, s State, p utxo.Outpoint, c Coin, fee uint64) ([]byte, utxo.Outpoint) {
+func signLedger(t testing.TB, s State, p utxo.Outpoint, c Coin, fee uint64) ([]byte, utxo.Outpoint) {
 	t.Helper()
 	_, sk := mldsa65.NewKeyFromSeed(&[mldsa65.SeedSize]byte{1})
 	raw, err := SignOne(sk, s.network, p, c, c.Owner, utxo.AmountFromUint64(fee))

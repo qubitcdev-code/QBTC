@@ -140,8 +140,8 @@ func (a *Application) InitChain(_ context.Context, r *abci.RequestInitChain) (*a
 	return &abci.ResponseInitChain{AppHash: bytes.Clone(a.genesis[:])}, nil
 }
 
-// trial is bounded by the block input and byte limits. Clone only the
-// accepted writes to discard partial effects from a rejected candidate.
+// trial is bounded by the block input and byte limits. Its accepted
+// edits belong to a single proposal and are never published to the store.
 type trial struct {
 	state           State
 	claims          qclaims.Batch
@@ -154,7 +154,7 @@ func selection(s State) trial {
 		owners[i] = v.Owner
 	}
 	s.height++
-	s.changes = make(map[string][]byte)
+	s.changes = nil
 	return trial{s, qclaims.New(s.network, s.height, owners, s.counters, s.Totals()), utxo.MaxBlockInputs, utxo.MaxBlockTxBytes}
 }
 
@@ -164,8 +164,12 @@ func (p *trial) accept(tx *bolt.Tx, raw []byte) bool {
 	}
 	next := *p
 	s := &next.state
-	s.changes = maps.Clone(p.state.changes)
-	create := func(id utxo.Hash, out []Coin) error { return s.create(tx, id, out) }
+	// A failed candidate can leave partial writes. Give it a fresh
+	// overlay over the accepted edits, including any prior deletions.
+	s.changes = make(map[string][]byte)
+	read := p.state.reader(tx)
+	previous := func(k []byte) ([]byte, error) { return p.state.overlay(read, k) }
+	create := func(id utxo.Hash, out []Coin) error { return s.createFrom(previous, id, out) }
 	if bytes.HasPrefix(raw, []byte(qclaims.Magic)) {
 		o, err := next.claims.Accept(raw)
 		if err != nil || create(o.ID, []Coin{{Value: o.Value, Owner: o.Owner, First: o.First}}) != nil {
@@ -174,7 +178,7 @@ func (p *trial) accept(tx *bolt.Tx, raw []byte) bool {
 		next.remaining--
 	} else {
 		lookup := func(pt utxo.Outpoint) (Coin, error) {
-			raw, err := s.get(tx, coinKey(pt))
+			raw, err := s.overlay(previous, coinKey(pt))
 			if err != nil {
 				return Coin{}, err
 			}
@@ -191,6 +195,10 @@ func (p *trial) accept(tx *bolt.Tx, raw []byte) bool {
 		}
 	}
 	next.size -= len(raw)
+	if p.state.changes != nil {
+		maps.Copy(p.state.changes, s.changes)
+		s.changes = p.state.changes
+	}
 	*p = next
 	return true
 }

@@ -19,16 +19,20 @@ must stop startup without retrying with other settings.
 | --- | --- |
 | Validator block stores in node order | 20, 24, 28, 32 MiB |
 | Observer block store | 32 MiB |
-| Each enabled transaction index | 24 MiB |
+| Each enabled validator transaction index | 24 MiB |
+| Observer transaction index | 64 MiB |
 | Other stores, commands and profiles | Backend defaults |
 
 Different thresholds reduce the chance that four identical validator
 streams flush together. They cannot prevent coincident compactions. The
 observer retains its full history and transaction index. Compact validators
-still have no transaction index.
+still have no transaction index. Only the observer transaction index uses
+16 KiB table blocks to group several signed transfers. Larger table blocks
+can increase bytes fetched on point reads. Compare search costs with
+the [full workload](qnr2-rechecks.md) when changing these settings.
 
 The six tuned stores in the compact-validator lab have a combined target
-of 160 MiB per set of active tables, up from 24 MiB. A frozen table can
+of 200 MiB per set of active tables, up from 24 MiB. A frozen table can
 coexist with its replacement. These targets exclude caches, large batches,
 allocator overhead and other memory. A larger active journal can also
 increase work on reopen. Measure resident memory and restart time with

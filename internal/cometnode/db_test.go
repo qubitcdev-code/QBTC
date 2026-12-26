@@ -14,7 +14,7 @@ func TestBlockStoreLookupsDuringShutdown(t *testing.T) {
 	t.Run("default", func(t *testing.T) { checkShutdown(t, OpenDB) })
 	t.Run("buffered", func(t *testing.T) {
 		checkShutdown(t, func(ctx *cfg.DBContext) (dbm.DB, error) {
-			return OpenDBWithWriteBuffer(ctx, 8<<20)
+			return TableOptions{WriteBuffer: 8 << 20}.OpenDB(ctx)
 		})
 	})
 }
