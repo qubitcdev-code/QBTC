@@ -9,6 +9,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -28,6 +29,7 @@ import (
 	"github.com/cometbft/cometbft/types"
 	"github.com/qubitcdev-code/QBTC/internal/cometnode"
 	"github.com/qubitcdev-code/QBTC/internal/qledger"
+	"github.com/qubitcdev-code/QBTC/internal/qrecheck"
 	bolt "go.etcd.io/bbolt"
 )
 
@@ -256,29 +258,42 @@ func (a admissionApp) CheckTx(ctx context.Context, req *abci.RequestCheckTx) (*a
 	return res, err
 }
 
-// The mempool connection serializes application calls and the global
-// callback. SetCallback runs the initial request callback after unlock,
-// so concurrent sends have no guaranteed relative order.
-func nodeClients(app *qledger.Application, compact bool) proxy.ClientCreator {
+func admission(app *qledger.Application, compact bool) admissionApp {
 	var local abci.Application = app
 	if compact {
 		local = compactApp{app}
 	}
-	return proxy.NewConnSyncLocalClientCreator(admissionApp{local, app.Failure})
+	return admissionApp{local, app.Failure}
 }
 
-func (network labNetwork) start(ctx context.Context, home string) error {
+// New admissions stay serial on the mempool connection. SetCallback runs
+// the initial request callback after unlock in both profiles.
+func nodeClients(app *qledger.Application, compact bool) proxy.ClientCreator {
+	return proxy.NewConnSyncLocalClientCreator(admission(app, compact))
+}
+
+func recheckClients(app *qledger.Application, local abci.Application) *qrecheck.Clients {
+	return qrecheck.New(local, func() bool { return app.Closed() || app.Failure() != nil })
+}
+
+func closeNodeResource(result *error, resource io.Closer) {
+	if err := resource.Close(); err != nil {
+		*result = errors.Join(*result, err)
+	}
+}
+
+func (network labNetwork) start(ctx context.Context, home string) (result error) {
 	h, err := network.openHome(home)
 	if err != nil {
 		return err
 	}
-	defer h.lock.Close()
+	defer closeNodeResource(&result, h.lock)
 	config, doc, id := h.config, h.doc, h.id
 	app, err := h.openApplication(network.snapshotPin, network.fair)
 	if err != nil {
 		return err
 	}
-	defer app.Close()
+	defer closeNodeResource(&result, app)
 	if err = checkStartup(app, doc, config.DBDir()); err != nil {
 		return fmt.Errorf("startup verification: %w", err)
 	}
@@ -311,23 +326,62 @@ func (network labNetwork) start(ctx context.Context, home string) error {
 		}
 	}
 	// WAL maintenance is independent of the validator-only block policy.
-	client := nodeClients(app, id.Retention == compactProfile)
+	compact := id.Retention == compactProfile
+	var client proxy.ClientCreator
+	var checks *qrecheck.Clients
+	if network.throughput {
+		checks = recheckClients(app, admission(app, compact))
+		client = checks
+	} else {
+		client = nodeClients(app, compact)
+	}
 	instance, err := node.NewNodeWithContext(ctx, config, signer, &peer, client,
 		func() (*types.GenesisDoc, error) { return doc, nil }, network.databaseProvider(id), node.DefaultMetricsProvider(config.Instrumentation), logger)
 	if err != nil {
+		return constructionError(err, app, checks)
+	}
+	return runInstance(ctx, instance, app, doc.ChainID, checks)
+}
+
+func constructionError(err error, app *qledger.Application, checks *qrecheck.Clients) error {
+	if checks == nil {
 		return err
 	}
-	if instance.GenesisDoc().ChainID != doc.ChainID {
+	// The handshake reports errors as text and can leave clients running
+	// without returning a node. Retain the original typed failures.
+	return errors.Join(err, checks.Close(), checks.Failure(), app.Failure())
+}
+
+func runInstance(ctx context.Context, instance *node.Node, app *qledger.Application, chain string, checks *qrecheck.Clients) (result error) {
+	var failed <-chan struct{}
+	if checks != nil {
+		checks.Bind(instance.Mempool().Size)
+		failed = checks.Failed()
+	}
+	defer func() {
+		if checks != nil {
+			// Node.Stop does not join asynchronous pool updates or stop
+			// the proxy. Drain on Start failures too, before app.Close.
+			err := checks.Drain(instance.Mempool(), instance.ProxyApp())
+			result = errors.Join(result, err, checks.Failure())
+		}
+		result = errors.Join(result, app.Failure())
+	}()
+	if instance.GenesisDoc().ChainID != chain {
 		return errors.New("stored network mismatch")
 	}
-	if err = instance.Start(); err != nil {
+	if err := instance.Start(); err != nil {
 		return err
 	}
 	select {
 	case <-ctx.Done():
 	case <-app.Failed():
+	case <-failed:
 	}
-	err = instance.Stop()
+	if checks != nil {
+		checks.Shutdown()
+	}
+	err := instance.Stop()
 	instance.Wait()
-	return errors.Join(err, app.Failure())
+	return err
 }

@@ -24,6 +24,7 @@ import (
 	"github.com/cometbft/cometbft/types"
 	utxo "github.com/qubitcdev-code/QBTC"
 	"github.com/qubitcdev-code/QBTC/internal/qledger"
+	"github.com/qubitcdev-code/QBTC/internal/qrecheck"
 	bolt "go.etcd.io/bbolt"
 )
 
@@ -42,7 +43,14 @@ func (g proposalGate) Err() error {
 func TestBroadcastDuringProposal(t *testing.T) {
 	for _, compact := range []bool{false, true} {
 		t.Run(fmt.Sprintf("compact=%v", compact), func(t *testing.T) {
-			testBroadcastDuringProposal(t, compact)
+			testBroadcastDuringProposal(t, newAdmissionFixture(t, compact))
+		})
+		t.Run(fmt.Sprintf("throughput/compact=%v", compact), func(t *testing.T) {
+			f, clients := newRecheckFixture(t, compact, 2, nil)
+			testBroadcastDuringProposal(t, f)
+			if err := clients.Failure(); err != nil {
+				t.Fatal(err)
+			}
 		})
 	}
 }
@@ -58,6 +66,17 @@ type admissionFixture struct {
 
 func newAdmissionFixture(t *testing.T, compact bool) *admissionFixture {
 	t.Helper()
+	f, _ := makeAdmissionFixture(t, compact, 2, false, nil)
+	return f
+}
+
+func newRecheckFixture(t *testing.T, compact bool, grants int, wrap func(abci.Application) abci.Application) (*admissionFixture, *qrecheck.Clients) {
+	t.Helper()
+	return makeAdmissionFixture(t, compact, grants, true, wrap)
+}
+
+func makeAdmissionFixture(t *testing.T, compact bool, grants int, throughput bool, wrap func(abci.Application) abci.Application) (*admissionFixture, *qrecheck.Clients) {
+	t.Helper()
 	must := func(err error) {
 		t.Helper()
 		if err != nil {
@@ -66,7 +85,7 @@ func newAdmissionFixture(t *testing.T, compact bool) *admissionFixture {
 	}
 	ctx := t.Context()
 	root := filepath.Join(t.TempDir(), "lab")
-	_, err := initializeStorage(root, 28656, 2, compact, compact, compact)
+	_, err := initializeStorage(root, 28656, grants, compact, compact, compact)
 	must(err)
 	home := filepath.Join(root, "node0")
 	raw, err := os.ReadFile(filepath.Join(home, "config", "genesis.json"))
@@ -78,7 +97,18 @@ func newAdmissionFixture(t *testing.T, compact bool) *admissionFixture {
 	app, err := qledger.OpenApplication(filepath.Join(home, "data", "qnr2.db"), raw)
 	must(err)
 	t.Cleanup(func() { app.Close() })
-	clients := proxy.NewAppConns(nodeClients(app, compact), proxy.NopMetrics())
+	var checks *qrecheck.Clients
+	creator := nodeClients(app, compact)
+	if throughput {
+		var local abci.Application = admission(app, compact)
+		if wrap != nil {
+			local = wrap(local)
+		}
+		checks = recheckClients(app, local)
+		creator = checks
+		t.Cleanup(func() { checks.Close() })
+	}
+	clients := proxy.NewAppConns(creator, proxy.NopMetrics())
 	must(clients.Start())
 	t.Cleanup(func() { clients.Stop() })
 	consensus := clients.Consensus()
@@ -90,28 +120,42 @@ func newAdmissionFixture(t *testing.T, compact bool) *admissionFixture {
 	must(err)
 	cfg := config.DefaultMempoolConfig()
 	pool := mempool.NewCListMempool(cfg, clients.Mempool(), 0)
-	rpc := &core.Environment{Mempool: pool, MempoolReactor: mempool.NewReactor(cfg, pool, false)}
-
-	seed, err := os.ReadFile(filepath.Join(root, "coordinator", "slot0.seed"))
-	must(err)
-	_, key := mldsa65.NewKeyFromSeed((*[mldsa65.SeedSize]byte)(seed))
-	tip, _ := app.Store().Tip()
-	network := tip.NetworkID()
-	spend := func(index uint32, fee uint64) types.Tx {
-		t.Helper()
-		input := append([]byte("QBTC/QNR2/grant\x00"), network[:]...)
-		p := utxo.Outpoint{TxID: sha256.Sum256(binary.LittleEndian.AppendUint32(input, index))}
-		coin, err := app.Store().Lookup(p)
-		must(err)
-		tx, err := qledger.SignOne(key, network, p, coin, coin.Owner, utxo.AmountFromUint64(fee))
-		must(err)
-		return tx
+	if checks != nil {
+		checks.Bind(pool.Size)
 	}
+	rpc := &core.Environment{Mempool: pool, MempoolReactor: mempool.NewReactor(cfg, pool, false), ProxyAppMempool: clients.Mempool()}
+
+	spend := grantSpender(t, root, app)
 	req := &abci.RequestFinalizeBlock{
 		Height: 1, Hash: bytes.Repeat([]byte{1}, 32), Time: doc.GenesisTime, Txs: [][]byte{spend(0, 8)},
 		NextValidatorsHash: chain.Validators.Hash(), ProposerAddress: doc.Validators[0].Address,
 	}
-	return &admissionFixture{app, consensus, pool, rpc, req, spend}
+	return &admissionFixture{app, consensus, pool, rpc, req, spend}, checks
+}
+
+func grantSpender(t *testing.T, root string, app *qledger.Application) func(uint32, uint64) types.Tx {
+	t.Helper()
+	seed, err := os.ReadFile(filepath.Join(root, "coordinator", "slot0.seed"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, key := mldsa65.NewKeyFromSeed((*[mldsa65.SeedSize]byte)(seed))
+	tip, _ := app.Store().Tip()
+	network := tip.NetworkID()
+	return func(index uint32, fee uint64) types.Tx {
+		t.Helper()
+		input := append([]byte("QBTC/QNR2/grant\x00"), network[:]...)
+		p := utxo.Outpoint{TxID: sha256.Sum256(binary.LittleEndian.AppendUint32(input, index))}
+		coin, err := app.Store().Lookup(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tx, err := qledger.SignOne(key, network, p, coin, coin.Owner, utxo.AmountFromUint64(fee))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return tx
+	}
 }
 
 func (f *admissionFixture) commitAndRecheck(t *testing.T, beforeUpdate func()) {
@@ -136,8 +180,7 @@ func (f *admissionFixture) commitAndRecheck(t *testing.T, beforeUpdate func()) {
 	}
 }
 
-func testBroadcastDuringProposal(t *testing.T, compact bool) {
-	f := newAdmissionFixture(t, compact)
+func testBroadcastDuringProposal(t *testing.T, f *admissionFixture) {
 	first, stale, other := types.Tx(f.request.Txs[0]), f.spend(0, 16), f.spend(1, 8)
 	bad := types.Tx(bytes.Clone(first))
 	bad[len(bad)-mldsa65.SignatureSize] ^= 1

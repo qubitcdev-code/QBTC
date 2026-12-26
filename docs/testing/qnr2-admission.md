@@ -8,8 +8,9 @@ the signed successor and independent [execution checks](qnr2-200.md).
 ## Isolation
 
 1. Use separate local ABCI connections for consensus, mempool, query and
-   snapshot calls. The mempool connection serializes application calls
-   and the global callback. The initial request callback runs when
+   snapshot calls. The mempool connection serializes new admissions,
+   direct checks and global callbacks. Only the throughput profile can
+   [group rechecks](#ordered-rechecks). The initial request callback runs when
    `SetCallback` is called after `CheckTxAsync` releases its lock. Keep
    FIFO for serial submissions. Concurrent broadcasts have no guaranteed
    relative order. Keep the engine's mempool lock through commit and
@@ -52,6 +53,53 @@ wakeups may increase CPU use, and shorter blocks can cost more storage
 per transfer. Keep the 250 ms commit timeout, all round deadlines,
 peer rate limits, rechecks and the existing mempool and block limits.
 Leave the regular and soak profiles at the engine defaults.
+
+## Ordered rechecks
+
+[Issue 275](https://github.com/qubitcdev-code/QBTC/issues/275) covers the
+local `--throughput` profile on CometBFT v0.40.1. Its block executor holds
+the mempool writer lock across commit and the asynchronous CList update.
+Other broadcasts and the next commit must wait for that update. Revisit
+these assumptions before changing the engine or the mempool.
+
+1. After committed entries have been removed, read the queue size once.
+   Keep serial checks during startup, for queues of at most 32 entries
+   and for single requests larger than 256 KiB. Never change the valid
+   transaction size or treat a short queue as already checked.
+2. For longer queues, copy up to 16 entries into a reusable 256 KiB
+   workspace on the mempool connection. Check the two halves on the
+   caller and at most one additional goroutine. Join both before
+   delivery. Each independent read checks the committed state and every
+   signature again. Never hold a shared read transaction across workers.
+   CList owns the immutable public bytes. Neither public handles nor
+   callbacks can borrow the reusable workspace.
+3. Deliver all results on the caller in queue order. Keep the callback
+   for the entire pass. The CList callback does not reenter the client.
+   Drain the tail on the last request, before Flush. An invalid payment
+   rejects only that payment. An unexpected application error, missing
+   result or inconsistent count must stop admission, reject unpublished
+   work, complete the handles and signal the node. Report the first
+   internal failure even though CometBFT ignores its final Flush error.
+4. On shutdown or application failure, reject remaining work without
+   admitting a success from a pending group. Stop the running node,
+   wait for any dispatched update through the pool lock and stop the
+   proxy before closing the ledger. Release started clients even on a
+   node construction or startup error.
+
+Run the race tests and live observer lifecycle checks.
+
+```sh
+go test -race ./internal/qrecheck ./internal/qledger ./cmd/qnr2-node
+go test -race -tags devnet_integration -run '^TestThroughputProxyLifecycle$' ./cmd/qnr2-node
+```
+
+Exercise pending handles, byte limits, direct checks, altered signatures, stale spends,
+post-checks, storage errors, interrupted groups and both node roles.
+Use the [fixed queue sizes](qnr2-rechecks.md) and report elapsed time,
+total CPU time and allocation per check. Compare both journal layouts
+on the same uninstrumented build under the acceptance criteria below.
+More concurrent verification can increase CPU demand even when the
+pool lock is released sooner.
 
 ## Measuring commit stalls
 

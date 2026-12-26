@@ -6,6 +6,7 @@ import (
 	"errors"
 	"maps"
 	"sync"
+	"sync/atomic"
 
 	abci "github.com/cometbft/cometbft/abci/types"
 	cmt "github.com/cometbft/cometbft/proto/tendermint/types"
@@ -28,7 +29,7 @@ type Application struct {
 	// store read lock and never inspects the pending block.
 	mu          sync.Mutex
 	initialized bool
-	closed      bool
+	closed      atomic.Bool
 	fatal       error
 	failed      chan struct{}
 	pending     *preview
@@ -69,11 +70,15 @@ func (a *Application) GenesisRoot() utxo.Hash { return a.genesis }
 func (a *Application) Close() error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	a.closed = true
+	a.closed.Store(true)
 	// A pending execution can hold the same derived index as the tip.
 	a.pending = nil
 	return a.store.Close()
 }
+
+// Closed lets the local mempool discard unpublished checks when Close has
+// started. Do not wait for the consensus mutex on the admission path.
+func (a *Application) Closed() bool            { return a.closed.Load() }
 func (a *Application) Failed() <-chan struct{} { return a.failed }
 
 // halt publishes the immutable first failure by closing failed. Readers
@@ -223,6 +228,9 @@ func (a *Application) committedView(fn func(*bolt.Tx, State) error) error {
 	if err := a.Failure(); err != nil {
 		return err
 	}
+	if a.Closed() {
+		return bolt.ErrDatabaseNotOpen
+	}
 	if !s.hasDecisions {
 		return utxo.ErrUninitialized
 	}
@@ -250,7 +258,9 @@ func (a *Application) CheckTx(_ context.Context, r *abci.RequestCheckTx) (*abci.
 	if err != nil {
 		// A halt during validation invalidates even a successful trial.
 		out.Code = 1
-		if errors.Is(err, utxo.ErrUninitialized) {
+		// FinalizeBlock before InitChain can halt with this same error.
+		// Only normal pre-initialization is a routine rejection.
+		if errors.Is(err, utxo.ErrUninitialized) && a.Failure() == nil {
 			return out, nil
 		}
 	}
