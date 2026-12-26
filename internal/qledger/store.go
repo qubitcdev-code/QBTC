@@ -67,11 +67,17 @@ func journalChain(parent, root utxo.Hash, h int64, inputs []byte) utxo.Hash {
 }
 
 func record(parent, root utxo.Hash, h int64, inputs []byte) ([]byte, utxo.Hash) {
-	chain := journalChain(parent, root, h, inputs)
-	data := make([]byte, 0, 64+len(inputs))
-	data = append(data, root[:]...)
-	data = append(data, chain[:]...)
-	return append(data, inputs...), chain
+	row := make([]byte, 64+len(inputs))
+	copy(row[64:], inputs)
+	return row, sealRecord(row, parent, root, h)
+}
+
+// Only fill the reserved prefix of a privately owned row.
+func sealRecord(row []byte, parent, root utxo.Hash, h int64) utxo.Hash {
+	chain := journalChain(parent, root, h, row[64:])
+	copy(row[:32], root[:])
+	copy(row[32:64], chain[:])
+	return chain
 }
 
 type blockHeader struct {
@@ -81,15 +87,18 @@ type blockHeader struct {
 }
 
 func encodeBlock(b Block) ([]byte, error) {
-	if len(b.Transactions) > utxo.MaxBlockInputs || (b.Height == 1 && len(b.Votes) != 0) || (b.Height > 1 && len(b.Votes) != 4) {
+	row, err := encodeBlockRow(b)
+	if err != nil {
+		return nil, err
+	}
+	return row[64:], nil
+}
+
+// Bound the complete payload before allocating it. The preview can fill
+// the root and chain after execution without copying the inputs again.
+func encodeBlockRow(b Block) ([]byte, error) {
+	if b.Height < 1 || len(b.Transactions) > utxo.MaxBlockInputs || (b.Height == 1 && len(b.Votes) != 0) || (b.Height > 1 && len(b.Votes) != 4) {
 		return nil, errInvalid
-	}
-	var buf bytes.Buffer
-	if err := binary.Write(&buf, le, blockHeader{b.Hash, b.Time.Unix(), uint32(b.Time.Nanosecond())}); err != nil {
-		return nil, err
-	}
-	if err := binary.Write(&buf, le, b.Votes); err != nil {
-		return nil, err
 	}
 	remaining := utxo.MaxBlockTxBytes
 	for _, raw := range b.Transactions {
@@ -97,10 +106,22 @@ func encodeBlock(b Block) ([]byte, error) {
 			return nil, utxo.ErrBlockLimit
 		}
 		remaining -= len(raw)
-		buf.Write(le.AppendUint32(nil, uint32(len(raw))))
-		buf.Write(raw)
 	}
-	return buf.Bytes(), nil
+	header := blockHeader{b.Hash, b.Time.Unix(), uint32(b.Time.Nanosecond())}
+	size := binary.Size(header) + binary.Size(b.Votes) + 4*len(b.Transactions) + (utxo.MaxBlockTxBytes - remaining)
+	row, err := binary.Append(make([]byte, 64, 64+size), le, header)
+	if err != nil {
+		return nil, err
+	}
+	row, err = binary.Append(row, le, b.Votes)
+	if err != nil {
+		return nil, err
+	}
+	for _, raw := range b.Transactions {
+		row = le.AppendUint32(row, uint32(len(raw)))
+		row = append(row, raw...)
+	}
+	return row, nil
 }
 
 func decodeBlock(h int64, data []byte) (Block, error) {

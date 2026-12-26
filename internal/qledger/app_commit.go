@@ -73,9 +73,9 @@ func response(root utxo.Hash, n int) *abci.ResponseFinalizeBlock {
 }
 
 type preview struct {
-	request utxo.Hash
-	next    checkpoint
-	changes map[string][]byte
+	decision [64]byte
+	next     checkpoint
+	changes  map[string][]byte
 }
 
 // CheckDecision compares a host-authenticated historical decision without
@@ -146,7 +146,7 @@ func (a *Application) FinalizeBlock(_ context.Context, r *abci.RequestFinalizeBl
 	}
 	req := digest("request", raw)
 	if p := a.pending; p != nil {
-		if p.request != req {
+		if utxo.Hash(p.decision[:32]) != req {
 			return nil, a.halt(utxo.ErrConflictingBlock)
 		}
 		return response(p.next.root, len(r.Txs)), nil
@@ -179,7 +179,7 @@ func (a *Application) FinalizeBlock(_ context.Context, r *abci.RequestFinalizeBl
 	}
 	// Execute once. The staged values and encoded journal row own their
 	// bytes, independent of the request, response and read transaction.
-	inputs, err := encodeBlock(b)
+	row, err := encodeBlockRow(b)
 	if err != nil {
 		return nil, a.halt(err)
 	}
@@ -199,8 +199,15 @@ func (a *Application) FinalizeBlock(_ context.Context, r *abci.RequestFinalizeBl
 	if err != nil {
 		return nil, a.halt(err)
 	}
-	row, chain := record(s.tip.chain, root, b.Height, inputs)
-	a.pending = &preview{request: req, next: checkpoint{state: st, root: root, chain: chain, row: row}, changes: changes}
+	chain := sealRecord(row, s.tip.chain, root, b.Height)
+	next := checkpoint{state: st, root: root, chain: chain, row: row}
+	if s.packed {
+		next.encoded, err = packRow(row)
+		if err != nil {
+			return nil, a.halt(err)
+		}
+	}
+	a.pending = &preview{decision: [64]byte(fingerprint(req, row)), next: next, changes: changes}
 	return response(root, len(b.Transactions)), nil
 }
 
@@ -236,10 +243,10 @@ func (a *Application) Commit(context.Context, *abci.RequestCommit) (*abci.Respon
 		if root != p.next.root {
 			return errStore
 		}
-		if err := p.next.writeJournal(tx); err != nil {
+		if err := p.next.writePrepared(tx); err != nil {
 			return err
 		}
-		return idx.Put(heightKey(h), fingerprint(p.request, p.next.row))
+		return idx.Put(heightKey(h), p.decision[:])
 	})
 	if err != nil {
 		s.failure = errors.Join(utxo.ErrCommitUncertain, err)
