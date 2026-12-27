@@ -61,3 +61,51 @@ the same retention profile before choosing settings for another workload.
    agreement before and after a full restart.
 
 This profile does not change the public network or the release packages.
+
+## Observer table output
+
+[Issue 277](https://github.com/qubitcdev-code/QBTC/issues/277) targets
+bursts when the searchable observer flushes a frozen memory table or
+merges sorted tables on the disk shared by five replicas.
+
+The throughput observer shares a 48 MiB/s budget and a 1 MiB burst
+across new sorted table files in its GoLevelDB transaction index.
+Block event keys share the same index. Charge bytes before passing them
+to the file writer. Keep the original synchronous writes, including
+the height batch followed by the transaction batch. Journal recovery,
+manifest writes, Sync and Close bypass pacing. No queue stores caller
+data. Stop waiting when the host shuts down and still complete each
+underlying write or return the original storage failure.
+
+This budget controls bytes sent to table writers. Device writeback can
+still cluster and compete with validator commits. Slower compaction can
+increase foreground waits if frozen tables accumulate. Keep the regular
+and soak profiles, validators, other stores and non-GoLevelDB backends
+on their existing paths. Never migrate a home or change a query key.
+
+The pinned database provider opens a path directly. The local adapter
+uses the same engine through its public storage API. Its owner must
+release iterators before closing the database and must release the
+storage lock even on open failure. As before, CometBFT owns the live
+index for the lifetime of the node process. Stopping the event bus does
+not guarantee that all index consumers have returned.
+
+Run the adapter, interrupted flush and lifecycle tests before comparing
+matched workloads. Replay the same signed 204,057-payment prefix across
+sixteen buffer flushes and the complete 396,000-payment history, with
+and without pacing. Measure peak writes over 1, 2 and 10 seconds,
+foreground delay, synchronizations, residual tables and pending work
+through shutdown. Reopen with the stock reader and compare the ordered
+keyspace, hash and height queries and journal suffix.
+
+On the same source, run a separate instrumented 30-minute diagnostic
+and two uninstrumented 30-minute trials, one with the flat packed
+journal and one with the per-height packed journal. Apply steps 3
+and 4 above to each trial. Verify the last transaction is searchable
+before stopping all five processes. Retain incomplete attempts and
+report the diagnostic and isolated index results separately.
+
+```sh
+go test -race ./internal/qindex ./cmd/qnr2-node
+go test -race -tags devnet_integration -run '^TestThroughputProxyLifecycle$' ./cmd/qnr2-node
+```

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"flag"
 	"net/netip"
@@ -8,6 +9,8 @@ import (
 	dbm "github.com/cometbft/cometbft-db"
 	cfg "github.com/cometbft/cometbft/config"
 	"github.com/qubitcdev-code/QBTC/internal/cometnode"
+	"github.com/qubitcdev-code/QBTC/internal/qindex"
+	"github.com/syndtr/goleveldb/leveldb/opt"
 )
 
 // A zero-value labNetwork uses loopback. Docker addressing is an explicit
@@ -23,7 +26,7 @@ type labNetwork struct {
 
 func (n *labNetwork) register(flags *flag.FlagSet) {
 	pinOption(flags, "snapshot-pin", "SHA-256 of the restored compact application base", &n.snapshotPin)
-	flags.BoolVar(&n.throughput, "throughput", false, "use a 250 ms commit timeout, 20 ms idle gossip, larger write buffers and bounded parallel rechecks for local throughput tests")
+	flags.BoolVar(&n.throughput, "throughput", false, "use a 250 ms commit timeout, 20 ms idle gossip, larger write buffers, paced observer tables and bounded parallel rechecks for local throughput tests")
 	flags.BoolVar(&n.fair, "fair", false, "enable experimental fee ordering for independent transfers")
 	flags.BoolVar(&n.soak, "soak", false, "use a five-second commit timeout for endurance tests")
 	flags.BoolFunc("trim-observer-wal", "remove obsolete sealed observer WAL segments before startup", func(v string) error {
@@ -46,12 +49,16 @@ func (n *labNetwork) register(flags *flag.FlagSet) {
 	})
 }
 
-func (n labNetwork) databaseProvider(id identity) cfg.DBProvider {
+func (n labNetwork) databaseProvider(pacing context.Context, id identity) cfg.DBProvider {
 	if !n.throughput {
 		return cometnode.OpenDB
 	}
 	return func(ctx *cfg.DBContext) (dbm.DB, error) {
-		return id.tableOptions(ctx.ID).OpenDB(ctx)
+		o := id.tableOptions(ctx.ID)
+		if id.Index == validators && ctx.ID == "tx_index" && dbm.BackendType(ctx.Config.DBBackend) == dbm.GoLevelDBBackend {
+			return qindex.Open(pacing, ctx.Config.DBDir(), opt.Options{WriteBuffer: o.WriteBuffer, BlockSize: o.BlockSize})
+		}
+		return o.OpenDB(ctx)
 	}
 }
 

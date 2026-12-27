@@ -109,8 +109,10 @@ func testThroughputProxy(t *testing.T, scenario string) {
 		}
 	}
 	creator := &observedClients{ClientCreator: checks}
+	pacing, releaseTables := context.WithCancel(t.Context())
+	defer releaseTables()
 	instance, err := node.NewNodeWithContext(t.Context(), h.config, signer, peer, creator,
-		func() (*types.GenesisDoc, error) { return h.doc, nil }, network.databaseProvider(h.id),
+		func() (*types.GenesisDoc, error) { return h.doc, nil }, network.databaseProvider(pacing, h.id),
 		node.DefaultMetricsProvider(h.config.Instrumentation), log.NewNopLogger())
 	verifyClosed := func() {
 		t.Helper()
@@ -147,7 +149,7 @@ func testThroughputProxy(t *testing.T, scenario string) {
 		release()
 	}
 	stopped := make(chan error, 1)
-	go func() { stopped <- runInstance(ctx, instance, app, h.doc.ChainID, checks) }()
+	go func() { stopped <- runInstance(ctx, instance, app, h.doc.ChainID, checks, releaseTables) }()
 	if scenario != "start" {
 		remote, err := rpc.New("http://"+addr, "/websocket")
 		must(err)
@@ -199,6 +201,9 @@ func testThroughputProxy(t *testing.T, scenario string) {
 			if !instance.ProxyApp().IsRunning() || app.Closed() {
 				t.Fatal("proxy or ledger closed before worker release")
 			}
+			if pacing.Err() == nil {
+				t.Fatal("observer pacing still active after node stop began")
+			}
 			resume()
 		}
 		must(<-updated)
@@ -207,6 +212,9 @@ func testThroughputProxy(t *testing.T, scenario string) {
 		}
 	}
 	err = <-stopped
+	if pacing.Err() == nil {
+		t.Fatal("observer pacing survived node exit")
+	}
 	switch scenario {
 	case "start":
 		if err == nil || !strings.Contains(err.Error(), "failed to listen on "+addr) {

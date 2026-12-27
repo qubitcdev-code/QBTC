@@ -335,12 +335,15 @@ func (network labNetwork) start(ctx context.Context, home string) (result error)
 	} else {
 		client = nodeClients(app, compact)
 	}
+	pacing, release := context.WithCancel(ctx)
+	defer release()
 	instance, err := node.NewNodeWithContext(ctx, config, signer, &peer, client,
-		func() (*types.GenesisDoc, error) { return doc, nil }, network.databaseProvider(id), node.DefaultMetricsProvider(config.Instrumentation), logger)
+		func() (*types.GenesisDoc, error) { return doc, nil }, network.databaseProvider(pacing, id), node.DefaultMetricsProvider(config.Instrumentation), logger)
 	if err != nil {
+		release()
 		return constructionError(err, app, checks)
 	}
-	return runInstance(ctx, instance, app, doc.ChainID, checks)
+	return runInstance(ctx, instance, app, doc.ChainID, checks, release)
 }
 
 func constructionError(err error, app *qledger.Application, checks *qrecheck.Clients) error {
@@ -352,13 +355,14 @@ func constructionError(err error, app *qledger.Application, checks *qrecheck.Cli
 	return errors.Join(err, checks.Close(), checks.Failure(), app.Failure())
 }
 
-func runInstance(ctx context.Context, instance *node.Node, app *qledger.Application, chain string, checks *qrecheck.Clients) (result error) {
+func runInstance(ctx context.Context, instance *node.Node, app *qledger.Application, chain string, checks *qrecheck.Clients, release context.CancelFunc) (result error) {
 	var failed <-chan struct{}
 	if checks != nil {
 		checks.Bind(instance.Mempool().Size)
 		failed = checks.Failed()
 	}
 	defer func() {
+		release()
 		if checks != nil {
 			// Node.Stop does not join asynchronous pool updates or stop
 			// the proxy. Drain on Start failures too, before app.Close.
@@ -381,6 +385,10 @@ func runInstance(ctx context.Context, instance *node.Node, app *qledger.Applicat
 	if checks != nil {
 		checks.Shutdown()
 	}
+	// Unblock table writes before Stop tears down the unbuffered event
+	// bus. Engine-owned index writes and in-flight RPC reads may outlive
+	// Node.Wait. Do not close their database from the host.
+	release()
 	err := instance.Stop()
 	instance.Wait()
 	return err

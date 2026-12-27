@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"syscall"
 	"testing"
 	"time"
@@ -21,6 +22,8 @@ import (
 	"github.com/cometbft/cometbft/state/txindex/kv"
 	"github.com/cometbft/cometbft/types"
 	"github.com/qubitcdev-code/QBTC/internal/cometnode"
+	"github.com/qubitcdev-code/QBTC/internal/qindex"
+	"github.com/syndtr/goleveldb/leveldb/opt"
 )
 
 func TestThroughputDBScope(t *testing.T) {
@@ -41,7 +44,7 @@ func TestThroughputDBScope(t *testing.T) {
 		}
 	}
 
-	open := labNetwork{throughput: true}.databaseProvider(identity{})
+	open := labNetwork{throughput: true}.databaseProvider(t.Context(), identity{})
 	config := cfg.DefaultConfig().SetRoot(t.TempDir())
 	ctx := &cfg.DBContext{ID: "blockstore", Config: config}
 	if err := os.WriteFile(config.DBDir(), []byte("obstruction"), 0600); err != nil {
@@ -60,10 +63,57 @@ func TestThroughputDBScope(t *testing.T) {
 	}
 }
 
+func TestObserverTablePacingScope(t *testing.T) {
+	ref, err := qindex.Open(t.Context(), t.TempDir(), opt.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ref.Close(); err != nil {
+		t.Fatal(err)
+	}
+	fast := labNetwork{throughput: true}
+	observer := identity{Index: validators}
+	for _, tc := range []struct {
+		label, store  string
+		network       labNetwork
+		id            identity
+		memory, paced bool
+	}{
+		{"observer", "tx_index", fast, observer, false, true},
+		{"memory", "tx_index", fast, observer, true, false},
+		{"state", "state", fast, observer, false, false},
+		{"evidence", "evidence", fast, observer, false, false},
+		{"blocks", "blockstore", fast, observer, false, false},
+		{"validator", "tx_index", fast, identity{Index: validators - 1}, false, false},
+		{"normal", "tx_index", labNetwork{}, observer, false, false},
+		{"soak", "tx_index", labNetwork{soak: true}, observer, false, false},
+	} {
+		t.Run(tc.label, func(t *testing.T) {
+			config := cfg.DefaultConfig().SetRoot(t.TempDir())
+			if tc.memory {
+				config.DBBackend = string(dbm.MemDBBackend)
+			}
+			ctx := &cfg.DBContext{ID: tc.store, Config: config}
+			open := tc.network.databaseProvider(t.Context(), tc.id)
+			store, err := open(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, mem := store.(*dbm.MemDB)
+			if (reflect.TypeOf(store) == reflect.TypeOf(ref)) != tc.paced || mem != tc.memory {
+				t.Errorf("unexpected provider %T", store)
+			}
+			if err := store.Close(); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
 func TestThroughputDBRecovery(t *testing.T) {
 	observer := identity{Index: validators}
-	normal := labNetwork{}.databaseProvider(observer)
-	tuned := labNetwork{throughput: true}.databaseProvider(observer)
+	normal := labNetwork{}.databaseProvider(t.Context(), observer)
+	tuned := labNetwork{throughput: true}.databaseProvider(t.Context(), observer)
 	legacy := cometnode.TableOptions{WriteBuffer: 24 << 20}
 	// Force at least one flush. The tuned index must also leave an
 	// active journal larger than the previous 24 MiB threshold.
@@ -192,8 +242,8 @@ func crashTable(t *testing.T, name string, rows, minMiB int, writer, reader cfg.
 
 func TestObserverIndexAcrossTableSizes(t *testing.T) {
 	id := identity{Index: validators}
-	normal := labNetwork{}.databaseProvider(id)
-	tuned := labNetwork{throughput: true}.databaseProvider(id)
+	normal := labNetwork{}.databaseProvider(t.Context(), id)
+	tuned := labNetwork{throughput: true}.databaseProvider(t.Context(), id)
 	legacy := cometnode.TableOptions{WriteBuffer: 24 << 20}
 	ctx := &cfg.DBContext{ID: "tx_index", Config: cfg.DefaultConfig().SetRoot(t.TempDir())}
 	const count = 32
