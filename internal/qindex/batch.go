@@ -11,11 +11,11 @@ import (
 var errClosedBatch = errors.New("batch has been written or closed")
 
 type batch struct {
-	db  *leveldb.DB
+	db  *database
 	ops leveldb.Batch
 }
 
-func (d *database) NewBatch() dbm.Batch { return &batch{db: d.db} }
+func (d *database) NewBatch() dbm.Batch { return &batch{db: d} }
 
 func (b *batch) Set(key, value []byte) error {
 	if err := validateEntry(key, value); err != nil {
@@ -43,10 +43,13 @@ func (b *batch) Write() error     { return b.commit(false) }
 func (b *batch) WriteSync() error { return b.commit(true) }
 
 func (b *batch) commit(durable bool) error {
-	if b.db == nil {
+	d := b.db
+	if d == nil {
 		return errClosedBatch
 	}
-	if err := b.db.Write(&b.ops, &opt.WriteOptions{Sync: durable}); err != nil {
+	d.calls.RLock()
+	defer d.calls.RUnlock()
+	if err := d.db.Write(&b.ops, &opt.WriteOptions{Sync: durable}); err != nil {
 		return err
 	}
 	return b.Close()

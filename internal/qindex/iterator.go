@@ -27,6 +27,8 @@ func (d *database) scan(start, end []byte, reverse bool) (dbm.Iterator, error) {
 	// The engine enforces [Start, Limit) on both First and Last. CometBFT
 	// expects a positioned iterator, including for an empty result.
 	c := &cursor{bounds: util.Range{Start: start, Limit: end}, reverse: reverse}
+	d.calls.RLock()
+	defer d.calls.RUnlock()
 	c.source = d.db.NewIterator(&c.bounds, nil)
 	if reverse {
 		c.source.Last()
