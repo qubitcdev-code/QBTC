@@ -174,6 +174,13 @@ func (s State) execute(tx *bolt.Tx, b Block) (State, map[string][]byte, error) {
 // All execution paths, including independent reconstruction, use the same
 // ordering, authorization, issuance and accounting rules.
 func (s State) executeFrom(read recordReader, b Block) (State, map[string][]byte, error) {
+	return s.executeBlock(read, b, nil)
+}
+
+func (s State) executeBlock(read recordReader, b Block, checks *replayChecks) (State, map[string][]byte, error) {
+	if checks != nil && len(checks.pending) != 0 {
+		return State{}, nil, errInvalid
+	}
 	if read == nil || b.Height < 1 || b.Height != s.height+1 || b.Hash == (utxo.Hash{}) || len(b.Votes) > 4 || len(b.Transactions) > utxo.MaxBlockInputs {
 		return State{}, nil, errInvalid
 	}
@@ -183,7 +190,7 @@ func (s State) executeFrom(read recordReader, b Block) (State, map[string][]byte
 	}
 	s.height, s.at, s.block = b.Height, b.Time.UTC(), b.Hash
 	s.changes = make(map[string][]byte)
-	if err := s.apply(read, b); err != nil {
+	if err := s.apply(read, b, checks.forBlock(len(b.Transactions))); err != nil {
 		return State{}, nil, err
 	}
 	changes := s.changes
@@ -192,53 +199,21 @@ func (s State) executeFrom(read recordReader, b Block) (State, map[string][]byte
 	return s, changes, nil
 }
 
-func (s *State) apply(read recordReader, b Block) error {
+func (s *State) apply(read recordReader, b Block, checks *replayChecks) error {
 	var owners [4]utxo.Hash
 	for i, v := range s.validators {
 		owners[i] = v.Owner
 	}
 	batch := qclaims.New(s.network, b.Height, owners, s.counters, s.Totals())
-	var fees utxo.Amount
-	remaining, size := utxo.MaxBlockInputs, utxo.MaxBlockTxBytes
-	lookup := func(p utxo.Outpoint) (Coin, error) {
-		v, err := s.overlay(read, coinKey(p))
-		if err != nil {
-			return Coin{}, err
-		}
-		c, err := decodeCoin(v)
-		if err != nil {
-			return Coin{}, err
-		}
-		// The overlay is discarded in full if authorization or any later check fails.
-		s.live, err = s.live.Sub(c.Value)
-		return c, err
+	fees, err := s.prepareTransactions(read, b, &batch, checks)
+	// All staged checks precede the first preparation error in serial
+	// order. Drain even a partial transaction and prefer an earlier bad
+	// signature. No provisional edits or fees may leave this overlay.
+	if checks != nil && !checks.finish() {
+		return utxo.ErrAuthorization
 	}
-	spend := func(p utxo.Outpoint) { s.changes[string(coinKey(p))] = nil }
-	create := func(id utxo.Hash, out []Coin) error { return s.createFrom(read, id, out) }
-	for _, raw := range b.Transactions {
-		if remaining <= 0 || len(raw) > size || len(raw) > utxo.MaxTransactionBytes {
-			return utxo.ErrBlockLimit
-		}
-		size -= len(raw)
-		if bytes.HasPrefix(raw, []byte(qclaims.Magic)) {
-			out, err := batch.Accept(raw)
-			if err != nil {
-				return err
-			}
-			remaining--
-			if err = create(out.ID, []Coin{{Value: out.Value, Owner: out.Owner, First: out.First}}); err != nil {
-				return err
-			}
-			continue
-		}
-		fee, err := transfer(raw, s.network, s.height, &remaining, lookup, spend, create)
-		if err != nil {
-			return err
-		}
-		fees, err = fees.Add(fee)
-		if err != nil {
-			return err
-		}
+	if err != nil {
+		return err
 	}
 	var eligible [4]bool
 	for i, v := range b.Votes {
@@ -265,4 +240,50 @@ func (s *State) apply(read recordReader, b Block) error {
 		return err
 	}
 	return s.audit()
+}
+
+func (s *State) prepareTransactions(read recordReader, b Block, batch *qclaims.Batch, checks *replayChecks) (utxo.Amount, error) {
+	var fees utxo.Amount
+	remaining, size := utxo.MaxBlockInputs, utxo.MaxBlockTxBytes
+	lookup := func(p utxo.Outpoint) (Coin, error) {
+		v, err := s.overlay(read, coinKey(p))
+		if err != nil {
+			return Coin{}, err
+		}
+		c, err := decodeCoin(v)
+		if err != nil {
+			return Coin{}, err
+		}
+		// The overlay is discarded in full if authorization or any later check fails.
+		s.live, err = s.live.Sub(c.Value)
+		return c, err
+	}
+	spend := func(p utxo.Outpoint) { s.changes[string(coinKey(p))] = nil }
+	create := func(id utxo.Hash, out []Coin) error { return s.createFrom(read, id, out) }
+	for _, raw := range b.Transactions {
+		if remaining <= 0 || len(raw) > size || len(raw) > utxo.MaxTransactionBytes {
+			return fees, utxo.ErrBlockLimit
+		}
+		size -= len(raw)
+		if bytes.HasPrefix(raw, []byte(qclaims.Magic)) {
+			out, err := batch.Accept(raw)
+			if err != nil {
+				return fees, err
+			}
+			remaining--
+			if err = create(out.ID, []Coin{{Value: out.Value, Owner: out.Owner, First: out.First}}); err != nil {
+				return fees, err
+			}
+			continue
+		}
+		fee, err := prepareTransfer(raw, s.network, s.height, &remaining, lookup, spend, create, checks)
+		if err != nil {
+			return fees, err
+		}
+		fees, err = fees.Add(fee)
+		if err != nil {
+			return fees, err
+		}
+	}
+	return fees, nil
 }

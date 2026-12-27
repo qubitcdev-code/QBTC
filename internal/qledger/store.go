@@ -486,8 +486,9 @@ func (s *Store) replay(g State, index *qtree.Resident, export *snapshotExport, s
 		scan := replayScan{rows: b, journal: cursor, decisions: decided}
 		var lastRow []byte
 		if memory != nil {
+			var checks replayChecks
 			lastRow, err = scan.readAhead(c.state.height+1, c.chain, func(block Block, v []byte, chain utxo.Hash) error {
-				st, changes, err := c.state.executeFrom(memory.Get, block)
+				st, changes, err := c.state.executeBlock(memory.Get, block, &checks)
 				if err != nil {
 					return err
 				}

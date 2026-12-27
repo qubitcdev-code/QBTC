@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"testing"
+	"time"
 
 	utxo "github.com/qubitcdev-code/QBTC"
 	bolt "go.etcd.io/bbolt"
@@ -89,7 +90,8 @@ func TestTrialRetainsAcceptedEdits(t *testing.T) {
 	}
 }
 
-func BenchmarkTrialFullBlock(b *testing.B) {
+func signedBenchmarkBlock(b *testing.B) (*Store, State, Block) {
+	b.Helper()
 	const count = utxo.MaxBlockInputs
 	manifest := ledgerManifest(b)
 	grant := bytes.Clone(manifest[headerSize : headerSize+grantSize])
@@ -99,7 +101,11 @@ func BenchmarkTrialFullBlock(b *testing.B) {
 	if err != nil {
 		b.Fatal(err)
 	}
-	defer db.Close()
+	b.Cleanup(func() {
+		if err := db.Close(); err != nil {
+			b.Fatal(err)
+		}
+	})
 	state := db.tip.state
 	txs := make([][]byte, count)
 	for i := range txs {
@@ -110,8 +116,14 @@ func BenchmarkTrialFullBlock(b *testing.B) {
 		}
 		txs[i], _ = signLedger(b, state, point, coin, 8)
 	}
+	return db, state, ledgerBlock(state, time.Date(2000, 2, 29, 0, 0, 0, 0, time.UTC), txs...)
+}
+
+func BenchmarkTrialFullBlock(b *testing.B) {
+	db, state, block := signedBenchmarkBlock(b)
+	txs := block.Transactions
 	b.ReportAllocs()
-	err = db.db.View(func(tx *bolt.Tx) error {
+	err := db.db.View(func(tx *bolt.Tx) error {
 		for b.Loop() {
 			p := selection(state)
 			for _, raw := range txs {
@@ -126,6 +138,29 @@ func BenchmarkTrialFullBlock(b *testing.B) {
 		return nil
 	})
 	if err != nil {
+		b.Fatal(err)
+	}
+}
+
+// Exercise the normal serial executor with the same signed inputs.
+// Stop at the private edit set, before tree application or commit.
+func BenchmarkForegroundExecution(b *testing.B) {
+	db, state, block := signedBenchmarkBlock(b)
+	const count = utxo.MaxBlockInputs
+	b.ReportAllocs()
+	err := db.db.View(func(tx *bolt.Tx) error {
+		for b.Loop() {
+			after, changes, err := state.execute(tx, block)
+			if err != nil || after.height != 1 || len(changes) != 3*count+1 || changes["H"] == nil {
+				b.Fatalf("invalid execution: %v, height %d, edits %d", err, after.height, len(changes))
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		b.Fatal(err)
+	}
+	if err := db.Audit(); err != nil {
 		b.Fatal(err)
 	}
 }
