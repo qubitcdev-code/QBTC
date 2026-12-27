@@ -55,6 +55,10 @@ func fairProposal(ctx context.Context, tx *bolt.Tx, parent State, candidates [][
 		if v, err := parent.get(tx, idKey(id)); err != nil || v != nil {
 			return utxo.ErrOutpoint
 		}
+		// Match the ordered trial's checks for this single output.
+		if v, err := parent.get(tx, coinKey(utxo.Outpoint{TxID: id})); err != nil || v != nil {
+			return utxo.ErrOutpoint
+		}
 		created[id] = true
 		return nil
 	}

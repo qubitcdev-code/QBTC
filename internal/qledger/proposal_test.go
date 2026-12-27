@@ -12,6 +12,7 @@ import (
 	cmtjson "github.com/cometbft/cometbft/libs/json"
 	"github.com/cometbft/cometbft/types"
 	utxo "github.com/qubitcdev-code/QBTC"
+	bolt "go.etcd.io/bbolt"
 )
 
 func TestFairProposal(t *testing.T) {
@@ -39,6 +40,7 @@ func TestFairProposal(t *testing.T) {
 	}
 	s, root := fair.Store().Tip()
 	txs := make([][]byte, count)
+	outputs := make([]utxo.Outpoint, count)
 	var child []byte
 	for i := range count {
 		p := utxo.Outpoint{TxID: digest("grant", s.network[:], le.AppendUint32(nil, uint32(i)))}
@@ -55,11 +57,10 @@ func TestFairProposal(t *testing.T) {
 		case i >= 64:
 			fee = 8
 		}
-		var next utxo.Outpoint
-		txs[i], next = signLedger(t, s, p, c, fee)
+		txs[i], outputs[i] = signLedger(t, s, p, c, fee)
 		if i == 0 {
 			c.Value = utxo.AmountFromUint64(99)
-			child, _ = signLedger(t, s, next, c, 97)
+			child, _ = signLedger(t, s, outputs[i], c, 97)
 		}
 	}
 	budget := 128 * types.ComputeProtoSizeForTxs([]types.Tx{txs[0]})
@@ -101,7 +102,58 @@ func TestFairProposal(t *testing.T) {
 	if _, err = fair.PrepareProposal(ctx, &abci.RequestPrepareProposal{Height: 1, Txs: txs, MaxTxBytes: budget}); !errors.Is(err, context.Canceled) {
 		t.Fatal("ignored cancellation", err)
 	}
-	if _, after := fair.Store().Tip(); after != root {
-		t.Fatal("proposal changed committed root")
+
+	t.Run("occupied output", func(t *testing.T) {
+		// A collision ends the prefix even if this spend would lose the
+		// fee auction. Only a prefix longer than one block can be ranked.
+		appMust(t, fair.view(func(tx *bolt.Tx, parent State) error {
+			for _, tc := range []struct {
+				index int
+				value []byte
+				want  [][]byte
+			}{
+				{128, []byte{1}, nil},
+				{129, []byte{}, slices.Concat(txs[:64], txs[127:129], txs[64:126])},
+				{159, []byte{1}, slices.Concat(txs[:64], txs[127:159], txs[64:96])},
+			} {
+				parent.changes = map[string][]byte{string(coinKey(outputs[tc.index])): tc.value}
+				got, err := fairProposal(t.Context(), tx, parent, txs, budget)
+				appMust(t, err)
+				if (got == nil) != (tc.want == nil) || !slices.EqualFunc(got, tc.want, bytes.Equal) {
+					t.Errorf("incorrect prefix for occupied output at candidate %d", tc.index)
+				}
+			}
+			return nil
+		}))
+	})
+
+	// A failed output lookup must also stop the scan. The normal trial
+	// skips that spend, and a healthy peer can process the replacement.
+	appMust(t, fair.Store().db.Update(func(tx *bolt.Tx) error {
+		_, err := tx.Bucket([]byte("qnr2.tree.data")).CreateBucket(coinKey(outputs[0]))
+		return err
+	}))
+	response, err := fair.CheckTx(t.Context(), &abci.RequestCheckTx{Tx: txs[0]})
+	appMust(t, err)
+	if response.Code == 0 {
+		t.Fatal("admitted a spend with an unreadable output")
+	}
+	process := func(txs [][]byte) bool {
+		t.Helper()
+		block := ledgerBlock(s, init.Time, txs...)
+		res, err := fair.ProcessProposal(t.Context(), appProposal(appRequest(fair, block)))
+		appMust(t, err)
+		return res.IsAccepted()
+	}
+	if process(want) || !process(txs[1:129]) {
+		t.Fatal("unexpected proposal validation after output read failure")
+	}
+	check(fair, txs, budget, txs[1:129])
+	appMust(t, fair.Store().db.Update(func(tx *bolt.Tx) error {
+		return tx.Bucket([]byte("qnr2.tree.data")).DeleteBucket(coinKey(outputs[0]))
+	}))
+	appMust(t, fair.Store().Audit())
+	if tip, after := fair.Store().Tip(); after != root || tip.Height() != s.Height() {
+		t.Fatal("proposal changed committed tip")
 	}
 }
