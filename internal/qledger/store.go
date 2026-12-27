@@ -484,20 +484,9 @@ func (s *Store) replay(g State, index *qtree.Resident, export *snapshotExport, s
 			}
 		}
 		scan := replayScan{rows: b, journal: cursor, decisions: decided}
-		walk := scan.walk
-		if memory != nil {
-			walk = scan.readAhead
-		}
 		var lastRow []byte
-		err = walk(c.state.height+1, func(block Block, v []byte) error {
-			h := block.Height
-			if s.base > 0 && h == s.base+1 && matchSuccessor(s.certificate, block) != nil {
-				return errSnapshot
-			}
-			if export != nil && h == export.height+1 && matchSuccessor(export.certificate, block) != nil {
-				return errSnapshot
-			}
-			if memory != nil {
+		if memory != nil {
+			lastRow, err = scan.readAhead(c.state.height+1, c.chain, func(block Block, v []byte, chain utxo.Hash) error {
 				st, changes, err := c.state.executeFrom(memory.Get, block)
 				if err != nil {
 					return err
@@ -506,52 +495,59 @@ func (s *Store) replay(g State, index *qtree.Resident, export *snapshotExport, s
 				if err != nil {
 					return err
 				}
-				// The decoded inputs are the exact suffix of this row. Check
-				// both prefix fields without copying the whole suffix again.
-				chain := journalChain(c.chain, root, h, v[64:])
+				// The reader used the recorded root. Only the executed
+				// root makes that calculation authoritative.
 				if !bytes.Equal(v[:32], root[:]) || !bytes.Equal(v[32:64], chain[:]) {
 					return errStore
 				}
 				c = checkpoint{state: st, root: root, chain: chain}
-				lastRow = v
 				return s.cut("replayed")
-			}
-			parent := c.chain
-			err := scratch.Update(func(tmp *bolt.Tx) error {
-				st, changes, err := c.state.execute(tmp, block)
+			})
+		} else {
+			err = scan.walk(c.state.height+1, func(block Block, v []byte) error {
+				h := block.Height
+				if s.base > 0 && h == s.base+1 && matchSuccessor(s.certificate, block) != nil {
+					return errSnapshot
+				}
+				if export != nil && h == export.height+1 && matchSuccessor(export.certificate, block) != nil {
+					return errSnapshot
+				}
+				parent := c.chain
+				err := scratch.Update(func(tmp *bolt.Tx) error {
+					st, changes, err := c.state.execute(tmp, block)
+					if err != nil {
+						return err
+					}
+					root, err := c.state.index.Apply(tmp, changes)
+					if err != nil {
+						return err
+					}
+					data, chain := record(c.chain, root, h, v[64:])
+					if !bytes.Equal(v, data) {
+						return errStore
+					}
+					st.changes = nil
+					c = checkpoint{state: st, root: root, chain: chain, row: data}
+					return nil
+				})
 				if err != nil {
 					return err
 				}
-				root, err := c.state.index.Apply(tmp, changes)
-				if err != nil {
-					return err
+				// Capture only after the scratch transaction has committed
+				// and its node index has published the same root.
+				if export != nil && export.height == h {
+					return scratch.View(func(tmp *bolt.Tx) error {
+						return export.capture(tx, tmp, s.manifest, c, parent)
+					})
 				}
-				data, chain := record(c.chain, root, h, v[64:])
-				if !bytes.Equal(v, data) {
-					return errStore
-				}
-				st.changes = nil
-				c = checkpoint{state: st, root: root, chain: chain, row: data}
 				return nil
 			})
-			if err != nil {
-				return err
-			}
-			// Capture only after the scratch transaction has committed
-			// and its node index has published the same root.
-			if export != nil && export.height == h {
-				return scratch.View(func(tmp *bolt.Tx) error {
-					return export.capture(tx, tmp, s.manifest, c, parent)
-				})
-			}
-			return nil
-		})
+		}
 		if err != nil {
 			return err
 		}
 		if lastRow != nil {
-			// A literal or plain row may still refer to the read transaction.
-			c.row = bytes.Clone(lastRow)
+			c.row = lastRow
 		}
 		if b.packed && c.state.height > 0 {
 			last, err := b.last(cursor, c.state.height)

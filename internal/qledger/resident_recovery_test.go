@@ -379,6 +379,7 @@ func TestResidentReadAheadInterruption(t *testing.T) {
 			}
 			synctest.Test(t, func(t *testing.T) {
 				stop := errors.New("interrupted replay")
+				panicOnCut := false
 				applied := 0
 				s.hook = func(stage string) error {
 					if stage != "replayed" {
@@ -391,12 +392,24 @@ func TestResidentReadAheadInterruption(t *testing.T) {
 					// The reader must stop at the next handoff. Leaving
 					// a blocked reader behind would deadlock this test.
 					synctest.Wait()
+					if panicOnCut {
+						panic(stop)
+					}
 					return stop
 				}
 				defer func() { s.hook = nil }()
 				if err := s.Audit(); !errors.Is(err, stop) || applied != tc.cut {
 					t.Fatalf("replayed %d rows, error %v", applied, err)
 				}
+				// Panicking while the next row is waiting must also join
+				// the reader before the read transaction releases its pages.
+				applied, panicOnCut = 0, true
+				defer func() {
+					if got := recover(); got != stop || applied != tc.cut {
+						t.Fatalf("replayed %d rows, panic %v", applied, got)
+					}
+				}()
+				_ = s.Audit()
 			})
 			appMust(t, s.Audit())
 			appMust(t, a.Close())
@@ -454,11 +467,11 @@ func TestResidentReadAheadMalformedBucket(t *testing.T) {
 			scan := replayScan{rows: j, journal: j.Cursor()}
 			scan.journal.First()
 			var through int64
-			err = scan.readAhead(1, func(b Block, _ []byte) error {
+			last, err := scan.readAhead(1, utxo.Hash{}, func(b Block, _ []byte, _ utxo.Hash) error {
 				through = b.Height
 				return nil
 			})
-			if through != s.tip.state.height || !errors.Is(err, errStore) {
+			if last != nil || through != s.tip.state.height || !errors.Is(err, errStore) {
 				t.Fatalf("read through height %d, scan error %v", through, err)
 			}
 			return nil
