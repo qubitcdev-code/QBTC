@@ -192,6 +192,11 @@ func packRow(row []byte) ([]byte, error) {
 }
 
 func unpackRow(data []byte) ([]byte, error) {
+	return unpackRowInto(data, nil)
+}
+
+// slot belongs to a single resident reader. A literal always stays borrowed.
+func unpackRowInto(data []byte, slot *[]byte) ([]byte, error) {
 	if len(data) <= rowOverhead || len(data) > maxSnapshotRow+rowOverhead {
 		return nil, errStore
 	}
@@ -213,11 +218,20 @@ func unpackRow(data []byte) ([]byte, error) {
 		if len(payload) >= int(n) || !bytes.HasPrefix(payload, binary.AppendUvarint(nil, uint64(n))) {
 			return nil, errStore
 		}
-		row, err := s2.Decode(nil, payload)
+		var dst []byte
+		if slot != nil {
+			dst = *slot
+		}
+		row, err := s2.Decode(dst, payload)
 		if err != nil || len(row) != int(n) {
 			return nil, errStore
 		}
-		return row, nil
+		if slot != nil {
+			// The decoder owns this output or reused the previous private buffer.
+			// Borrowed literals never enter the decode slots.
+			*slot = row[:0]
+		}
+		return row[:len(row):len(row)], nil
 	default:
 		return nil, errStore
 	}

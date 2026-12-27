@@ -86,10 +86,26 @@ func TestPackedRowStrictFraming(t *testing.T) {
 	bad := bytes.Clone(payload)
 	bad[0] = 0
 	invalid = append(invalid, testEnvelope(rowS2, n, bad))
+	var slot []byte
+	if _, err := unpackRowInto(data, &slot); err != nil || cap(slot) < n {
+		t.Fatalf("could not prepare a decode buffer: %v", err)
+	}
+	first := &slot[:1][0]
 	for i, wire := range invalid {
 		if decoded, err := unpackRow(wire); !errors.Is(err, errStore) || decoded != nil {
 			t.Fatal("invalid envelope accepted", i)
 		}
+		var empty []byte
+		if decoded, err := unpackRowInto(wire, &empty); !errors.Is(err, errStore) || decoded != nil || empty != nil {
+			t.Fatal("invalid row accepted or retained in an empty slot", i)
+		}
+		if decoded, err := unpackRowInto(wire, &slot); !errors.Is(err, errStore) || decoded != nil ||
+			cap(slot) < n || &slot[:1][0] != first {
+			t.Fatal("invalid row accepted or replaced the existing slot", i)
+		}
+	}
+	if decoded, err := unpackRowInto(data, &slot); err != nil || !bytes.Equal(decoded, row) {
+		t.Fatal("decode failed after malformed input", err)
 	}
 }
 

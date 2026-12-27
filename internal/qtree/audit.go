@@ -112,6 +112,13 @@ func (r *Resident) Audit(tx *bolt.Tx) (digest, error) {
 // compares each independently rebuilt node without modifying the index.
 func audit(tx *bolt.Tx, root digest, idx nodeIndex, build bool) (digest, error) {
 	var leaves []auditLeaf
+	if !build && idx.resident != nil {
+		// A full binary tree with L leaves has 2L-1 nodes. Use this
+		// only as a capacity hint. Rebuild from every raw record even
+		// if the resident map has missing or extra nodes.
+		n := len(idx.resident.index)
+		leaves = make([]auditLeaf, 0, n/2+n%2)
+	}
 	err := walkRecords(tx, func(k, v []byte) error {
 		leaves = append(leaves, auditLeaf{hash('K', k), hash('V', v)})
 		return nil
