@@ -85,6 +85,54 @@ from the original database.
    Publish only that original index with the independently computed tip.
    An error discards all progress in the second tree.
 
+## Spend checks during resident recovery
+
+[Issue 283](https://github.com/qubitcdev-code/QBTC/issues/283) covers
+full resident opens and audits. A block with at least 32 transactions
+can use a private workspace when Go has at least two processors.
+The executor still resolves each input in order. At the original check
+it copies the owner, the spend digest for that input position and the
+complete witness. Later transactions can depend on provisional outputs
+within this block. Claims still run in order.
+
+The caller and at most one helper run the existing spend verifier on
+disjoint slices when at least 32 inputs are ready. The caller checks
+smaller groups alone. The helper has no access to the ledger, journal
+buffers or database. Both paths verify every queued input, including
+any prefix staged before a later error. All queued checks precede that
+error, so an invalid witness takes precedence. Join the helper and
+clear the workspace before returning an error, splitting fees, applying
+issuance or writing the reconstructed tree. Only a fully verified
+block can advance the replay.
+
+The workspace holds up to 128 copies, about 666 KiB per active replay
+before allocator overhead. An invalid block can require extra work
+on subsequent inputs. Public key expansions can populate the shared
+cache in a different order. A cache hit still requires verification
+of the exact message and witness. No authorization decision is cached.
+Live execution, proposal selection, transaction checks, disk replay,
+snapshot recovery and export do not use this workspace.
+
+For a matched comparison against the parent revision, call the
+parent A and the candidate B. Run ABBA, then BAAB, at each width.
+Report both orders and their pooled medians.
+Measure the slowest open in a simultaneous group. Require at least a
+10% reduction for a single open. Limit regression to 5% for five
+concurrent opens, cumulative allocated bytes, sampled peak RSS and
+anonymous memory. Repeat with the guest file pages evicted and apply
+the 5% limit to start-to-completion time as well. Keep both results
+separate from the live Docker trials.
+
+Run a separate diagnostic followed by two ordinary 30-minute trials
+on the same revision, one with each packed journal layout. Keep the
+four equal validators and the searchable observer. Apply the original
+write, admission, recovery and rolling-minute requirements from
+[#249](https://github.com/qubitcdev-code/QBTC/issues/249),
+[#250](https://github.com/qubitcdev-code/QBTC/issues/250),
+[#251](https://github.com/qubitcdev-code/QBTC/issues/251) and
+[#257](https://github.com/qubitcdev-code/QBTC/issues/257). Record
+misses even when all payments are confirmed.
+
 ## Linux read hints
 
 [Issue 261](https://github.com/qubitcdev-code/QBTC/issues/261) covers
@@ -110,7 +158,13 @@ Run from the repository root with Go 1.25 or newer.
 
 ```sh
 go test -race -count=1 ./internal/qtree ./internal/qledger
+go test -race -cpu=1,2,4 -count=1 -run '^TestReplay(Spend|Checks|Execution|Authorization)' ./internal/qledger
+go test -run '^$' -bench '^Benchmark(TrialFullBlock|ForegroundExecution)$' -benchtime=96x -benchmem -count=3 ./internal/qledger
 ```
+
+The benchmarks use the same 128 signed inputs for proposal selection
+and ordinary serial execution. The latter stops at the edit set before
+tree application or commit. Neither benchmark measures consensus.
 
 The resident crash tests send `SIGKILL` during replay after the first
 verified block of a three-block history. They open the original database

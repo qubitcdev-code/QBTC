@@ -45,6 +45,14 @@ func spendDigest(body []byte, i uint32, c Coin) utxo.Hash {
 func transfer(raw []byte, network utxo.Hash, height int64, remaining *int,
 	lookup func(utxo.Outpoint) (Coin, error), spend func(utxo.Outpoint),
 	create func(utxo.Hash, []Coin) error) (utxo.Amount, error) {
+	return prepareTransfer(raw, network, height, remaining, lookup, spend, create, nil)
+}
+
+// A non-nil group is private to the disposable replay overlay. In that
+// case these edits remain provisional until the full group passes.
+func prepareTransfer(raw []byte, network utxo.Hash, height int64, remaining *int,
+	lookup func(utxo.Outpoint) (Coin, error), spend func(utxo.Outpoint),
+	create func(utxo.Hash, []Coin) error, checks *replayChecks) (utxo.Amount, error) {
 	var zero utxo.Amount
 	if len(raw) > utxo.MaxTransactionBytes || !bytes.HasPrefix(raw, []byte(magic)) {
 		return zero, utxo.ErrEncoding
@@ -76,7 +84,11 @@ func transfer(raw []byte, network utxo.Hash, height int64, remaining *int,
 			return zero, utxo.ErrInput
 		}
 		d := spendDigest(body, uint32(i), c)
-		if !decodedSpenders.verify(c.Owner, d, &tx.Witnesses[i]) {
+		if checks != nil {
+			if err := checks.stage(c.Owner, d, &tx.Witnesses[i]); err != nil {
+				return zero, err
+			}
+		} else if !decodedSpenders.verify(c.Owner, d, &tx.Witnesses[i]) {
 			return zero, utxo.ErrAuthorization
 		}
 		available, err = available.Add(c.Value)
