@@ -140,6 +140,10 @@ func (c *checkpoint) writePrepared(tx *bolt.Tx) error {
 	if err != nil || j.packed != (c.encoded != nil) {
 		return errStore
 	}
+	if j.byHeight {
+		// Only the append-only directory benefits from dense splits.
+		j.FillPercent = 1
+	}
 	return j.appendRow(c.state.height, c.diskRow())
 }
 

@@ -7,6 +7,7 @@ import (
 
 	abci "github.com/cometbft/cometbft/abci/types"
 	utxo "github.com/qubitcdev-code/QBTC"
+	"github.com/qubitcdev-code/QBTC/internal/qtree"
 	bolt "go.etcd.io/bbolt"
 )
 
@@ -76,6 +77,7 @@ type preview struct {
 	decision [64]byte
 	next     checkpoint
 	changes  map[string][]byte
+	plan     *qtree.Prepared
 }
 
 // CheckDecision compares a host-authenticated historical decision without
@@ -195,7 +197,7 @@ func (a *Application) FinalizeBlock(_ context.Context, r *abci.RequestFinalizeBl
 	if err != nil {
 		return nil, a.halt(err)
 	}
-	root, err := s.tip.state.index.Preview(tx, changes)
+	root, plan, err := s.tip.state.index.Prepare(tx, changes)
 	if err != nil {
 		return nil, a.halt(err)
 	}
@@ -207,7 +209,7 @@ func (a *Application) FinalizeBlock(_ context.Context, r *abci.RequestFinalizeBl
 			return nil, a.halt(err)
 		}
 	}
-	a.pending = &preview{decision: [64]byte(fingerprint(req, row)), next: next, changes: changes}
+	a.pending = &preview{decision: [64]byte(fingerprint(req, row)), next: next, changes: changes, plan: plan}
 	return response(root, len(b.Transactions)), nil
 }
 
@@ -237,11 +239,12 @@ func (a *Application) Commit(context.Context, *abci.RequestCommit) (*abci.Respon
 			return err
 		}
 		h := p.next.state.height
+		key := heightKey(h)
 		idx := tx.Bucket(decisions)
-		if idx == nil || s.tip.state.height+1 != h || idx.Get(heightKey(h)) != nil {
+		if idx == nil || s.tip.state.height+1 != h || idx.Get(key) != nil {
 			return errStore
 		}
-		root, err := s.tip.state.index.Apply(tx, p.changes)
+		root, err := s.tip.state.index.ApplyPrepared(tx, p.changes, p.plan)
 		if err != nil {
 			return err
 		}
@@ -251,7 +254,11 @@ func (a *Application) Commit(context.Context, *abci.RequestCommit) (*abci.Respon
 		if err := p.next.writePrepared(tx); err != nil {
 			return err
 		}
-		return idx.Put(heightKey(h), p.decision[:])
+		if s.packed && s.tip.state.index != nil {
+			// Heights only increase. Keep the left page full on splits.
+			idx.FillPercent = 1
+		}
+		return idx.Put(key, p.decision[:])
 	})
 	if err != nil {
 		s.failure = errors.Join(utxo.ErrCommitUncertain, err)

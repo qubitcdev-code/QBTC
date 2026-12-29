@@ -156,8 +156,9 @@ func TestLayoutInteroperability(t *testing.T) {
 				layoutDatabase(t, filepath.Join(dir, "digest.db"), page, false),
 				layoutDatabase(t, filepath.Join(dir, "paths.db"), page, true),
 				layoutDatabase(t, filepath.Join(dir, "resident.db"), page, false),
+				layoutDatabase(t, filepath.Join(dir, "prepared.db"), page, false),
 			}
-			indexes := []*Resident{nil, nil, residentDatabase(t, dbs[2])}
+			indexes := []*Resident{nil, nil, residentDatabase(t, dbs[2]), residentDatabase(t, dbs[3])}
 			model := map[string][]byte{}
 			root := empty
 			check := func() [][]byte {
@@ -180,7 +181,7 @@ func TestLayoutInteroperability(t *testing.T) {
 					}
 					dbs[i] = layoutDatabase(t, path, page, false)
 					indexes[i] = loadIndex(t, dbs[i])
-					if (indexes[i] != nil) != (i == 2) {
+					if (indexes[i] != nil) != (i >= 2) {
 						t.Fatal("wrong index on reopen")
 					}
 				}
@@ -189,11 +190,32 @@ func TestLayoutInteroperability(t *testing.T) {
 			abort := errors.New("cancel staged batch")
 			for i, batch := range edits {
 				var predicted digest
+				plans := make([]*Prepared, len(dbs))
+				apply := func(j int, result error) error {
+					return dbs[j].Update(func(tx *bolt.Tx) error {
+						p := plans[j]
+						if p != nil && !p.matches(indexes[j], tx, batch) {
+							return errors.New("plan does not match its snapshot")
+						}
+						got, err := indexes[j].ApplyPrepared(tx, batch, p)
+						if err != nil || got != predicted {
+							return fmt.Errorf("staged root %x, want %x: %v", got, predicted, err)
+						}
+						return result
+					})
+				}
 				for j, db := range dbs {
 					err := db.View(func(tx *bolt.Tx) error {
 						got, err := indexes[j].Preview(tx, batch)
 						if err != nil {
 							return err
+						}
+						if j == 3 {
+							var next digest
+							next, plans[j], err = indexes[j].Prepare(tx, batch)
+							if err != nil || plans[j] == nil || next != got {
+								return fmt.Errorf("unexpected plan at step %d: %v", i, err)
+							}
 						}
 						if j > 0 && predicted != got {
 							return fmt.Errorf("different preview roots at step %d", i)
@@ -204,23 +226,16 @@ func TestLayoutInteroperability(t *testing.T) {
 					if err != nil {
 						t.Fatal(err)
 					}
-					err = db.Update(func(tx *bolt.Tx) error {
-						got, err := indexes[j].Apply(tx, batch)
-						if err != nil || got != predicted {
-							return fmt.Errorf("staged root %x, want %x: %v", got, predicted, err)
-						}
-						return abort
-					})
-					if !errors.Is(err, abort) {
+					if err := apply(j, abort); !errors.Is(err, abort) {
 						t.Fatal("rollback failed", err)
 					}
 				}
 				if !reflect.DeepEqual(previous, check()) {
 					t.Fatalf("rollback changed proofs at step %d", i)
 				}
-				for j, db := range dbs {
-					if got := applyIndex(t, db, indexes[j], batch); got != predicted {
-						t.Fatalf("commit changed predicted root at step %d", i)
+				for j := range dbs {
+					if err := apply(j, nil); err != nil {
+						t.Fatalf("commit at step %d: %v", i, err)
 					}
 				}
 				for k, v := range batch {
@@ -305,14 +320,7 @@ func benchmarkLayout(b *testing.B, page, ids int, layout string) {
 	if layout == "resident" {
 		r = residentDatabase(b, db)
 	}
-	for start := 0; start < ids-layoutLanes; start += 4096 {
-		batch := map[string][]byte{}
-		for i := start; i < min(start+4096, ids-layoutLanes); i++ {
-			batch[layoutKey('I', i)] = []byte{1}
-		}
-		applyIndex(b, db, r, batch)
-	}
-	root := applyIndex(b, db, r, layoutCoins(ids-layoutLanes, layoutLanes, false))
+	root := seedLayout(b, db, r, ids)
 	auditRoot := func() {
 		if err := db.View(func(tx *bolt.Tx) error {
 			got, err := r.Audit(tx)
@@ -355,6 +363,18 @@ func benchmarkLayout(b *testing.B, page, ids int, layout string) {
 	b.ReportMetric(float64(baseline), "heap-base-B")
 	b.ReportMetric(float64(layoutHeap()), "heap-live-B")
 	auditRoot()
+}
+
+func seedLayout(b testing.TB, db *bolt.DB, r *Resident, ids int) digest {
+	b.Helper()
+	for start := 0; start < ids-layoutLanes; start += 4096 {
+		batch := map[string][]byte{}
+		for i := start; i < min(start+4096, ids-layoutLanes); i++ {
+			batch[layoutKey('I', i)] = []byte{1}
+		}
+		applyIndex(b, db, r, batch)
+	}
+	return applyIndex(b, db, r, layoutCoins(ids-layoutLanes, layoutLanes, false))
 }
 
 // Use a fixed count such as -benchtime=32x so all layouts receive the
