@@ -18,8 +18,11 @@ the signed successor and independent [execution checks](qnr2-200.md).
 2. Allow a new admission or recheck to read the last committed state
    during proposal selection, proposal validation and block preview.
    Pin the database, committed height, root and exact journal bytes in
-   each read transaction. Apply all next-height checks and verify every
-   signature. Never reuse a validation result or inspect pending edits.
+   each read transaction. Admissions and direct calls to `CheckTx` have
+   independent reads. The only exception to a separate read per entry
+   is a bounded local recheck call described below. Apply all next-height
+   checks and verify every signature. Never reuse a validation result or
+   inspect pending edits.
 3. Exclude admission during initialization, durable publication and
    close. Readers must finish before the published tree or its resident
    index can change. Keep admission closed before initialization, after
@@ -69,17 +72,31 @@ these assumptions before changing the engine or the mempool.
 2. For longer queues, copy up to 16 entries into a reusable 256 KiB
    workspace on the mempool connection. Check the two halves on the
    caller and at most one additional goroutine. Join both before
-   delivery. Each independent read checks the committed state and every
-   signature again. Never hold a shared read transaction across workers.
+   delivery. A worker with one to eight entries can issue one synchronous
+   `RecheckGroup` call on a supporting application. The application checks
+   the full pin once for that half and starts a fresh trial for every
+   entry. Two conflicting payments can each pass independently. A child
+   cannot spend an output created by a sibling. Check every signature
+   again. A single entry in the final group still opens its own view
+   through the same method. Applications without it use `CheckTx`.
+   A missing coin rejects one entry. An authenticated record read that
+   returns an error invalidates the shared view and fails the group,
+   including any results already computed for that view. Ordinary
+   `CheckTx` and proposal selection keep their existing per-entry behavior.
+   Never share a read transaction between workers or retain it across
+   calls. Release the read lock before callbacks. A writer can wait for
+   up to eight trials per reader instead of one.
    CList owns the immutable public bytes. Neither public handles nor
    callbacks can borrow the reusable workspace.
 3. Deliver all results on the caller in queue order. Keep the callback
    for the entire pass. The CList callback does not reenter the client.
    Drain the tail on the last request, before Flush. An invalid payment
    rejects only that payment. An unexpected application error, missing
-   result or inconsistent count must stop admission, reject unpublished
-   work, complete the handles and signal the node. Report the first
-   internal failure even though CometBFT ignores its final Flush error.
+   result or wrong count must stop admission, reject the entire
+   unpublished group, complete the handles and signal the node. Report
+   the first internal failure in queue order even though CometBFT
+   ignores its final Flush error. A whole-call error identifies the
+   first slot of that half, not the specific record that failed.
 4. On shutdown or application failure, reject remaining work without
    admitting a success from a pending group. Stop the running node,
    wait for any dispatched update through the pool lock and stop the

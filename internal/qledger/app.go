@@ -166,6 +166,10 @@ func selection(s State) trial {
 }
 
 func (p *trial) accept(tx *bolt.Tx, raw []byte) bool {
+	return p.acceptFrom(p.state.reader(tx), raw)
+}
+
+func (p *trial) acceptFrom(read recordReader, raw []byte) bool {
 	if p.remaining <= 0 || len(raw) > p.size || len(raw) > utxo.MaxTransactionBytes {
 		return false
 	}
@@ -174,7 +178,6 @@ func (p *trial) accept(tx *bolt.Tx, raw []byte) bool {
 	// A failed candidate can leave partial writes. Give it a fresh
 	// overlay over the accepted edits, including any prior deletions.
 	s.changes = make(map[string][]byte)
-	read := p.state.reader(tx)
 	previous := func(k []byte) ([]byte, error) { return p.state.overlay(read, k) }
 	create := func(id utxo.Hash, out []Coin) error { return s.createFrom(previous, id, out) }
 	if bytes.HasPrefix(raw, []byte(qclaims.Magic)) {
@@ -265,6 +268,62 @@ func (a *Application) CheckTx(_ context.Context, r *abci.RequestCheckTx) (*abci.
 		}
 	}
 	return out, err
+}
+
+// RecheckGroup checks one bounded CList worker's inputs against one
+// pinned read transaction. Each spend gets its own trial, even if an
+// earlier entry spends the same coin. There is no callback under the
+// store lock and no nested call to CheckTx.
+func (a *Application) RecheckGroup(txs [][]byte) ([]*abci.ResponseCheckTx, error) {
+	if len(txs) == 0 || len(txs) > 8 {
+		return nil, errors.New("invalid QNR2 recheck group size")
+	}
+	remaining := 256 << 10
+	for _, raw := range txs {
+		if len(raw) > remaining {
+			return nil, errors.New("QNR2 recheck group exceeds workspace")
+		}
+		remaining -= len(raw)
+	}
+	out := make([]*abci.ResponseCheckTx, len(txs))
+	err := a.committedView(func(tx *bolt.Tx, s State) error {
+		// A trial normally returns only an acceptance bit. Preserve an
+		// authenticated read failure separately so no sibling can succeed
+		// on a damaged view. Ordinary absence still returns (nil, nil).
+		read := s.reader(tx)
+		var failure error
+		checked := func(k []byte) ([]byte, error) {
+			value, err := read(k)
+			if err != nil && failure == nil {
+				failure = err
+			}
+			return value, err
+		}
+		for i, raw := range txs {
+			p := selection(s)
+			out[i] = &abci.ResponseCheckTx{Code: 1}
+			if p.acceptFrom(checked, raw) {
+				out[i].Code = 0
+			}
+			if failure != nil {
+				return failure
+			}
+		}
+		return nil
+	})
+	if errors.Is(err, utxo.ErrUninitialized) && a.Failure() == nil {
+		for i := range out {
+			out[i] = &abci.ResponseCheckTx{Code: 1}
+		}
+		err = nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if a.Closed() {
+		return nil, bolt.ErrDatabaseNotOpen
+	}
+	return out, nil
 }
 
 func (a *Application) PrepareProposal(ctx context.Context, r *abci.RequestPrepareProposal) (*abci.ResponsePrepareProposal, error) {

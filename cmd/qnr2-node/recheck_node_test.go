@@ -35,7 +35,7 @@ func TestThroughputProxyLifecycle(t *testing.T) {
 		testThroughputProxy(t, scenario)
 		return
 	}
-	for _, scenario := range []string{"handshake", "start", "cancel", "fault"} {
+	for _, scenario := range []string{"handshake", "start", "cancel", "fault", "group-cancel", "group-fault"} {
 		t.Run(scenario, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 40*time.Second)
 			defer cancel()
@@ -87,9 +87,12 @@ func testThroughputProxy(t *testing.T, scenario string) {
 	must(err)
 	entered, releaseChecks := make(chan struct{}, 2), make(chan struct{})
 	resume := sync.OnceFunc(func() { close(releaseChecks) })
-	hook := recheckAdmissionHook{admission(app, false), func(ctx context.Context, next abci.Application, r *abci.RequestCheckTx) (*abci.ResponseCheckTx, error) {
+	local := admission(app, false)
+	grouped := strings.HasPrefix(scenario, "group-")
+	scenario = strings.TrimPrefix(scenario, "group-")
+	before := func() error {
 		if scenario == "fault" {
-			return nil, bolt.ErrChecksum
+			return bolt.ErrChecksum
 		}
 		// Wait inside the first check on each half until the node stops.
 		select {
@@ -98,8 +101,25 @@ func testThroughputProxy(t *testing.T, scenario string) {
 			entered <- struct{}{}
 			<-releaseChecks
 		}
+		return nil
+	}
+	var hook abci.Application = recheckAdmissionHook{local, func(ctx context.Context, next abci.Application, r *abci.RequestCheckTx) (*abci.ResponseCheckTx, error) {
+		if err := before(); err != nil {
+			return nil, err
+		}
 		return next.CheckTx(ctx, r)
 	}}
+	if grouped {
+		hook = recheckGroupHook{local, func(txs [][]byte) ([]*abci.ResponseCheckTx, error) {
+			if len(txs) != 8 {
+				return nil, errors.New("expected a full worker batch")
+			}
+			if err := before(); err != nil {
+				return nil, err
+			}
+			return local.RecheckGroup(txs)
+		}}
+	}
 	checks := recheckClients(app, hook)
 	defer checks.Close()
 	defer resume()

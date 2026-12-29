@@ -280,13 +280,19 @@ func TestAdmissionWaitsForCommit(t *testing.T) {
 			}
 			runtime.Gosched()
 		}
-		started := make(chan struct{})
+		started := make(chan struct{}, 2)
 		var res *abci.ResponseCheckTx
-		var readErr error
+		var results []*abci.ResponseCheckTx
+		var readErr, groupErr error
 		workers.Go(func() {
-			close(started)
+			started <- struct{}{}
 			res, readErr = a.CheckTx(ctx, &abci.RequestCheckTx{Tx: req.Txs[0]})
 		})
+		workers.Go(func() {
+			started <- struct{}{}
+			results, groupErr = a.RecheckGroup([][]byte{req.Txs[0], next})
+		})
+		<-started
 		<-started
 		release()
 		workers.Wait()
@@ -297,6 +303,14 @@ func TestAdmissionWaitsForCommit(t *testing.T) {
 		commitErr := <-committed
 		if !errors.Is(commitErr, failure) || !errors.Is(readErr, failure) || res == nil || res.Code == 0 {
 			t.Fatalf("inconsistent publication: commit=%v admission=%v err=%v", commitErr, res, readErr)
+		}
+		if fail {
+			if groupErr != commitErr || results != nil {
+				t.Fatal("group did not observe the original commit failure", groupErr, results)
+			}
+		} else if groupErr != nil || len(results) != 2 || results[0] == nil || results[1] == nil ||
+			results[0].Code != 1 || results[1].Code != 0 {
+			t.Fatal("group did not observe the new checkpoint", groupErr, results)
 		}
 		checkAdmission(t, a, next, !fail, failure)
 		if fail {
