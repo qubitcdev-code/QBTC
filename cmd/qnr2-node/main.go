@@ -242,24 +242,45 @@ func (network labNetwork) openHome(home string) (*nodeHome, error) {
 	return &nodeHome{lock, id, config, raw, manifest, doc}, nil
 }
 
+type admissionLedger interface {
+	abci.Application
+	qrecheck.GroupChecker
+}
+
 // CometBFT v0.40.1 panics on a CheckTxAsync error during both admission
 // and recheck. An outstanding mempool update can outlive the application.
 // Reject that work while preserving the ledger failure for node shutdown.
 type admissionApp struct {
-	abci.Application
+	admissionLedger
 	failure func() error
 }
 
+func (a admissionApp) stopped(err error) bool {
+	return err != nil && (errors.Is(err, bolt.ErrDatabaseNotOpen) || errors.Is(err, a.failure()))
+}
+
 func (a admissionApp) CheckTx(ctx context.Context, req *abci.RequestCheckTx) (*abci.ResponseCheckTx, error) {
-	res, err := a.Application.CheckTx(ctx, req)
-	if err != nil && (errors.Is(err, bolt.ErrDatabaseNotOpen) || errors.Is(err, a.failure())) {
+	res, err := a.admissionLedger.CheckTx(ctx, req)
+	if a.stopped(err) {
 		return &abci.ResponseCheckTx{Code: 1}, nil
 	}
 	return res, err
 }
 
+func (a admissionApp) RecheckGroup(txs [][]byte) ([]*abci.ResponseCheckTx, error) {
+	res, err := a.admissionLedger.RecheckGroup(txs)
+	if a.stopped(err) {
+		rejected := make([]*abci.ResponseCheckTx, len(txs))
+		for i := range rejected {
+			rejected[i] = &abci.ResponseCheckTx{Code: 1}
+		}
+		return rejected, nil
+	}
+	return res, err
+}
+
 func admission(app *qledger.Application, compact bool) admissionApp {
-	var local abci.Application = app
+	var local admissionLedger = app
 	if compact {
 		local = compactApp{app}
 	}

@@ -292,6 +292,11 @@ func testBroadcastAfterShutdown(t *testing.T, compact, halt bool) {
 	if err != nil || res.Code == 0 || !bytes.Equal(res.Hash, fresh.Hash()) || f.pool.Size() != 0 {
 		t.Fatal("missing rejection for a fresh broadcast after shutdown", err)
 	}
+	group, err := admission(f.app, compact).RecheckGroup([][]byte{queued, fresh})
+	if err != nil || len(group) != 2 || group[0] == nil || group[1] == nil ||
+		group[0] == group[1] || group[0].Code == 0 || group[1].Code == 0 {
+		t.Fatal("group accepted after shutdown", err)
+	}
 	for _, kind := range []abci.CheckTxType{abci.CheckTxType_New, abci.CheckTxType_Recheck} {
 		check, err := f.app.CheckTx(ctx, &abci.RequestCheckTx{Tx: fresh, Type: kind})
 		if !errors.Is(err, want) || check == nil || check.Code == 0 {
@@ -316,9 +321,16 @@ func (damagedAdmission) CheckTx(context.Context, *abci.RequestCheckTx) (*abci.Re
 	return nil, bolt.ErrChecksum
 }
 
+func (damagedAdmission) RecheckGroup([][]byte) ([]*abci.ResponseCheckTx, error) {
+	return nil, bolt.ErrChecksum
+}
+
 func TestAdmissionPropagatesReadErrors(t *testing.T) {
 	for _, failure := range []error{nil, utxo.ErrConflictingBlock} {
 		app := admissionApp{damagedAdmission{}, func() error { return failure }}
+		if res, err := app.RecheckGroup([][]byte{nil, nil}); res != nil || !errors.Is(err, bolt.ErrChecksum) {
+			t.Fatal("hidden group read error", err)
+		}
 		for _, kind := range []abci.CheckTxType{abci.CheckTxType_New, abci.CheckTxType_Recheck} {
 			res, err := app.CheckTx(t.Context(), &abci.RequestCheckTx{Type: kind})
 			if res != nil || !errors.Is(err, bolt.ErrChecksum) {

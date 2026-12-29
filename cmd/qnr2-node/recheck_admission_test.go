@@ -36,6 +36,15 @@ func (a recheckAdmissionHook) CheckTx(ctx context.Context, req *abci.RequestChec
 	return a.Application.CheckTx(ctx, req)
 }
 
+type recheckGroupHook struct {
+	abci.Application
+	check func([][]byte) ([]*abci.ResponseCheckTx, error)
+}
+
+func (a recheckGroupHook) RecheckGroup(txs [][]byte) ([]*abci.ResponseCheckTx, error) {
+	return a.check(txs)
+}
+
 func recheckBroadcast(t *testing.T, f *admissionFixture, tx types.Tx, valid bool) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
@@ -66,22 +75,24 @@ func TestRecheckAdmissionFreshValidation(t *testing.T) {
 			const altered = 16
 			positions := make(map[string]int, recheckSurvivors)
 			var seen [recheckSurvivors]atomic.Int32
+			var groups atomic.Int32
 			wrap := func(app abci.Application) abci.Application {
-				return recheckAdmissionHook{app, func(ctx context.Context, next abci.Application, req *abci.RequestCheckTx) (*abci.ResponseCheckTx, error) {
-					i, ok := positions[string(req.Tx)]
-					if !ok {
-						t.Error("rechecked a committed or unknown transaction")
-					} else {
+				return recheckGroupHook{app, func(txs [][]byte) ([]*abci.ResponseCheckTx, error) {
+					groups.Add(1)
+					private := slices.Clone(txs)
+					for j, tx := range txs {
+						i, ok := positions[string(tx)]
+						if !ok {
+							t.Error("rechecked a committed or unknown transaction")
+							continue
+						}
 						seen[i].Add(1)
 						if i == altered {
 							// Change only the private input to the real ledger.
-							// Neither the CList nor the delivery cursor is mutated.
-							copyReq := *req
-							copyReq.Tx = recheckTamper(req.Tx)
-							req = &copyReq
+							private[j] = recheckTamper(tx)
 						}
 					}
-					return next.CheckTx(ctx, req)
+					return app.(admissionLedger).RecheckGroup(private)
 				}}
 			}
 			f, clients := newRecheckFixture(t, compact, recheckSurvivors+2, wrap)
@@ -109,6 +120,10 @@ func TestRecheckAdmissionFreshValidation(t *testing.T) {
 				t.Fatal("incomplete signed queue")
 			}
 			f.commitAndRecheck(t, nil)
+			// Two full pairs of eight, then a singleton and a pair.
+			if got := groups.Load(); got != 6 {
+				t.Fatalf("expected six grouped reads, got %d", got)
+			}
 			for i := range seen {
 				if got := seen[i].Load(); got != 1 {
 					t.Fatalf("transaction %d checked %d times", i, got)
@@ -135,14 +150,16 @@ func TestRecheckAdmissionFreshValidation(t *testing.T) {
 func TestRecheckAdmissionBeforePublication(t *testing.T) {
 	for _, compact := range []bool{false, true} {
 		for _, fault := range []string{"close", "halt", "checksum"} {
-			t.Run(fmt.Sprintf("compact=%v/%s", compact, fault), func(t *testing.T) {
-				testRecheckAdmissionBeforePublication(t, compact, fault)
-			})
+			for _, grouped := range []bool{false, true} {
+				t.Run(fmt.Sprintf("compact=%v/grouped=%v/%s", compact, grouped, fault), func(t *testing.T) {
+					testRecheckAdmissionBeforePublication(t, compact, grouped, fault)
+				})
+			}
 		}
 	}
 }
 
-func testRecheckAdmissionBeforePublication(t *testing.T, compact bool, fault string) {
+func testRecheckAdmissionBeforePublication(t *testing.T, compact, grouped bool, fault string) {
 	t.Helper()
 	const group = 16
 	ctx := t.Context()
@@ -156,39 +173,60 @@ func testRecheckAdmissionBeforePublication(t *testing.T, compact bool, fault str
 		}
 		return nil
 	}
-	var valid, active atomic.Int32
+	var valid, active, halves atomic.Int32
 	injected := fmt.Errorf("injected recheck read: %w", bolt.ErrChecksum)
+	after := func(count int32) error {
+		if valid.Add(count) != group {
+			return nil
+		}
+		// Hold the final successful response until termination is visible.
+		if fault == "checksum" {
+			return injected
+		}
+		done := make(chan error, 1)
+		go func() {
+			if fault == "close" {
+				done <- f.app.Close()
+			} else {
+				done <- conflict()
+			}
+		}()
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Error(err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Error("termination blocked behind the recheck group")
+		}
+		return nil
+	}
 	wrap := func(app abci.Application) abci.Application {
+		if grouped {
+			return recheckGroupHook{app, func(txs [][]byte) ([]*abci.ResponseCheckTx, error) {
+				active.Add(1)
+				defer active.Add(-1)
+				halves.Add(1)
+				res, err := app.(admissionLedger).RecheckGroup(txs)
+				if err != nil || len(txs) != 8 || len(res) != len(txs) {
+					return res, err
+				}
+				for _, result := range res {
+					if result == nil || result.Code != 0 {
+						return res, nil
+					}
+				}
+				return res, after(8)
+			}}
+		}
 		return recheckAdmissionHook{app, func(ctx context.Context, next abci.Application, req *abci.RequestCheckTx) (*abci.ResponseCheckTx, error) {
 			active.Add(1)
 			defer active.Add(-1)
 			res, err := next.CheckTx(ctx, req)
-			if err != nil || res == nil || res.Code != 0 || valid.Add(1) != group {
+			if err != nil || res == nil || res.Code != 0 {
 				return res, err
 			}
-			// Every application check in the first group has now succeeded.
-			// Hold its final response until the terminal condition is visible.
-			// In particular no subsequent read error is needed to detect halt.
-			if fault == "checksum" {
-				return nil, injected
-			}
-			done := make(chan error, 1)
-			go func() {
-				if fault == "close" {
-					done <- f.app.Close()
-				} else {
-					done <- conflict()
-				}
-			}()
-			select {
-			case err := <-done:
-				if err != nil {
-					t.Error(err)
-				}
-			case <-time.After(5 * time.Second):
-				t.Error("termination blocked behind the recheck group")
-			}
-			return res, nil
+			return res, after(1)
 		}}
 	}
 	f, clients := newRecheckFixture(t, compact, recheckSurvivors+2, wrap)
@@ -206,6 +244,9 @@ func testRecheckAdmissionBeforePublication(t *testing.T, compact bool, fault str
 			t.Fatal("late broadcast was already invalid before the fault", err)
 		}
 	})
+	if grouped && halves.Load() != 2 {
+		t.Fatalf("expected both grouped reads, got %d", halves.Load())
+	}
 	if valid.Load() != group || active.Load() != 0 || f.pool.Size() != 0 || f.pool.SizeBytes() != 0 {
 		t.Fatalf("unpublished work survived %s: valid=%d active=%d queued=%d bytes=%d",
 			fault, valid.Load(), active.Load(), f.pool.Size(), f.pool.SizeBytes())

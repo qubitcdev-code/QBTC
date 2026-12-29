@@ -26,6 +26,16 @@ type job struct {
 	err      error
 }
 
+// GroupChecker opts into synchronous local rechecks of one to eight
+// entries within the workspace limit. Each half runs independently.
+// Check each entry against committed state, without retaining input,
+// sharing a transaction across calls or invoking callbacks. A wrapper
+// intercepting CheckTx must also intercept RecheckGroup or embed only
+// abci.Application to keep the per-entry path.
+type GroupChecker interface {
+	RecheckGroup(txs [][]byte) ([]*abci.ResponseCheckTx, error)
+}
+
 type client struct {
 	abcicli.Client
 	owner *Clients
@@ -148,6 +158,31 @@ func (w *client) enqueue(ctx context.Context, req *abci.RequestCheckTx, handle *
 }
 
 func (w *client) check(jobs []job) {
+	// A three-entry tail splits into one and two. Both halves must report
+	// read errors through the same interface before any result is sent.
+	if app, ok := w.owner.app.(GroupChecker); ok && len(jobs) > 0 && !w.unavailable() {
+		txs := make([][]byte, len(jobs))
+		for i := range jobs {
+			txs[i] = jobs[i].snapshot
+		}
+		results, err := app.RecheckGroup(txs)
+		if err == nil && len(results) != len(jobs) {
+			err = errors.New("wrong QNR2 recheck result count")
+		}
+		if err != nil {
+			// Record the error at the start of this half. The caller joins
+			// both halves before selecting the first failure in FIFO order.
+			jobs[0].err = err
+			for i := range jobs {
+				jobs[i].result = denied()
+			}
+			return
+		}
+		for i := range jobs {
+			jobs[i].result = results[i]
+		}
+		return
+	}
 	for i := range jobs {
 		j := &jobs[i]
 		if w.unavailable() {

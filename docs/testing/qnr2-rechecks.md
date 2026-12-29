@@ -17,6 +17,9 @@ qualifies as a sustained run.
    view. Verify every signature and enforce height, amount, ownership,
    duplicate, fee and input rules on every attempt. Do not retain
    validation outcomes, witnesses or database views between calls.
+   For [local grouped rechecks](qnr2-admission.md#ordered-rechecks),
+   one call covers at most eight independent trials on one read
+   transaction. No trial can observe a sibling's edits.
 3. Try each proposal candidate in isolation. Read its own edits first,
    followed by earlier accepted edits and the committed view. Publish
    its edits to the proposal only on success. A rejection must leave the
@@ -79,7 +82,8 @@ second half. Separate memory allocation from storage waits and queue depth.
   bucket and stored root. Before each lookup, check its transaction,
   version and resident root. Authenticate the requested path including
   absence, return a private value and discard the reader at the end of
-  the transaction. Keep independent views for separate requests.
+  the transaction. Keep independent views for separate application
+  calls, including the two halves of a local recheck group.
   Writes and nonresident indexes use the existing lookup path.
 - Check equal results against the decimal conversion, boundary values,
   explicit coin bytes, corrupt records and paths, stale and closed views,
