@@ -34,6 +34,9 @@ func packedApplication(t *testing.T, path string, f walletFixture, mode openMode
 		appMust(t, err)
 		got, err := a.FinalizeBlock(t.Context(), req)
 		appMust(t, err)
+		if (a.pending.plan != nil) != mode.resident() {
+			t.Fatal("unexpected tree plan", mode, req.Height)
+		}
 		if !reflect.DeepEqual(got, want) {
 			t.Fatal("different execution", req.Height)
 		}
@@ -166,13 +169,23 @@ func TestPackedApplication(t *testing.T) {
 }
 
 func TestPackedRollback(t *testing.T) {
+	t.Run("root", func(t *testing.T) {
+		checkPackedRollback(t, func(p *preview) { p.next.root[0] ^= 1 })
+	})
+	t.Run("changed edit", func(t *testing.T) {
+		checkPackedRollback(t, func(p *preview) { p.changes["H"][0] ^= 1 })
+	})
+}
+
+func checkPackedRollback(t *testing.T, alter func(*preview)) {
+	t.Helper()
 	f := makeWallet(t)
 	path := filepath.Join(t.TempDir(), "ledger")
 	a := packedApplication(t, path, f, createPackedResident)
 	req := signedRequest(t, a, f.successor)
 	_, err := a.FinalizeBlock(t.Context(), req)
 	appMust(t, err)
-	a.pending.next.root[0] ^= 1
+	alter(a.pending)
 	if _, err = a.Commit(t.Context(), nil); !errors.Is(err, utxo.ErrCommitUncertain) {
 		t.Fatal("expected uncertainty", err)
 	}
@@ -190,20 +203,35 @@ func TestPackedRollback(t *testing.T) {
 }
 
 func TestPackedDecisionWriteRollback(t *testing.T) {
-	for _, mode := range []openMode{createPacked, createPackedResident, createHeightJournal} {
+	for _, tc := range []struct {
+		mode          openMode
+		beforePreview bool
+	}{
+		{createPacked, false}, {createPackedResident, false}, {createHeightJournal, false},
+		{createPackedResident, true}, {createHeightJournal, true},
+	} {
 		f := makeWallet(t)
 		path := filepath.Join(t.TempDir(), "ledger")
-		a := packedApplication(t, path, f, mode)
+		a := packedApplication(t, path, f, tc.mode)
 		req := signedRequest(t, a, f.successor)
-		_, err := a.FinalizeBlock(t.Context(), req)
-		appMust(t, err)
 		key := heightKey(req.Height)
 		// Get on a nested bucket returns nil. Put on the same key fails
-		// after the tree and journal have already been staged.
-		appMust(t, a.store.db.Update(func(tx *bolt.Tx) error {
-			_, err := tx.Bucket(decisions).CreateBucket(key)
-			return err
-		}))
+		// after staging. Install it before preview to exercise the plan
+		// and after preview to exercise the stale snapshot fallback.
+		occupy := func() {
+			appMust(t, a.store.db.Update(func(tx *bolt.Tx) error {
+				_, err := tx.Bucket(decisions).CreateBucket(key)
+				return err
+			}))
+		}
+		if tc.beforePreview {
+			occupy()
+		}
+		_, err := a.FinalizeBlock(t.Context(), req)
+		appMust(t, err)
+		if !tc.beforePreview {
+			occupy()
+		}
 		_, err = a.Commit(t.Context(), nil)
 		if !errors.Is(err, utxo.ErrCommitUncertain) || !errors.Is(err, bolt.ErrIncompatibleValue) {
 			t.Fatal("expected a failed decision write", err)

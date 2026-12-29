@@ -138,6 +138,72 @@ succeeds. Exercise plain and packed journals, conflicting requests,
 mutation of caller buffers, uncertain commits and reopen. Compare
 allocation and latency on the same encoded blocks.
 
+## Reusing resident tree work
+
+[Issue 272](https://github.com/qubitcdev-code/QBTC/issues/272) targets
+late acknowledgements while the mempool lock covers the synchronous
+commit and rechecks. On a [resident index](qnr2-resident.md), allow
+FinalizeBlock to keep its private tree edits for the next Commit.
+Do not retain a read transaction or expose the edits to admission.
+Bound the plan to 512 final edits, 1 MiB of keys and values and 8,192
+authenticated node reads. These limits only select a local optimization.
+
+Before using the plan, check the same index, version, parent root and
+immediate successor transaction. Compare every edited key and both
+values, including absence versus empty, and every resident node read
+during preview, including surviving siblings. On any mismatch, use
+ordinary ordered application from the start. Use that same path for
+disk indexes and oversized batches. Do not retry after a write error.
+Keep the existing root check, synchronous data and metadata writes,
+file growth synchronization and publication after commit.
+
+Compare both phases together and the writer separately on identical
+edits. Check rollback, reopen, changed inputs, stale plans, corrupt
+paths and failures after staging. Under load, compare early and late
+admission, signed confirmation, time at capacity, writes, memory and
+restart on both packed layouts. Measure lock waits and synchronization
+in separate diagnostic runs.
+
+Run the following check with 4 KiB pages, 1,024 live lanes and batches
+of 64 synthetic transfers. Each iteration includes the preview and the
+synchronous update. The writer metric covers only the latter. This
+isolates tree work and excludes signatures, the journal and consensus.
+
+```sh
+go test -run '^$' -bench '^BenchmarkResidentCommit$' -benchtime=64x \
+  -count=3 -cpu=1 -benchmem -timeout 20m ./internal/qtree
+```
+
+## Sequential writes in packed resident applications
+
+ABCI decisions and the parent directory of a
+[per-height journal](qnr2-packed-journal.md) append increasing height
+keys. Let bbolt fill the left page on a split in these two buckets.
+Set the hint only inside the writer. Keep the default split policy
+for the mixed coin and ID records, flat envelopes and child rows.
+Leave all keys, values, readers and synchronization barriers unchanged.
+
+For an ABCI application with a resident index and a packed journal,
+use a 32 MiB file growth increment in place of bbolt's 16 MiB default.
+Apply it on open before handing the writer to the caller. Every actual
+extension still truncates and synchronizes the file on Linux. The
+larger increment can leave up to about 32 MiB of spare logical length
+per file and can reach a filesystem limit sooner. Account for that
+space in sizing and backups. Existing files can reopen with either
+setting. Other storage profiles and direct Store opens retain the
+default.
+
+Compare the same increasing keys with both policies on 4 KiB pages.
+Count the directory pages separately from child data, then compare
+dirty bytes and writes over equal ranges including a depth transition.
+Check rollback, reopen and switching writers in both directions.
+Do not extrapolate directory savings to all device traffic.
+Compare file extensions on identical packed streams separately. Hold
+page sizes and split policy fixed and check the same logical high water,
+number of dirty pages and write calls at each height. A single write
+can span multiple pages. Report extra file length separately from
+bytes written and check data and metadata synchronization per commit.
+
 ## Acceptance
 
 - Hold a read-only proposal open through the real local ABCI client.

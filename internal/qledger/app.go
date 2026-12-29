@@ -60,6 +60,11 @@ func openApplication(path string, engineGenesis []byte, pin utxo.Hash) (*Applica
 		s.Close()
 		return nil, err
 	}
+	if s.packed && s.tip.state.index != nil {
+		// Amortize the extra sync on file extension. Keep both commit
+		// barriers and growth synchronization enabled.
+		s.db.AllocSize = 32 << 20
+	}
 	return a, nil
 }
 

@@ -147,6 +147,7 @@ func walkRecords(tx *bolt.Tx, visit func([]byte, []byte) error) error {
 // an edit can also restore a retired node by its original digest.
 type batch struct {
 	resident *Resident
+	plan     *Prepared
 	tree     *bolt.Bucket
 	staged   map[digest]node
 	retired  map[digest]struct{}
@@ -168,7 +169,11 @@ func (b batch) read(id digest) (node, error) {
 	}
 	if b.resident != nil {
 		var buf [98]byte
-		return decode(b.resident.encoded(id, &buf), id)
+		n, err := decode(b.resident.encoded(id, &buf), id)
+		if b.plan != nil && err == nil {
+			b.plan.observe(id, n)
+		}
+		return n, err
 	}
 	if b.tree == nil {
 		return node{}, corrupt
@@ -341,18 +346,18 @@ func Apply(tx *bolt.Tx, changes map[string][]byte) (digest, error) {
 }
 
 func updateRoot(tx *bolt.Tx, changes map[string][]byte, write bool) (digest, error) {
-	return (*Resident)(nil).updateRoot(tx, changes, write)
+	return (*Resident)(nil).updateRoot(tx, changes, write, nil)
 }
 
 func (r *Resident) Preview(tx *bolt.Tx, changes map[string][]byte) (digest, error) {
-	return r.updateRoot(tx, changes, false)
+	return r.updateRoot(tx, changes, false, nil)
 }
 
 func (r *Resident) Apply(tx *bolt.Tx, changes map[string][]byte) (digest, error) {
-	return r.updateRoot(tx, changes, true)
+	return r.updateRoot(tx, changes, true, nil)
 }
 
-func (r *Resident) updateRoot(tx *bolt.Tx, changes map[string][]byte, write bool) (digest, error) {
+func (r *Resident) updateRoot(tx *bolt.Tx, changes map[string][]byte, write bool, plan *Prepared) (digest, error) {
 	root, idx, err := r.openIndex(tx)
 	if err != nil {
 		return digest{}, err
@@ -380,6 +385,7 @@ func (r *Resident) updateRoot(tx *bolt.Tx, changes map[string][]byte, write bool
 	} else {
 		b = newBatch(idx.bucket)
 		b.resident = r
+		b.plan = plan
 	}
 	for _, key := range keys {
 		k, v := []byte(key), changes[key]
@@ -395,18 +401,19 @@ func (r *Resident) updateRoot(tx *bolt.Tx, changes map[string][]byte, write bool
 			return digest{}, err
 		}
 		if !write {
+			if plan != nil {
+				plan.record(k, old, v)
+			}
 			continue
 		}
-		if v == nil {
-			err = data.Delete(k)
-		} else {
-			err = data.Put(k, bytes.Clone(v))
-		}
-		if err != nil {
+		if err := writeRecord(data, k, bytes.Clone(v)); err != nil {
 			return digest{}, err
 		}
 	}
 	if !write {
+		if plan != nil {
+			plan.root, plan.staged, plan.retired = root, b.staged, b.retired
+		}
 		return root, nil
 	}
 	if r == nil {
@@ -414,11 +421,23 @@ func (r *Resident) updateRoot(tx *bolt.Tx, changes map[string][]byte, write bool
 			return digest{}, err
 		}
 	}
+	return r.finish(tx, root, b.staged, b.retired)
+}
+
+// The value must remain immutable until the transaction finishes.
+func writeRecord(data *bolt.Bucket, k, v []byte) error {
+	if v == nil {
+		return data.Delete(k)
+	}
+	return data.Put(k, v)
+}
+
+func (r *Resident) finish(tx *bolt.Tx, root digest, staged map[digest]node, retired map[digest]struct{}) (digest, error) {
 	if err := tx.Bucket(meta).Put(rootKey, root[:]); err != nil {
 		return digest{}, err
 	}
 	if r != nil {
-		r.publish(tx, root, b.staged, b.retired)
+		r.publish(tx, root, staged, retired)
 	}
 	return root, nil
 }
