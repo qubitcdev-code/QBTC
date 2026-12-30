@@ -167,9 +167,10 @@ func (network labNetwork) configuration(home string, id identity) *cfg.Config {
 		cfg.Consensus.TimeoutCommit = 5 * time.Second
 	} else if network.throughput {
 		cfg.Consensus.TimeoutCommit = 250 * time.Millisecond
-		// Poll idle peers for pending proposals and votes more often.
-		// A full mempool increases recheck time during each commit.
-		cfg.Consensus.PeerGossipSleepDuration = 20 * time.Millisecond
+		// A proposal or vote can wait for both an idle gossip loop and
+		// the peer's buffered writer. Shorten both waits in the local lab.
+		cfg.Consensus.PeerGossipSleepDuration = 5 * time.Millisecond
+		cfg.P2P.FlushThrottleTimeout = 4 * time.Millisecond
 	}
 	cfg.Storage.DiscardABCIResponses = false
 	if id.Retention == compactProfile {

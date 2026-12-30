@@ -49,13 +49,20 @@ blocks needs an average interval of at most 128/220 seconds (about
 582 ms). Outstanding payments also require more rechecks while the
 mempool is locked. Separating read-only work cannot fix that backlog.
 
-In the local `--throughput` profile, poll for pending proposals, parts
-and votes after 20 ms of idle gossip instead of the default 100 ms.
-This is a retry interval when a peer has nothing to send. More frequent
-wakeups may increase CPU use, and shorter blocks can cost more storage
-per transfer. Keep the 250 ms commit timeout, all round deadlines,
-peer rate limits, rechecks and the existing mempool and block limits.
-Leave the regular and soak profiles at the engine defaults.
+On all five local `--throughput` nodes, check again for proposals,
+parts and votes after 5 ms of idle gossip. Set the peer writer's flush
+timer to 4 ms. These settings affect two separate waits. The gossip
+loop can be asleep when new work arrives. Once queued, a packet can
+also wait for the connection to flush buffered bytes. Neither timer
+bounds delivery time. The regular and soak profiles keep the engine's
+100 ms idle interval and 10 ms flush timer.
+
+More wakeups and flushes can increase CPU use. Shorter block intervals
+can also increase writes per transfer. Measure
+[signed confirmation](qnr2-confirmation.md) separately from admission.
+Keep the 250 ms commit timeout in the throughput profile, all round
+deadlines, peer rates, packet sizes, rechecks and existing mempool and
+block limits.
 
 ## Ordered rechecks
 
