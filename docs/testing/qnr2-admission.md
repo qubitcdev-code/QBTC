@@ -50,14 +50,17 @@ blocks needs an average interval of at most 128/220 seconds (about
 mempool is locked. Separating read-only work cannot fix that backlog.
 
 On all five local `--throughput` nodes, check again for proposals,
-parts and votes after 5 ms of idle gossip. Set the peer writer's flush
-timer to 4 ms. These settings affect two separate waits. The gossip
-loop can be asleep when new work arrives. Once queued, a packet can
-also wait for the connection to flush buffered bytes. Neither timer
-bounds delivery time. The regular and soak profiles keep the engine's
-100 ms idle interval and 10 ms flush timer.
+parts and votes after 5 ms of idle gossip. Regular and soak nodes keep
+the 100 ms idle interval. All three profiles use the default 10 ms
+peer flush timer in CometBFT v0.40.1.
 
-More wakeups and flushes can increase CPU use. Shorter block intervals
+The gossip loop can be asleep when work arrives. Once queued, a packet
+can also wait for the connection to flush buffered bytes. All channels
+on the connection share that writer. Neither timer bounds delivery time.
+When comparing the 4 ms and 10 ms peer flush timers, keep idle gossip
+at 5 ms on both sides.
+
+More frequent checks can increase CPU use. Shorter block intervals
 can also increase writes per transfer. Measure
 [signed confirmation](qnr2-confirmation.md) separately from admission.
 Keep the 250 ms commit timeout in the throughput profile, all round

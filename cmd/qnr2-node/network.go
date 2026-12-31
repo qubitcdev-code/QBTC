@@ -23,7 +23,7 @@ type labNetwork struct {
 
 func (n *labNetwork) register(flags *flag.FlagSet) {
 	pinOption(flags, "snapshot-pin", "SHA-256 of the restored compact application base", &n.snapshotPin)
-	flags.BoolVar(&n.throughput, "throughput", false, "use a 250 ms commit timeout, 5 ms idle gossip, a 4 ms peer flush timer, larger write buffers and bounded parallel rechecks for local throughput tests")
+	flags.BoolVar(&n.throughput, "throughput", false, "use a 250 ms commit timeout, 5 ms idle gossip, the default 10 ms peer flush timer, larger write buffers and bounded parallel rechecks for local throughput tests")
 	flags.BoolVar(&n.fair, "fair", false, "enable experimental fee ordering for independent transfers")
 	flags.BoolVar(&n.soak, "soak", false, "use a five-second commit timeout for endurance tests")
 	flags.BoolFunc("trim-observer-wal", "remove obsolete sealed observer WAL segments before startup", func(v string) error {

@@ -20,7 +20,6 @@ func TestThroughputIdleGossip(t *testing.T) {
 		} else if profile.throughput {
 			expected.Consensus.TimeoutCommit = 250 * time.Millisecond
 			expected.Consensus.PeerGossipSleepDuration = 5 * time.Millisecond
-			expected.P2P.FlushThrottleTimeout = 4 * time.Millisecond
 		}
 		for _, subnet := range []netip.Prefix{{}, netip.MustParsePrefix("172.28.0.0/24")} {
 			profile.subnet = subnet
@@ -32,7 +31,7 @@ func TestThroughputIdleGossip(t *testing.T) {
 				actual := profile.configuration("", id)
 				if !reflect.DeepEqual(expected.Consensus, actual.Consensus) ||
 					!reflect.DeepEqual(expected.Mempool, actual.Mempool) ||
-					expected.P2P.FlushThrottleTimeout != actual.P2P.FlushThrottleTimeout ||
+					actual.P2P.FlushThrottleTimeout != 10*time.Millisecond ||
 					expected.P2P.MaxPacketMsgPayloadSize != actual.P2P.MaxPacketMsgPayloadSize ||
 					expected.P2P.SendRate != actual.P2P.SendRate || expected.P2P.RecvRate != actual.P2P.RecvRate {
 					t.Fatalf("unexpected settings for node %d (subnet %v, soak %t, throughput %t): commit %v, gossip %v, flush %v",
@@ -56,7 +55,7 @@ func TestThroughputTimeout(t *testing.T) {
 	}
 	actual := lab.configuration("", identity{})
 	if actual.Consensus.TimeoutCommit != 250*time.Millisecond || lab.fair || lab.soak ||
-		actual.Consensus.PeerGossipSleepDuration != 5*time.Millisecond || actual.P2P.FlushThrottleTimeout != 4*time.Millisecond {
+		actual.Consensus.PeerGossipSleepDuration != 5*time.Millisecond || actual.P2P.FlushThrottleTimeout != 10*time.Millisecond {
 		t.Fatal("incorrect throughput settings")
 	}
 	err := run(context.Background(), []string{"start", "--experimental", "--soak", "--throughput"})

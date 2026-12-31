@@ -26,8 +26,9 @@ five nodes. The ordinary timeout remains one second. The five-second
 intervals include consensus and application work. The throughput profile
 also uses [larger block and index write buffers](qnr2-write-pressure.md)
 to reduce repeated compaction at the cost of additional memory and
-[a 5 ms idle gossip interval and 4 ms peer flush timer](qnr2-admission.md#backlog-and-idle-gossip)
-to reduce the time to distribute proposals and votes.
+[a 5 ms idle gossip interval](qnr2-admission.md#backlog-and-idle-gossip)
+to check for pending proposals and votes more often. The peer flush
+timer stays at the 10 ms engine default.
 
 Initialize with `--bench-grants 1024`. The 100 QBTC mining allocation
 splits exactly into 1,024 equal grants. They serve as independent transfer
