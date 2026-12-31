@@ -69,7 +69,16 @@ func TestHeightJournalQNR2Restart(t *testing.T) {
 	testLiveQNR2Restart(t, true, storageProfile{resident: true, packed: true, heightJournal: true})
 }
 
-func testLiveQNR2Restart(t *testing.T, compact bool, profile storageProfile) {
+func TestThroughputQNR2Restart(t *testing.T) {
+	t.Run("flat", func(t *testing.T) {
+		testLiveQNR2Restart(t, true, storageProfile{resident: true, packed: true}, "--throughput")
+	})
+	t.Run("height", func(t *testing.T) {
+		testLiveQNR2Restart(t, true, storageProfile{resident: true, packed: true, heightJournal: true}, "--throughput")
+	})
+}
+
+func testLiveQNR2Restart(t *testing.T, compact bool, profile storageProfile, startFlags ...string) {
 	if testing.Short() {
 		t.Skip("starts five local nodes")
 	}
@@ -109,6 +118,7 @@ func testLiveQNR2Restart(t *testing.T, compact bool, profile storageProfile) {
 	start := func(i int, extra ...string) {
 		home := filepath.Join(root, fmt.Sprintf("node%d", i))
 		cmd := exec.CommandContext(ctx, binary, "start", "--experimental", "--home", home)
+		cmd.Args = append(cmd.Args, startFlags...)
 		cmd.Args = append(cmd.Args, extra...)
 		if i == 3 && recovered != "" {
 			cmd.Args = append(cmd.Args, "--snapshot-pin", recovered)
